@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::internal_solver;
 use crate::smtlib2::{
-    generate_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
+    collect_param_invariants, collect_return_invariants, generate_requires_well_formedness_smtlib2,
+    generate_structured_smtlib2_with_module, is_uncontracted_ghost_helper,
+    return_type_invariant_record_name,
 };
 use crate::z3_solver::{find_z3_executable, run_z3_query, SealedSolverBinary, Z3Result};
 use crate::{check_precondition_vacuity_fail_closed, CounterExample, SmtResult};
@@ -48,7 +50,9 @@ pub(crate) fn check_verification_preconditions(
 ) -> Option<String> {
     let cap_map = axiom_ast::capability::ModuleCapabilityMap::from_module(module);
     if let Some(summary) = cap_map.get(&func.name) {
-        if summary.has_contracts {
+        let has_effective_contracts =
+            summary.has_contracts || return_type_invariant_record_name(func, module).is_some();
+        if has_effective_contracts {
             if summary.transitive_float_tainted {
                 return Some(
                     "floating-point arithmetic is not verified soundly under real theory (IEEE-754 divergence prevented)".into(),
@@ -93,6 +97,12 @@ pub fn verify_function_with_obligations(
     func: &FunctionDecl,
     module: &Module,
 ) -> (SmtResult, Vec<ObligationReport>) {
+    if is_uncontracted_ghost_helper(func, module) {
+        return (
+            SmtResult::Skipped("ghost helper function has no standalone contract".into()),
+            Vec::new(),
+        );
+    }
     if let Some(skip_reason) = check_verification_preconditions(func, module) {
         return (SmtResult::Skipped(skip_reason), Vec::new());
     }
@@ -180,7 +190,9 @@ pub fn verify_function_with_obligations(
             }
 
             // 2. Precondition Satisfiability (Vacuity Prevention)
-            if !func.requires.is_empty() {
+            let has_effective_requires =
+                !func.requires.is_empty() || !collect_param_invariants(func, module).is_empty();
+            if has_effective_requires {
                 let vac_id = format!("{}::requires_sat", func.name);
                 match check_precondition_vacuity_fail_closed(
                     &sealed_solver.sealed_path,
@@ -344,42 +356,58 @@ pub fn verify_function_with_obligations(
     // Internal symbolic fallback (when Z3 is not installed or invocation errored)
     let ctx = internal_solver::SolverContext::from_module(module);
     let result = internal_solver::verify_with_internal_solver_context(func, Some(&ctx));
-    let reports = build_internal_solver_obligations(func, &ctx, &result);
+    let reports = build_internal_solver_obligations(func, module, &ctx, &result);
     (result, reports)
 }
 
 fn build_internal_solver_obligations(
     func: &FunctionDecl,
+    module: &Module,
     ctx: &internal_solver::SolverContext,
     result: &SmtResult,
 ) -> Vec<ObligationReport> {
-    if func.ensures.is_empty() {
+    let return_invariants = collect_return_invariants(func, module);
+    if func.ensures.is_empty() && return_invariants.is_empty() {
         return Vec::new();
     }
 
+    let mut entries: Vec<(String, ObligationKind, String, &axiom_ast::Expr)> =
+        Vec::with_capacity(func.ensures.len() + return_invariants.len());
+    for (idx, ens) in func.ensures.iter().enumerate() {
+        entries.push((
+            format!("{}::ensures_{idx}", func.name),
+            ObligationKind::EnsuresClause(idx),
+            format!("ensures clause #{idx}"),
+            ens,
+        ));
+    }
+    for (idx, (rec_name, inv)) in return_invariants.iter().enumerate() {
+        entries.push((
+            format!("{}::inv_{rec_name}_{idx}", func.name),
+            ObligationKind::TypeInvariant(rec_name.clone()),
+            format!("return record `{rec_name}` invariant #{idx} holds"),
+            inv,
+        ));
+    }
+
     match result {
-        SmtResult::Sampled { .. } => func
-            .ensures
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| ObligationReport {
-                id: format!("{}::ensures_{idx}", func.name),
-                kind: ObligationKind::EnsuresClause(idx),
-                description: format!("ensures clause #{idx}"),
+        SmtResult::Sampled { .. } => entries
+            .into_iter()
+            .map(|(id, kind, description, _)| ObligationReport {
+                id,
+                kind,
+                description,
                 outcome: ObligationOutcome::Skipped(
                     "heuristic grid sampling only; install Z3 for formal proof".into(),
                 ),
             })
             .collect(),
-        SmtResult::CounterExample(_) => func
-            .ensures
-            .iter()
-            .enumerate()
-            .map(|(idx, ens)| {
-                let mut single_fn = func.clone();
-                single_fn.ensures = vec![ens.clone()];
-                let outcome = match internal_solver::verify_with_internal_solver_context(
-                    &single_fn,
+        SmtResult::CounterExample(_) => entries
+            .into_iter()
+            .map(|(id, kind, description, clause)| {
+                let outcome = match internal_solver::verify_single_postcondition_with_context(
+                    func,
+                    clause,
                     Some(ctx),
                 ) {
                     SmtResult::CounterExample(ob_ce) => ObligationOutcome::Failed {
@@ -394,9 +422,9 @@ fn build_internal_solver_obligations(
                     _ => ObligationOutcome::Unknown("unexpected internal solver result".into()),
                 };
                 ObligationReport {
-                    id: format!("{}::ensures_{idx}", func.name),
-                    kind: ObligationKind::EnsuresClause(idx),
-                    description: format!("ensures clause #{idx}"),
+                    id,
+                    kind,
+                    description,
                     outcome,
                 }
             })
