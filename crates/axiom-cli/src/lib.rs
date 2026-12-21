@@ -1007,12 +1007,20 @@ fn verify_and_transpile_source(
         source,
     })?;
 
-    let has_contracted = module.functions.iter().any(|f| f.has_contracts());
+    let has_effective_contracts = |f: &axiom_ast::FunctionDecl| {
+        let has_return_invariant = !module
+            .expand_record_invariants_for_var("result", &f.return_type)
+            .is_empty();
+        let is_uncontracted_ghost = f.is_ghost && f.ensures.is_empty() && !has_return_invariant;
+        !is_uncontracted_ghost && (f.has_contracts() || has_return_invariant)
+    };
+
+    let has_contracted = module.functions.iter().any(has_effective_contracts);
 
     if !unsafe_unverified && has_contracted {
         let smt_results = axiom_smt::verify_module(&module);
         for f in &module.functions {
-            if f.has_contracts() {
+            if has_effective_contracts(f) {
                 match smt_results.get(&f.name) {
                     Some(axiom_smt::SmtResult::Proved { .. }) => {}
                     other => {

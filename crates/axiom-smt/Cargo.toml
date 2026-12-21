@@ -10,3 +10,4 @@ sha2 = "0.10"
 
 [dev-dependencies]
 axiom-parser = { path = "../axiom-parser" }
+serde_json = "1"
