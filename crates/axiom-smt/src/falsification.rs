@@ -47,7 +47,9 @@ struct Mutant {
 /// Runs deterministic AST mutations against `func.body` and re-verifies each mutant
 /// against `func`'s contracts to detect overly weak `ensures` specifications.
 pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> FalsificationReport {
-    if !func.has_contracts() || func.ensures.is_empty() {
+    let has_return_invariant =
+        crate::smtlib2::return_type_invariant_record_name(func, module).is_some();
+    if func.ensures.is_empty() && !has_return_invariant {
         return skipped_report("function has no ensures contracts");
     }
     if !func.effects.is_empty() {

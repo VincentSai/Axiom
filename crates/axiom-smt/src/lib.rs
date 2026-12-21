@@ -93,7 +93,9 @@ pub fn check_precondition_vacuity_fail_closed(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<(), SmtResult> {
-    if func.requires.is_empty() {
+    let has_param_invariants =
+        module.is_some_and(|m| !smtlib2::collect_param_invariants(func, m).is_empty());
+    if func.requires.is_empty() && !has_param_invariants {
         return Ok(());
     }
 
@@ -146,7 +148,9 @@ pub fn verify_function(func: &FunctionDecl) -> SmtResult {
 ///
 /// 委托给统一的 `ModuleCapabilityMap` 进行权威判定。
 pub fn function_has_unsound_float_contract(func: &FunctionDecl, module: Option<&Module>) -> bool {
-    if !func.has_contracts() {
+    let has_return_invariant =
+        module.is_some_and(|m| smtlib2::return_type_invariant_record_name(func, m).is_some());
+    if !func.has_contracts() && !has_return_invariant {
         return false;
     }
 
@@ -169,39 +173,11 @@ pub fn function_has_unsound_float_contract(func: &FunctionDecl, module: Option<&
 
 /// Verifies a function using full module context for record flattening and pure function calls.
 pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtResult {
-    let cap_map = axiom_ast::capability::ModuleCapabilityMap::from_module(module);
-    if let Some(summary) = cap_map.get(&func.name) {
-        if summary.has_contracts {
-            if summary.transitive_float_tainted {
-                return SmtResult::Skipped(
-                    "floating-point arithmetic is not verified soundly under real theory (IEEE-754 divergence prevented)".into(),
-                );
-            }
-            if summary.transitive_has_unknown_external_callees {
-                return SmtResult::Skipped(
-                    "contracts cannot be verified soundly with unknown external function calls (fail-closed)".into(),
-                );
-            }
-            if let Err(err) = func.check_call_types(module) {
-                return SmtResult::Skipped(format!(
-                    "call argument type mismatch cannot be soundly verified under current theory: {err}"
-                ));
-            }
-            if let Err(err) = func.check_return_type_soundness(module) {
-                return SmtResult::Skipped(format!(
-                    "return type mismatch cannot be soundly verified under current theory: {err}"
-                ));
-            }
-            for callee_name in &summary.transitive_callees {
-                if let Some(callee_fn) = module.functions.iter().find(|f| &f.name == callee_name) {
-                    if let Err(err) = callee_fn.check_return_type_soundness(module) {
-                        return SmtResult::Skipped(format!(
-                            "callee `{callee_name}` return type mismatch cannot be soundly verified: {err}"
-                        ));
-                    }
-                }
-            }
-        }
+    if smtlib2::is_uncontracted_ghost_helper(func, module) {
+        return SmtResult::Skipped("ghost helper function has no standalone contract".into());
+    }
+    if let Some(skip_reason) = obligations::check_verification_preconditions(func, module) {
+        return SmtResult::Skipped(skip_reason);
     }
 
     if let Some(z3_path) = find_z3_executable() {

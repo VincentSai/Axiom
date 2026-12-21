@@ -173,7 +173,15 @@ pub fn diagnose_module_with_options(
         .functions
         .iter()
         .map(|function| {
-            let has_contracts = !function.requires.is_empty() || !function.ensures.is_empty();
+            let has_return_invariant = !module
+                .expand_record_invariants_for_var("result", &function.return_type)
+                .is_empty();
+            let is_uncontracted_ghost =
+                function.is_ghost && function.ensures.is_empty() && !has_return_invariant;
+            let has_contracts = !is_uncontracted_ghost
+                && (!function.requires.is_empty()
+                    || !function.ensures.is_empty()
+                    || has_return_invariant);
             let (smt_result, obligations) = verify_function_with_obligations(function, module);
             let falsification = if check_contract_strength_flag
                 && has_contracts
@@ -529,5 +537,47 @@ mod tests {
             reports[0].violated_clause.as_deref(),
             Some("ensures: result == a + b + 1")
         );
+    }
+
+    #[test]
+    fn test_diagnostics_ghost_helper_and_return_invariant_contracts() {
+        let source = r#"
+            type Account = {
+                id: Int,
+                balance: Decimal,
+            } invariant {
+                balance >= 0.0d,
+            }
+
+            ghost fn total_balance(a: Account, b: Account) -> Decimal {
+                a.balance + b.balance
+            }
+
+            fn make_account(id: Int) -> Account {
+                Account { id: id, balance: 10.0d }
+            }
+        "#;
+        let reports = diagnose_source(source);
+        assert_eq!(reports.len(), 2);
+
+        let ghost_report = reports
+            .iter()
+            .find(|r| r.function_name.as_deref() == Some("total_balance"))
+            .expect("total_balance report should exist");
+        assert_eq!(ghost_report.status, DiagnosticStatus::Skipped);
+        assert!(!ghost_report.has_contracts);
+        assert!(ghost_report
+            .diagnosis
+            .contains("ghost helper function has no standalone contract"));
+
+        let make_report = reports
+            .iter()
+            .find(|r| r.function_name.as_deref() == Some("make_account"))
+            .expect("make_account report should exist");
+        assert!(make_report.has_contracts);
+        assert!(make_report
+            .obligations
+            .iter()
+            .any(|ob| ob.kind == ObligationKind::TypeInvariant("Account".into())));
     }
 }

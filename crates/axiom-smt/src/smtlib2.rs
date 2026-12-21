@@ -218,6 +218,58 @@ pub fn generate_smtlib2_with_module_and_obligations(
     Ok((structured.combined_query, count))
 }
 
+/// Returns the record type name if `func.return_type` is a `Record` with at least one invariant.
+pub(crate) fn return_type_invariant_record_name(
+    func: &FunctionDecl,
+    module: &Module,
+) -> Option<String> {
+    let Type::Custom(rec_name) = &func.return_type else {
+        return None;
+    };
+    module.types.iter().find_map(|def| match def {
+        TypeDef::Record {
+            name, invariants, ..
+        } if name == rec_name && !invariants.is_empty() => Some(name.clone()),
+        _ => None,
+    })
+}
+
+/// Collects expanded record invariants for all function parameters paired with their record name.
+pub(crate) fn collect_param_invariants(func: &FunctionDecl, module: &Module) -> Vec<(String, Expr)> {
+    let mut out = Vec::new();
+    for p in &func.params {
+        if let Type::Custom(rec_name) = &p.ty {
+            for inv in module.expand_record_invariants_for_var(&p.name, &p.ty) {
+                out.push((rec_name.clone(), inv));
+            }
+        }
+    }
+    out
+}
+
+/// Collects expanded record invariants for the function return value bound to `"result"`.
+pub(crate) fn collect_return_invariants(
+    func: &FunctionDecl,
+    module: &Module,
+) -> Vec<(String, Expr)> {
+    let Type::Custom(rec_name) = &func.return_type else {
+        return Vec::new();
+    };
+    module
+        .expand_record_invariants_for_var("result", &func.return_type)
+        .into_iter()
+        .map(|inv| (rec_name.clone(), inv))
+        .collect()
+}
+
+/// Returns true if `func` is a standalone uncontracted ghost helper function
+/// (no explicit `ensures` clauses and no return-type record invariant).
+pub(crate) fn is_uncontracted_ghost_helper(func: &FunctionDecl, module: &Module) -> bool {
+    func.is_ghost
+        && func.ensures.is_empty()
+        && return_type_invariant_record_name(func, module).is_none()
+}
+
 /// Translates an Axiom function with full module context into a structured SMT-LIB2 query
 /// preserving the preamble and individual obligation metadata for per-obligation diagnostics.
 pub fn generate_structured_smtlib2_with_module(
@@ -226,9 +278,6 @@ pub fn generate_structured_smtlib2_with_module(
 ) -> Result<StructuredSmtQuery, String> {
     if !func.effects.is_empty() {
         return Err(format!("function `{}` has side effects", func.name));
-    }
-    if func.ensures.is_empty() {
-        return Err(format!("function `{}` has no ensures clauses", func.name));
     }
     if func.contains_raw() {
         return Err(format!(
@@ -243,6 +292,22 @@ pub fn generate_structured_smtlib2_with_module(
         effects: vec![],
     };
     let effective_module = module.unwrap_or(&dummy_mod);
+    let param_invariants = collect_param_invariants(func, effective_module);
+    let return_invariants = collect_return_invariants(func, effective_module);
+
+    if is_uncontracted_ghost_helper(func, effective_module) {
+        return Err(format!(
+            "ghost helper function `{}` has no standalone contract",
+            func.name
+        ));
+    }
+    if func.ensures.is_empty() && return_invariants.is_empty() {
+        return Err(format!(
+            "function `{}` has no ensures clauses or return invariants",
+            func.name
+        ));
+    }
+
     let mut ctx = SmtContext::from_module(effective_module);
     ctx.current_func = Some(func);
     ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
@@ -295,9 +360,15 @@ pub fn generate_structured_smtlib2_with_module(
         var_types.insert(name.clone(), *smt_ty);
     }
 
-    // 3. Assert preconditions (Requires)
-    if !func.requires.is_empty() {
-        preamble.push_str("; Preconditions (Requires)\n");
+    // 3. Assert preconditions (Parameter Record Invariants + Requires)
+    if !param_invariants.is_empty() || !func.requires.is_empty() {
+        preamble.push_str("; Preconditions (Parameter Type Invariants and Requires)\n");
+        for (rec_name, inv) in &param_invariants {
+            let inlined_inv = inline_calls(inv, &ctx, 0)?;
+            let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
+            preamble.push_str(&format!("; Invariant for record `{rec_name}`\n"));
+            preamble.push_str(&format!("(assert {})\n", inv_expr));
+        }
         for req in &func.requires {
             let inlined_req = inline_calls(req, &ctx, 0)?;
             let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
@@ -317,7 +388,7 @@ pub fn generate_structured_smtlib2_with_module(
         bind_record_body_to_results(&inlined_body, &var_types, &mut preamble, &ctx)?;
     }
 
-    // 5. Collect structured obligations (Ensures, result bounds, arithmetic/call safety)
+    // 5. Collect structured obligations (Ensures, TypeInvariants, result bounds, arithmetic/call safety)
     let mut obligations: Vec<GeneratedObligation> = Vec::new();
     for (idx, ens) in func.ensures.iter().enumerate() {
         let inlined_ens = inline_calls(ens, &ctx, 0)?;
@@ -327,6 +398,16 @@ pub fn generate_structured_smtlib2_with_module(
             kind: ObligationKind::EnsuresClause(idx),
             description: format!("ensures clause #{idx}"),
             smt_expr: ens_expr,
+        });
+    }
+    for (idx, (rec_name, inv)) in return_invariants.iter().enumerate() {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
+        let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
+        obligations.push(GeneratedObligation {
+            id: format!("{}::inv_{rec_name}_{idx}", func.name),
+            kind: ObligationKind::TypeInvariant(rec_name.clone()),
+            description: format!("return record `{rec_name}` invariant #{idx} holds"),
+            smt_expr: inv_expr,
         });
     }
     // Safety range obligation: result Ints must not overflow 64-bit signed integer limits
@@ -357,6 +438,18 @@ pub fn generate_structured_smtlib2_with_module(
         &ctx,
         0,
     )?;
+    for (_, inv) in &param_invariants {
+        let mut inv_subs = HashMap::new();
+        collect_safety_obligations_recursive(
+            inv,
+            &var_types,
+            &mut inv_subs,
+            &[],
+            &mut subexpr_obligations,
+            &ctx,
+            0,
+        )?;
+    }
     for req in &func.requires {
         let mut req_subs = HashMap::new();
         collect_safety_obligations_recursive(
@@ -375,6 +468,18 @@ pub fn generate_structured_smtlib2_with_module(
             ens,
             &var_types,
             &mut ens_subs,
+            &[],
+            &mut subexpr_obligations,
+            &ctx,
+            0,
+        )?;
+    }
+    for (_, inv) in &return_invariants {
+        let mut inv_subs = HashMap::new();
+        collect_safety_obligations_recursive(
+            inv,
+            &var_types,
+            &mut inv_subs,
             &[],
             &mut subexpr_obligations,
             &ctx,
@@ -929,13 +1034,23 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                     let mut param_subs = HashMap::new();
 
                     for (param, arg) in target_func.params.iter().zip(inlined_args) {
-                        seq += 1;
-                        let fresh_param = ctx.alloc_fresh_id(&param.name, call_id, seq);
-                        arg_bindings.push(Expr::Let {
-                            name: fresh_param.clone(),
-                            value: Box::new(arg),
-                        });
-                        param_subs.insert(param.name.clone(), Expr::Ident(fresh_param));
+                        let is_record_param = matches!(
+                            &param.ty,
+                            Type::Custom(name) if ctx.records.contains_key(name)
+                        );
+                        if is_record_param {
+                            // Substitute flattened record arguments directly rather than emitting
+                            // an undeclared `(let ((p arg)) ...)` binding in SMT-LIB2.
+                            param_subs.insert(param.name.clone(), arg);
+                        } else {
+                            seq += 1;
+                            let fresh_param = ctx.alloc_fresh_id(&param.name, call_id, seq);
+                            arg_bindings.push(Expr::Let {
+                                name: fresh_param.clone(),
+                                value: Box::new(arg),
+                            });
+                            param_subs.insert(param.name.clone(), Expr::Ident(fresh_param));
+                        }
                     }
 
                     let replaced_body =
@@ -1587,16 +1702,17 @@ pub fn generate_precondition_check_smtlib2(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<String, String> {
-    if func.requires.is_empty() {
-        return Ok(String::new());
-    }
-
     let dummy_mod = Module {
         types: vec![],
         functions: vec![func.clone()],
         effects: vec![],
     };
     let effective_module = module.unwrap_or(&dummy_mod);
+    let param_invariants = collect_param_invariants(func, effective_module);
+    if func.requires.is_empty() && param_invariants.is_empty() {
+        return Ok(String::new());
+    }
+
     let mut ctx = SmtContext::from_module(effective_module);
     ctx.current_func = Some(func);
     ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
@@ -1630,7 +1746,13 @@ pub fn generate_precondition_check_smtlib2(
         var_types.insert(name.clone(), *smt_ty);
     }
 
-    smt.push_str("; Assert all preconditions\n");
+    smt.push_str("; Assert all parameter invariants and preconditions\n");
+    for (rec_name, inv) in &param_invariants {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
+        let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
+        smt.push_str(&format!("; Invariant for record `{rec_name}`\n"));
+        smt.push_str(&format!("(assert {})\n", inv_expr));
+    }
     for req in &func.requires {
         let inlined_req = inline_calls(req, &ctx, 0)?;
         let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
@@ -1648,16 +1770,17 @@ pub fn generate_requires_well_formedness_smtlib2(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<Option<(String, usize)>, String> {
-    if func.requires.is_empty() {
-        return Ok(None);
-    }
-
     let dummy_mod = Module {
         types: vec![],
         functions: vec![func.clone()],
         effects: vec![],
     };
     let effective_module = module.unwrap_or(&dummy_mod);
+    let param_invariants = collect_param_invariants(func, effective_module);
+    if func.requires.is_empty() && param_invariants.is_empty() {
+        return Ok(None);
+    }
+
     let mut ctx = SmtContext::from_module(effective_module);
     ctx.current_func = Some(func);
     ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
@@ -1675,7 +1798,11 @@ pub fn generate_requires_well_formedness_smtlib2(
     let mut wf_obligations = Vec::new();
     let mut prior_paths = Vec::new();
 
-    for req in &func.requires {
+    for req in param_invariants
+        .iter()
+        .map(|(_, inv)| inv)
+        .chain(func.requires.iter())
+    {
         let mut req_subs = HashMap::new();
         collect_safety_obligations_recursive(
             req,

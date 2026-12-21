@@ -635,6 +635,9 @@ fn find_record_type_for_expr(
 ) -> Option<String> {
     if let Expr::Ident(name) = base {
         for func in &module.functions {
+            if func.is_ghost {
+                continue;
+            }
             for param in &func.params {
                 if &param.name == name {
                     if let Type::Custom(ty_name) = &param.ty {

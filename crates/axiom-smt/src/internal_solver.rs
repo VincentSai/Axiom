@@ -56,6 +56,7 @@ impl Value {
 pub struct SolverContext<'a> {
     pub records: HashMap<String, Vec<(String, Type)>>,
     pub functions: HashMap<String, &'a FunctionDecl>,
+    pub module: Option<&'a Module>,
 }
 
 impl<'a> SolverContext<'a> {
@@ -76,7 +77,11 @@ impl<'a> SolverContext<'a> {
         for f in &module.functions {
             functions.insert(f.name.clone(), f);
         }
-        Self { records, functions }
+        Self {
+            records,
+            functions,
+            module: Some(module),
+        }
     }
 }
 
@@ -88,6 +93,22 @@ pub fn verify_with_internal_solver_context(
     func: &FunctionDecl,
     ctx: Option<&SolverContext>,
 ) -> SmtResult {
+    verify_with_internal_solver_impl(func, ctx, None)
+}
+
+pub(crate) fn verify_single_postcondition_with_context(
+    func: &FunctionDecl,
+    postcondition: &Expr,
+    ctx: Option<&SolverContext>,
+) -> SmtResult {
+    verify_with_internal_solver_impl(func, ctx, Some(postcondition))
+}
+
+fn verify_with_internal_solver_impl(
+    func: &FunctionDecl,
+    ctx: Option<&SolverContext>,
+    single_postcondition: Option<&Expr>,
+) -> SmtResult {
     if !func.effects.is_empty() {
         return SmtResult::Skipped(format!(
             "function `{}` has side effects {:?}",
@@ -95,8 +116,25 @@ pub fn verify_with_internal_solver_context(
         ));
     }
 
-    if func.ensures.is_empty() {
-        return SmtResult::Skipped(format!("function `{}` has no ensures clauses", func.name));
+    let param_invariants = ctx
+        .and_then(|c| c.module)
+        .map(|m| crate::smtlib2::collect_param_invariants(func, m))
+        .unwrap_or_default();
+    let return_invariants = ctx
+        .and_then(|c| c.module)
+        .map(|m| crate::smtlib2::collect_return_invariants(func, m))
+        .unwrap_or_default();
+
+    if single_postcondition.is_none() {
+        if func.is_ghost && func.ensures.is_empty() && return_invariants.is_empty() {
+            return SmtResult::Skipped("ghost helper function has no standalone contract".into());
+        }
+        if func.ensures.is_empty() && return_invariants.is_empty() {
+            return SmtResult::Skipped(format!(
+                "function `{}` has no ensures clauses",
+                func.name
+            ));
+        }
     }
 
     if contains_hole_or_unsupported(&func.body, ctx) {
@@ -125,11 +163,21 @@ pub fn verify_with_internal_solver_context(
         0.0, 1.0, -1.0, 0.5, -0.5, 2.0, 10.0, 100.0, 1000.0, 1000000.0, -1000000.0,
     ];
 
+    for (_, inv) in &param_invariants {
+        extract_constants(inv, &mut constants);
+    }
     for req in &func.requires {
         extract_constants(req, &mut constants);
     }
-    for ens in &func.ensures {
-        extract_constants(ens, &mut constants);
+    if let Some(post) = single_postcondition {
+        extract_constants(post, &mut constants);
+    } else {
+        for ens in &func.ensures {
+            extract_constants(ens, &mut constants);
+        }
+        for (_, inv) in &return_invariants {
+            extract_constants(inv, &mut constants);
+        }
     }
     extract_constants(&func.body, &mut constants);
 
@@ -157,9 +205,13 @@ pub fn verify_with_internal_solver_context(
         let mut env = HashMap::new();
         populate_env_records(point, &param_type_map, &mut env);
 
-        // 1. Evaluate requires
+        // 1. Evaluate parameter record invariants and requires
         let mut req_met = true;
-        for req in &func.requires {
+        for req in param_invariants
+            .iter()
+            .map(|(_, inv)| inv)
+            .chain(func.requires.iter())
+        {
             match eval_expr(req, &mut env.clone(), ctx) {
                 Ok(Value::Bool(true)) => {}
                 _ => {
@@ -188,12 +240,25 @@ pub fn verify_with_internal_solver_context(
         }
 
         let mut ens_met = true;
-        for ens in &func.ensures {
-            match eval_expr(ens, &mut env.clone(), ctx) {
+        if let Some(post) = single_postcondition {
+            match eval_expr(post, &mut env.clone(), ctx) {
                 Ok(Value::Bool(true)) => {}
                 _ => {
                     ens_met = false;
-                    break;
+                }
+            }
+        } else {
+            for ens in func
+                .ensures
+                .iter()
+                .chain(return_invariants.iter().map(|(_, inv)| inv))
+            {
+                match eval_expr(ens, &mut env.clone(), ctx) {
+                    Ok(Value::Bool(true)) => {}
+                    _ => {
+                        ens_met = false;
+                        break;
+                    }
                 }
             }
         }
