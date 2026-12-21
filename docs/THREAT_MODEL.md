@@ -1,0 +1,90 @@
+# Axiom Threat Model & Trusted Computing Base
+
+This document defines Axiom's **Trusted Computing Base (TCB)**, security invariants, residual risks, and an explicit boundary of what formal verification **does** and **does not** prove.
+
+---
+
+## 1. Security Objectives
+
+1. **No False Proofs**: A function MUST NOT be marked `Proved` if its verification used unsound approximations, an unsatisfiable precondition (vacuity), an ill-formed specification, a crashed/tampered solver binary, or unverified external calls.
+2. **Evidence Provenance & Freshness**: Every committed proof receipt MUST be cryptographically bound to the exact AST candidate, obligation hash, solver binary SHA-256, solver version, and `CURRENT_VERIFICATION_PROFILE`.
+3. **Fail-Closed Gates**: Missing solvers, timeouts, non-zero exit codes, floating-point taint, unknown external calls, and stale receipts MUST block promotion instead of silently succeeding.
+4. **Effect & Boundary Containment**: Pure contracted logic cannot invoke undeclared side effects or raw host namespaces (`std::`, `core::`, `alloc::`).
+5. **Spec Strength Visibility**: Detect trivially weak or vacuous-feeling contracts where mutated bodies still pass verification.
+
+---
+
+## 2. Trusted Computing Base (TCB)
+
+Any bug in the components below can compromise soundness or integrity even when Z3 returns `unsat`:
+
+| Component | Location | Trust Assumption & Implemented Controls |
+| :--- | :--- | :--- |
+| **Parser & AST** | `crates/axiom-parser`, `crates/axiom-ast` | Correctly lowers `.ax` syntax (including `requires`, `ensures`, `invariant`, `ghost fn`) into unambiguous AST nodes without silently dropping clauses or types. |
+| **Static Type & Effect Checkers** | `crates/axiom-diagnostics/src/typecheck.rs`, `crates/axiom-effects/src/checker.rs` | Rejects `Expr::Raw` in contracted functions, rejects `Decimal` + `Float` mixing, forbids calling `ghost fn` from non-ghost bodies, forbids effects on `ghost fn`, and rejects undefined/undeclared effects and `std::`/`core::`/`alloc::` host calls. |
+| **SMT-LIB2 Encoder** | `crates/axiom-smt/src/smtlib2.rs` | Faithfully encodes Axiom semantics into SMT-LIB2: 64-bit signed `Int` bounds (`I64_MIN..=I64_MAX`), fixed-point `Decimal` scale guards (`1_000_000` micros), Record flattening, hygienic call inlining, `RequiresWellFormedness`, `PreconditionSatisfiability`, arithmetic safety (`DivByZero`, `Overflow`, `DecimalScale`), `EnsuresClause(i)`, and `TypeInvariant(type_name)`. |
+| **Z3 Binary Sealing & TOCTOU Sandbox** | `crates/axiom-smt/src/z3_solver.rs`, `crates/axiom-smt/src/process_supervisor.rs` | Copies Z3 into `<temp_dir>/axiom_sealed_solvers/<sha256>/z3[.exe]`, marks it read-only (`0o500` on Unix, `readonly` on Windows), coordinates creation with an OS kernel exclusive file lock (`LockFileEx` / `flock`), verifies SHA-256 before and after execution (`verify_post_integrity()`), enforces hard deadline watchdogs, and fails closed on any non-zero exit code or stderr containing `error`. |
+| **Verification Receipts & Profile Hashing** | `crates/axiom-db/src/lib.rs` | Content-addressed receipts (`#rcpt_<sha256>`) bind `candidate_hash`, `proof_level`, `solver`, `solver_version`, `solver_sha256` (64 hex chars), `obligations_checked`, `proof_obligation_hash`, `verification_profile_hash`, and `attested_commit_hash`. Current profile: `axiom-smt-v9-transitive-callee-safety` (Schema v5). Receipts failing `is_currently_valid_proved` are downgraded to `Unverified` and re-queued. |
+| **Transpiler & Codegen Backends** | `crates/axiom-transpiler`, `crates/axiom-ffi-gen`, `crates/axiom-wit`, `crates/axiom-cli/src/bridge.rs` | Preserves semantic equivalence between verified Axiom AST and generated Rust/C/TS/WIT/Unity artifacts (including `i64` micro-scaled `Decimal` representation), and completely erases `ghost fn` declarations from all emitted targets. |
+| **Host OS, Rust Compiler & Hardware** | External | Kernel process isolation, filesystem permissions, `rustc`, and target CPU execution are outside Axiom's control. |
+
+### Defense-in-Depth Details
+
+#### 2.1 Solver Binary Integrity & TOCTOU Mitigation
+- `SealedSolverBinary::seal_from_path` hashes the source executable, acquires an OS-level lock (failing closed on timeout), publishes via temp-file + atomic rename with a "never clobber a valid winner" check, and executes version probe, well-formedness check, vacuity check, and proof query against the **sealed** path.
+- After Z3 returns `unsat`, `verify_post_integrity()` re-hashes the sealed binary; any mismatch returns `SmtResult::Unknown` rather than `Proved`.
+- `axiom-smt` invokes Z3 with `-in -smt2 -model -t:<timeout_ms>` and strips explicit `(get-model)` so `unsat` exits cleanly with status `0` and any non-zero exit (OOM, SIGSEGV, crash) is rejected fail-closed.
+
+#### 2.2 Residual Risk: Unverified `AXIOM_Z3_PATH` Trust
+- Sealing guarantees the binary did not change *between* hashing and execution (TOCTOU) and records its SHA-256 digest in receipts. It does **not** by itself verify an upstream vendor signature on an arbitrary binary supplied via `AXIOM_Z3_PATH`. Production CI/release environments should pin expected Z3 SHA-256 digests using `axiom solver-info --json`.
+
+#### 2.3 Float Fail-Closed & Decimal Isolation
+- IEEE-754 floating-point arithmetic (NaN, Inf, `-0.0`, rounding, non-associativity) diverges from Z3's mathematical `Real` theory.
+- `ModuleCapabilityMap` computes transitive float taint across call graphs. Contracted functions that transitively touch `Float` return `SmtResult::Skipped` (fail-closed), blocking false `Proved` results.
+- `Decimal` is modeled and transpiled as exact 64-bit integer micros (`1_000_000`). Mixing `Decimal` and `Float` is a hard `TypeError`.
+
+#### 2.4 Verification Receipt Integrity
+- Receipt validity (`VerificationReceipt::is_currently_valid_proved`) requires all four conditions:
+  1. `proof_level == ProofLevel::Proved`
+  2. `verification_profile_hash == current_verification_profile_hash()`
+  3. `solver_sha256` is present and consists of 64 valid hex digits
+  4. `solver_version` is non-empty and not `"unknown"`
+- Legacy receipts (e.g., Schema v3 without `solver_sha256` or receipts from older verification profiles) are invalidated and re-added to `pending_holes` for re-verification.
+
+#### 2.5 Effect & FFI Boundaries
+- `axiom-effects` rejects undefined effects, undeclared transitive effect calls, and raw `std::` / `core::` / `alloc::` calls in Axiom bodies.
+- Foreign code invoked through declared `effect` handlers, generated C-ABI/FFI glue, WIT components, or Unity P/Invoke bridges sits **outside** the SMT proof boundary. Axiom enforces the signature and type marshaling generated at the boundary, not the internal behavior of host implementations.
+- `ghost fn` declarations are proof-only: they cannot declare effects, cannot be called from runtime function bodies, and are erased from transpiled/FFI/WIT/Unity outputs so they cannot introduce runtime side effects or ABI drift.
+
+#### 2.6 Spec-vs-Intent Gap & `--check-contract-strength`
+- A mathematically sound proof only verifies that the implementation satisfies the **written** contract — not that the written contract captures human/business **intent**. Overly weak postconditions (e.g., `ensures { result == result }` or `ensures { true }`) or redundant checks can produce a genuine `Proved` status while allowing buggy implementations.
+- **Defense**: Run `axiom verify <file> --check-contract-strength` (combinable with `--json` and `--strict`). It mutates the function body and re-verifies each mutant against the contract:
+  - `FalsificationStatus::Strong`: every tested mutant was killed (rejected by verification).
+  - `FalsificationStatus::WeakContract`: one or more mutants survived (`surviving_mutants: Vec<SurvivingMutant>` with `{ mutation, mutated_expr, proof_level }`), printing a `WEAK CONTRACT WARNING` in human output.
+  - `FalsificationStatus::Skipped`: falsification could not run (e.g., no contracts or unsupported construct).
+- Mutation falsification improves confidence that contracts are non-trivial, but it is heuristic (bounded by the generated mutant set) and cannot replace human specification review.
+
+---
+
+## 3. What IS Covered by Axiom Proofs
+
+For a pure, hole-free, `Float`-free, `Expr::Raw`-free function with status `Proved` under Microsoft Z3:
+
+- **Precondition Well-Formedness (`RequiresWellFormedness`)**: `requires` clauses are themselves free of undefined operations (e.g., division by zero or overflow inside `requires`).
+- **Precondition Satisfiability (`PreconditionSatisfiability`)**: `requires` clauses are logically satisfiable (`sat`), preventing vacuous pseudo-proofs.
+- **Postcondition Satisfaction (`EnsuresClause(usize)`)**: For all inputs satisfying `requires` and parameter type invariants (within 64-bit signed `Int` bounds), every `ensures` clause holds.
+- **Record Type Invariants (`TypeInvariant(String)`)**: Invariants on Record parameters are assumed as preconditions, and invariants on Record return values are proved as postconditions.
+- **Arithmetic Safety**: Absence of division/modulo by zero (`DivByZero`), 64-bit signed integer overflow (`Overflow`), and fixed-point micro-scale hazards (`DecimalScale`) across body, contracts, and transitively inlined pure callees.
+- **Call-Site Preconditions**: Pure callees invoked within the function satisfy their own declared `requires` clauses at the call site.
+- **Dependent-Closure Cascade Safety**: In `AgentTaskPool` / `VerifiedWorkspace`, concurrent 3-way AST merges re-verify the downstream contracted closure (`verify_dependent_closure`) before committing.
+
+## 4. What IS NOT Covered by Axiom Proofs
+
+- **Specification-to-Intent Equivalence**: Whether `requires` / `ensures` / `invariant` actually express the desired business rules (mitigated partly by `--check-contract-strength` and human review).
+- **Floating-Point (`Float`) Contracted Functions**: Fail-closed (`Skipped`) due to IEEE-754 vs. `Real` divergence.
+- **Sampled / Heuristic Results**: `DiagnosticStatus::Sampled` / `ProofLevel::Sampled` only checks a bounded discrete grid. It is **not** a proof and is rejected by `--strict` and `assemble_verified_module()`.
+- **Effectful Functions & External Host Code**: Functions performing declared `effect` operations, unknown external callees (fail-closed `Skipped` if contracted), and host runtime implementations behind FFI/WIT/Unity boundaries.
+- **Non-Linear / Timeout-Bound Formulas**: Queries returning `Unknown` fail closed and carry no proof guarantee.
+- **Unverified Overrides**: Artifacts emitted with `--unsafe-unverified` bypass the verification gate entirely.
+- **Runtime Resource & Side-Channel Properties**: Memory usage, latency, timing side channels, OS scheduling, power loss, and hardware faults.
+- **Compiler / Solver Bugs**: Soundness defects in `axiom-parser`, `axiom-smt`, `axiom-transpiler`, Z3 itself, or `rustc`.
