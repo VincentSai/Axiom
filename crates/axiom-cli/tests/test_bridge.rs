@@ -83,6 +83,59 @@ fn unity_bridge_generates_native_double_buffer_asset_registry_and_runner() {
     assert!(runner.contains("Input.GetButton(\"Fire1\")"));
 }
 
+#[test]
+fn unity_bridge_erases_ghost_functions_and_ignores_record_invariants() {
+    let temp = TestDirectory::new();
+    let source = temp.write(
+        "ghost_game.ax",
+        r#"
+        type EntitySnapshot = { id: Int, health: Decimal } invariant { health >= 0.0 }
+        type PlayerInput = { move_x: Float }
+
+        ghost fn total_health(a: EntitySnapshot, b: EntitySnapshot) -> Decimal {
+            a.health + b.health
+        }
+
+        fn update(snapshot: EntitySnapshot, input: PlayerInput) -> EntitySnapshot {
+            snapshot
+        }
+        "#,
+    );
+    let output_dir = temp.path().join("unity");
+
+    let output = axiom(&[
+        "bridge",
+        path_text(&source),
+        "--target",
+        "unity",
+        "--out",
+        path_text(&output_dir),
+        "--library-name",
+        "axiom_ghost_test",
+    ]);
+    assert_success(&output);
+
+    for file_name in [
+        "AxiomNative.cs",
+        "AxiomDoubleBuffer.cs",
+        "AxiomAssetRegistry.cs",
+        "AxiomRunner.cs",
+    ] {
+        let content = read_generated(&output_dir, file_name);
+        assert!(
+            !content.contains("total_health"),
+            "ghost fn leaked into {file_name}:\n{content}"
+        );
+        assert!(
+            !content.contains("invariant"),
+            "record invariant leaked into {file_name}:\n{content}"
+        );
+    }
+
+    let double_buffer = read_generated(&output_dir, "AxiomDoubleBuffer.cs");
+    assert!(double_buffer.contains("struct EntitySnapshot"));
+}
+
 fn axiom(arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_axiom"))
         .args(arguments)

@@ -102,7 +102,7 @@ pub fn compute_function_hash(func: &FunctionDecl) -> NodeHash {
     compute_hash("fn", func)
 }
 
-/// Computes the content identifier of a function's specification contract (signature, effects, requires, ensures).
+/// Computes the content identifier of a function's specification contract (signature, effects, requires, ensures, ghost flag).
 /// This purposefully excludes the function body implementation, allowing independent hole-filling.
 pub fn compute_contract_hash(func: &FunctionDecl) -> NodeHash {
     #[derive(Serialize)]
@@ -113,6 +113,7 @@ pub fn compute_contract_hash(func: &FunctionDecl) -> NodeHash {
         effects: &'a [String],
         requires: &'a [Expr],
         ensures: &'a [Expr],
+        is_ghost: bool,
     }
     let payload = ContractPayload {
         name: &func.name,
@@ -121,6 +122,7 @@ pub fn compute_contract_hash(func: &FunctionDecl) -> NodeHash {
         effects: &func.effects,
         requires: &func.requires,
         ensures: &func.ensures,
+        is_ghost: func.is_ghost,
     };
     compute_hash("contract", &payload)
 }
@@ -150,6 +152,7 @@ pub fn compute_proof_obligation_hash(func: &FunctionDecl) -> NodeHash {
         requires: &'a [Expr],
         ensures: &'a [Expr],
         effects: &'a [String],
+        is_ghost: bool,
     }
     let payload = ObligationPayload {
         target_function: &func.name,
@@ -158,6 +161,7 @@ pub fn compute_proof_obligation_hash(func: &FunctionDecl) -> NodeHash {
         requires: &func.requires,
         ensures: &func.ensures,
         effects: &func.effects,
+        is_ghost: func.is_ghost,
     };
     compute_hash("obl", &payload)
 }
@@ -2127,6 +2131,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Hole("h1".into()),
+            is_ghost: false,
         });
         mod0.functions.push(FunctionDecl {
             name: "f2".into(),
@@ -2136,6 +2141,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Hole("h2".into()),
+            is_ghost: false,
         });
         mod0.functions.push(FunctionDecl {
             name: "f3".into(),
@@ -2145,6 +2151,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Hole("h3".into()),
+            is_ghost: false,
         });
         let root0 = compute_module_hash(&mod0);
 
@@ -2294,6 +2301,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Hole("h1".into()),
+            is_ghost: false,
         });
         let root0 = compute_module_hash(&mod0);
 
@@ -2892,6 +2900,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Literal(axiom_ast::Literal::Int(0)),
+            is_ghost: false,
         };
         let env_hash = NodeHash("#env_dummy".into());
         let cand_hash = NodeHash("#cand_dummy".into());

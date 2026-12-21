@@ -106,3 +106,40 @@ fn test_generates_nested_decimal_types() {
         wit
     );
 }
+
+#[test]
+fn wit_erases_ghost_functions_and_handles_ghost_only_modules() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0,
+        }
+
+        ghost fn total_balance(a: Account, b: Account) -> Decimal {
+            a.balance + b.balance
+        }
+
+        fn get_id(a: Account) -> Int {
+            a.id
+        }
+    "#;
+
+    let wit = generate_wit_from_source(source, "axiom:accounts").expect("WIT should generate");
+    assert!(wit.contains("record account {"));
+    assert!(wit.contains("export get-id: func(a: account) -> s64;"));
+    assert!(
+        !wit.contains("total-balance") && !wit.contains("total_balance"),
+        "ghost fn must be erased from WIT:\n{wit}"
+    );
+
+    let ghost_only = r#"
+        type Account = { id: Int } invariant { id > 0 }
+        ghost fn valid_id(a: Account) -> Bool { a.id > 0 }
+    "#;
+    let wit_ghost_only =
+        generate_wit_from_source(ghost_only, "axiom:ghost-only").expect("WIT should generate");
+    assert!(!wit_ghost_only.contains("valid-id"));
+    assert!(!wit_ghost_only.contains("use types."));
+}

@@ -183,6 +183,26 @@ impl CallGraph {
             }
         }
 
+        for ty_def in &module.types {
+            if let crate::TypeDef::Record {
+                name, invariants, ..
+            } = ty_def
+            {
+                for inv in invariants {
+                    visit_expr(inv, &mut |e| {
+                        if let Expr::Call { callee, .. } = e {
+                            if let Expr::Ident(ref callee_name) = **callee {
+                                if known_functions.contains(callee_name.as_str()) {
+                                    graph.function_calls.add_call(name, callee_name);
+                                }
+                                graph.add_edge_internal(name, callee_name);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
         graph
     }
 

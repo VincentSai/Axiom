@@ -84,14 +84,15 @@ pub fn generate_wit(module: &Module, package_name: &str) -> Result<String, WitEr
     for effect in &module.effects {
         output.push_str(&format!("    import {};\n", wit_identifier(&effect.name)));
     }
-    if !type_names.is_empty() && !module.functions.is_empty() {
+    let has_runtime_functions = module.functions.iter().any(|function| !function.is_ghost);
+    if !type_names.is_empty() && has_runtime_functions {
         output.push('\n');
         render_use(&mut output, &type_names, 4);
     }
-    if (!type_names.is_empty() || !module.effects.is_empty()) && !module.functions.is_empty() {
+    if (!type_names.is_empty() || !module.effects.is_empty()) && has_runtime_functions {
         output.push('\n');
     }
-    for function in &module.functions {
+    for function in module.functions.iter().filter(|f| !f.is_ghost) {
         render_function_export(&mut output, function)?;
     }
     output.push_str("}\n");
@@ -146,7 +147,7 @@ fn type_definition_name(definition: &TypeDef) -> &str {
 
 fn render_type_definition(output: &mut String, definition: &TypeDef) -> Result<(), WitError> {
     match definition {
-        TypeDef::Record { name, fields } => {
+        TypeDef::Record { name, fields, .. } => {
             output.push_str(&format!("    record {} {{\n", wit_identifier(name)));
             for field in fields {
                 output.push_str(&format!(

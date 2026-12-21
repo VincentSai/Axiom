@@ -79,7 +79,7 @@ namespace Axiom.Generated
     let mut has_input = false;
     let mut has_visual_event = false;
     for definition in &module.types {
-        if let TypeDef::Record { name, fields } = definition {
+        if let TypeDef::Record { name, fields, .. } = definition {
             has_snapshot |= name == "EntitySnapshot";
             has_input |= name == "PlayerInput";
             has_visual_event |= name == "VisualEvent";
@@ -293,7 +293,7 @@ fn render_registry_lookup(
 
 fn render_runner(module: &Module) -> String {
     let player_input = module.types.iter().find_map(|definition| match definition {
-        TypeDef::Record { name, fields } if name == "PlayerInput" => Some(fields.as_slice()),
+        TypeDef::Record { name, fields, .. } if name == "PlayerInput" => Some(fields.as_slice()),
         _ => None,
     });
 

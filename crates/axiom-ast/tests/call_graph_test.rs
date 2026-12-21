@@ -13,6 +13,7 @@ fn simple_func(name: &str, body: Expr) -> FunctionDecl {
         requires: Vec::new(),
         ensures: Vec::new(),
         body,
+        is_ghost: false,
     }
 }
 
@@ -31,6 +32,7 @@ fn call_func(name: &str, callee: &str) -> FunctionDecl {
             callee: Box::new(Expr::Ident(callee.to_string())),
             args: vec![Expr::Ident("x".to_string())],
         },
+        is_ghost: false,
     }
 }
 
@@ -124,6 +126,7 @@ fn test_type_dependency_impact() {
                 name: "id".to_string(),
                 ty: Type::Int,
             }],
+            invariants: Vec::new(),
         }],
         effects: Vec::new(),
         functions: vec![func_u],

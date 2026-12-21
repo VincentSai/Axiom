@@ -111,3 +111,39 @@ fn exporting_an_unknown_hash_reports_the_missing_module() {
     let error = export_database_module(&database, &unknown).unwrap_err();
     assert!(matches!(error, VfsError::ModuleNotFound(hash) if hash == unknown));
 }
+
+#[test]
+fn record_invariants_and_ghost_functions_round_trip_without_hash_drift() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            id > 0,
+            balance >= 0.0,
+        }
+
+        ghost fn total_balance(a: Account, b: Account) -> Decimal {
+            a.balance + b.balance
+        }
+
+        fn deposit(a: Account, amount: Decimal) -> Account
+            requires { amount >= 0.0 }
+            ensures { result.balance == total_balance(a, { ...a, balance: amount }) }
+        {
+            { ...a, balance: a.balance + amount }
+        }
+    "#;
+
+    let original = parse_module(source).expect("module with invariant and ghost fn should parse");
+    let projected = export_module_to_source(&original);
+    assert!(projected.contains("invariant {"));
+    assert!(projected.contains("ghost fn total_balance("));
+
+    let reparsed = parse_module(&projected).expect("projected source should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}

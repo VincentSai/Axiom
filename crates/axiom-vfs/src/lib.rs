@@ -139,7 +139,11 @@ impl Projection {
 
     fn type_definition(&mut self, definition: &TypeDef) {
         match definition {
-            TypeDef::Record { name, fields } => {
+            TypeDef::Record {
+                name,
+                fields,
+                invariants,
+            } => {
                 writeln!(self.source, "type {name} = {{").expect("writing to a String cannot fail");
                 for field in fields {
                     writeln!(
@@ -151,6 +155,14 @@ impl Projection {
                     .expect("writing to a String cannot fail");
                 }
                 self.source.push('}');
+                if !invariants.is_empty() {
+                    self.source.push_str(" invariant {");
+                    for clause in invariants {
+                        write!(self.source, "\n    {},", format_expr(clause, 0))
+                            .expect("writing to a String cannot fail");
+                    }
+                    self.source.push_str("\n}");
+                }
             }
             TypeDef::Enum { name, variants } => {
                 write!(self.source, "type {name} =").expect("writing to a String cannot fail");
@@ -195,7 +207,9 @@ impl Projection {
     }
 
     fn function(&mut self, function: &FunctionDecl) {
-        write!(self.source, "fn {}(", function.name).expect("writing to a String cannot fail");
+        let keyword = if function.is_ghost { "ghost fn" } else { "fn" };
+        write!(self.source, "{keyword} {}(", function.name)
+            .expect("writing to a String cannot fail");
         self.params(&function.params);
         write!(self.source, ") -> {}", format_type(&function.return_type))
             .expect("writing to a String cannot fail");

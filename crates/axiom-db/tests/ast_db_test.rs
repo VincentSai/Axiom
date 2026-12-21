@@ -14,6 +14,7 @@ fn sample_module() -> Module {
                 name: "balance".into(),
                 ty: Type::Int,
             }],
+            invariants: vec![],
         }],
         functions: vec![FunctionDecl {
             name: "balance".into(),
@@ -29,6 +30,7 @@ fn sample_module() -> Module {
                 target: Box::new(Expr::Ident("account".into())),
                 field: "balance".into(),
             },
+            is_ghost: false,
         }],
         effects: vec![EffectDecl {
             name: "Audit".into(),
@@ -909,6 +911,7 @@ fn test_mainline_commits_and_reattestation() {
             }),
         }],
         body: Expr::Hole("hole_1".into()),
+        is_ghost: false,
     };
 
     let module = Module {
@@ -1418,6 +1421,7 @@ fn test_nested_hole_repeated_reattestation_success() {
                 op: BinaryOperator::Add,
                 right: Box::new(Expr::Hole("inner_hole".into())),
             },
+            is_ghost: false,
         }],
         effects: vec![],
     };
@@ -1761,6 +1765,7 @@ fn test_v3_database_golden_fixture_migration_to_v4() {
         requires: vec![],
         ensures: vec![],
         body: Expr::Hole("h1".into()),
+        is_ghost: false,
     };
     let initial_mod = Module {
         types: vec![],
@@ -1805,6 +1810,7 @@ fn test_v3_database_golden_fixture_migration_to_v4() {
         requires: vec![],
         ensures: vec![],
         body: parsed_cand,
+        is_ghost: false,
     };
     let landed_mod = Module {
         types: vec![],
@@ -1962,5 +1968,70 @@ fn test_verification_profile_v9_invalidates_v8_receipts() {
     assert!(
         rcpt_v9.is_currently_valid_proved(&current_v9_profile),
         "v9 receipt with valid sha256 and version must be accepted under current v9 profile"
+    );
+}
+
+#[test]
+fn canonical_hashes_change_for_record_invariants_and_ghost_flag() {
+    let base_record = TypeDef::Record {
+        name: "Account".into(),
+        fields: vec![axiom_ast::FieldDef {
+            name: "balance".into(),
+            ty: Type::Int,
+        }],
+        invariants: vec![],
+    };
+    let with_invariant = TypeDef::Record {
+        name: "Account".into(),
+        fields: vec![axiom_ast::FieldDef {
+            name: "balance".into(),
+            ty: Type::Int,
+        }],
+        invariants: vec![Expr::BinaryOp {
+            left: Box::new(Expr::Ident("balance".into())),
+            op: axiom_ast::BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(Expr::Literal(axiom_ast::Literal::Int(0))),
+        }],
+    };
+    assert_ne!(
+        compute_type_hash(&base_record),
+        compute_type_hash(&with_invariant),
+        "changing a record invariant must change its canonical type hash"
+    );
+
+    let runtime_fn = FunctionDecl {
+        name: "is_nonneg".into(),
+        params: vec![FunctionParam {
+            name: "x".into(),
+            ty: Type::Int,
+        }],
+        return_type: Type::Bool,
+        effects: vec![],
+        requires: vec![],
+        ensures: vec![],
+        body: Expr::BinaryOp {
+            left: Box::new(Expr::Ident("x".into())),
+            op: axiom_ast::BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(Expr::Literal(axiom_ast::Literal::Int(0))),
+        },
+        is_ghost: false,
+    };
+    let mut ghost_fn = runtime_fn.clone();
+    ghost_fn.is_ghost = true;
+
+    assert_ne!(
+        compute_function_hash(&runtime_fn),
+        compute_function_hash(&ghost_fn),
+        "changing is_ghost must change compute_function_hash"
+    );
+    assert_ne!(
+        compute_contract_hash(&runtime_fn),
+        compute_contract_hash(&ghost_fn),
+        "changing is_ghost must change compute_contract_hash"
+    );
+    assert_ne!(
+        axiom_db::compute_proof_obligation_hash(&runtime_fn),
+        axiom_db::compute_proof_obligation_hash(&ghost_fn),
+        "changing is_ghost must change compute_proof_obligation_hash"
     );
 }

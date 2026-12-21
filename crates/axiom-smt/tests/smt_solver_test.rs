@@ -783,6 +783,7 @@ fn smtlib2_rejects_function_containing_expr_raw() {
             right: Box::new(Expr::Literal(Literal::Int(0))),
         }],
         body: Expr::Raw("x + 1".into()),
+        is_ghost: false,
     };
 
     let res = axiom_smt::generate_smtlib2(&func);

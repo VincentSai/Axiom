@@ -63,7 +63,7 @@ impl<'a> SmtContext<'a> {
     pub fn from_module(module: &'a Module) -> Self {
         let mut records = HashMap::new();
         for ty_def in &module.types {
-            if let TypeDef::Record { name, fields } = ty_def {
+            if let TypeDef::Record { name, fields, .. } = ty_def {
                 records.insert(
                     name.clone(),
                     fields
@@ -590,7 +590,7 @@ pub fn collect_module_reserved_names(module: &Module) -> HashSet<String> {
 
     for ty in &module.types {
         match ty {
-            TypeDef::Record { name, fields } => {
+            TypeDef::Record { name, fields, .. } => {
                 names.insert(name.clone());
                 for f in fields {
                     names.insert(f.name.clone());
