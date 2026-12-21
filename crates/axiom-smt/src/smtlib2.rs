@@ -7,6 +7,37 @@ use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
 };
 
+use crate::obligations::ObligationKind;
+
+/// A single generated SMT proof obligation with structured metadata.
+#[derive(Debug, Clone)]
+pub struct GeneratedObligation {
+    pub id: String,
+    pub kind: ObligationKind,
+    pub description: String,
+    /// SMT-LIB2 boolean formula that must hold (asserted negated during `check-sat`).
+    pub smt_expr: String,
+}
+
+/// Structured SMT-LIB2 verification query supporting both fast-path combined checking
+/// and slow-path per-obligation isolation without rebuilding declarations or body bindings.
+#[derive(Debug, Clone)]
+pub struct StructuredSmtQuery {
+    /// Header, declarations, input range bounds, preconditions, and function body binding.
+    pub preamble: String,
+    /// Combined whole-function SMT-LIB2 script (identical to `generate_smtlib2_with_module`).
+    pub combined_query: String,
+    /// Ordered list of all obligations combined in `combined_query`.
+    pub obligations: Vec<GeneratedObligation>,
+}
+
+#[derive(Debug, Clone)]
+struct SafetyObligation {
+    smt_expr: String,
+    kind: ObligationKind,
+    description: String,
+}
+
 /// Minimum boundary of signed 64-bit physical machine word integer.
 pub const I64_MIN: i64 = -9223372036854775808;
 /// Maximum boundary of signed 64-bit physical machine word integer.
@@ -182,6 +213,17 @@ pub fn generate_smtlib2_with_module_and_obligations(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<(String, usize), String> {
+    let structured = generate_structured_smtlib2_with_module(func, module)?;
+    let count = structured.obligations.len();
+    Ok((structured.combined_query, count))
+}
+
+/// Translates an Axiom function with full module context into a structured SMT-LIB2 query
+/// preserving the preamble and individual obligation metadata for per-obligation diagnostics.
+pub fn generate_structured_smtlib2_with_module(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+) -> Result<StructuredSmtQuery, String> {
     if !func.effects.is_empty() {
         return Err(format!("function `{}` has side effects", func.name));
     }
@@ -205,10 +247,10 @@ pub fn generate_smtlib2_with_module_and_obligations(
     ctx.current_func = Some(func);
     ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
 
-    let mut smt = String::new();
-    smt.push_str("; Axiom Formal Verification Query for: ");
-    smt.push_str(&func.name);
-    smt.push_str("\n(reset)\n(set-logic ALL)\n(set-option :produce-models true)\n\n");
+    let mut preamble = String::new();
+    preamble.push_str("; Axiom Formal Verification Query for: ");
+    preamble.push_str(&func.name);
+    preamble.push_str("\n(reset)\n(set-logic ALL)\n(set-option :produce-models true)\n\n");
 
     // 1. Declare parameters (flattening records into scalar constants)
     let mut flat_params = Vec::new();
@@ -216,7 +258,7 @@ pub fn generate_smtlib2_with_module_and_obligations(
         flatten_type_to_smt(&p.name, &p.ty, &ctx.records, &mut flat_params, 0)?;
     }
     for (name, smt_ty) in &flat_params {
-        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+        preamble.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
     }
 
     // 2. Declare result variable (or flattened result record fields)
@@ -229,21 +271,21 @@ pub fn generate_smtlib2_with_module_and_obligations(
         0,
     )?;
     for (name, smt_ty) in &flat_results {
-        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+        preamble.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
     }
-    smt.push('\n');
+    preamble.push('\n');
 
     // 2.5 Physical representation bounds: 64-bit signed integer range for inputs
-    smt.push_str("; Physical representation bounds: 64-bit signed integer range for inputs\n");
+    preamble.push_str("; Physical representation bounds: 64-bit signed integer range for inputs\n");
     for (name, smt_ty) in &flat_params {
         if *smt_ty == "Int" {
-            smt.push_str(&format!(
+            preamble.push_str(&format!(
                 "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
                 name, name
             ));
         }
     }
-    smt.push('\n');
+    preamble.push('\n');
 
     let mut var_types: HashMap<String, &'static str> = HashMap::new();
     for (name, smt_ty) in &flat_params {
@@ -255,48 +297,56 @@ pub fn generate_smtlib2_with_module_and_obligations(
 
     // 3. Assert preconditions (Requires)
     if !func.requires.is_empty() {
-        smt.push_str("; Preconditions (Requires)\n");
+        preamble.push_str("; Preconditions (Requires)\n");
         for req in &func.requires {
             let inlined_req = inline_calls(req, &ctx, 0)?;
             let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
-            smt.push_str(&format!("(assert {})\n", req_expr));
+            preamble.push_str(&format!("(assert {})\n", req_expr));
         }
-        smt.push('\n');
+        preamble.push('\n');
     }
 
     // 4. Bind function body to result
-    smt.push_str("; Function Body Definition\n");
+    preamble.push_str("; Function Body Definition\n");
     let inlined_body = inline_calls(&func.body, &ctx, 0)?;
     if flat_results.len() == 1 && flat_results[0].0 == "result" {
         let body_expr = expr_to_smt(&inlined_body, &var_types, &ctx)?;
-        smt.push_str(&format!("(assert (= result {}))\n\n", body_expr));
+        preamble.push_str(&format!("(assert (= result {}))\n\n", body_expr));
     } else {
         // Returned a record: bind individual fields if body is a RecordInit or let block
-        bind_record_body_to_results(&inlined_body, &var_types, &mut smt, &ctx)?;
+        bind_record_body_to_results(&inlined_body, &var_types, &mut preamble, &ctx)?;
     }
 
-    // 5. Assert negation of postconditions (Ensures) and safety/contract obligations
-    smt.push_str(
-        "; Goal: Find any counterexample violating Ensures clauses, Call-Site Preconditions, or 64-bit range safety\n",
-    );
-    let mut obligations = Vec::new();
-    for ens in &func.ensures {
+    // 5. Collect structured obligations (Ensures, result bounds, arithmetic/call safety)
+    let mut obligations: Vec<GeneratedObligation> = Vec::new();
+    for (idx, ens) in func.ensures.iter().enumerate() {
         let inlined_ens = inline_calls(ens, &ctx, 0)?;
         let ens_expr = expr_to_smt(&inlined_ens, &var_types, &ctx)?;
-        obligations.push(ens_expr);
+        obligations.push(GeneratedObligation {
+            id: format!("{}::ensures_{idx}", func.name),
+            kind: ObligationKind::EnsuresClause(idx),
+            description: format!("ensures clause #{idx}"),
+            smt_expr: ens_expr,
+        });
     }
     // Safety range obligation: result Ints must not overflow 64-bit signed integer limits
     for (name, smt_ty) in &flat_results {
         if *smt_ty == "Int" {
-            obligations.push(format!(
+            let expr = format!(
                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                 name, name
-            ));
+            );
+            obligations.push(GeneratedObligation {
+                id: format!("{}::overflow_{name}", func.name),
+                kind: ObligationKind::Overflow,
+                description: format!("result `{name}` fits in signed 64-bit integer range"),
+                smt_expr: expr,
+            });
         }
     }
 
     // Collect arithmetic safety and callee contract obligations across body, requires, and ensures clauses
-    let mut subexpr_obligations = Vec::new();
+    let mut subexpr_obligations: Vec<SafetyObligation> = Vec::new();
     let mut safety_subs = HashMap::new();
     collect_safety_obligations_recursive(
         &func.body,
@@ -331,30 +381,44 @@ pub fn generate_smtlib2_with_module_and_obligations(
             0,
         )?;
     }
+    let mut safety_idx = 0usize;
     for safe_ob in subexpr_obligations {
-        if !obligations.contains(&safe_ob) {
-            obligations.push(safe_ob);
+        if !obligations.iter().any(|ob| ob.smt_expr == safe_ob.smt_expr) {
+            obligations.push(GeneratedObligation {
+                id: format!("{}::safety_{safety_idx}", func.name),
+                kind: safe_ob.kind,
+                description: safe_ob.description,
+                smt_expr: safe_ob.smt_expr,
+            });
+            safety_idx += 1;
         }
     }
 
-    let obligations_count = obligations.len();
+    let mut combined_query = preamble.clone();
+    combined_query.push_str(
+        "; Goal: Find any counterexample violating Ensures clauses, Call-Site Preconditions, or 64-bit range safety\n",
+    );
 
     if obligations.len() == 1 {
-        smt.push_str(&format!("(assert (not {}))\n\n", obligations[0]));
+        combined_query.push_str(&format!("(assert (not {}))\n\n", obligations[0].smt_expr));
     } else {
         let mut all_obs = String::from("(and");
         for ob in &obligations {
             all_obs.push(' ');
-            all_obs.push_str(ob);
+            all_obs.push_str(&ob.smt_expr);
         }
         all_obs.push(')');
-        smt.push_str(&format!("(assert (not {}))\n\n", all_obs));
+        combined_query.push_str(&format!("(assert (not {}))\n\n", all_obs));
     }
 
     // 6. Check satisfiability and retrieve model on counterexample
-    smt.push_str("(check-sat)\n(get-model)\n");
+    combined_query.push_str("(check-sat)\n(get-model)\n");
 
-    Ok((smt, obligations_count))
+    Ok(StructuredSmtQuery {
+        preamble,
+        combined_query,
+        obligations,
+    })
 }
 
 fn flatten_type_to_smt(
@@ -1654,12 +1718,12 @@ pub fn generate_requires_well_formedness_smtlib2(
 
     let obligations_count = wf_obligations.len();
     if wf_obligations.len() == 1 {
-        smt.push_str(&format!("(assert (not {}))\n\n", wf_obligations[0]));
+        smt.push_str(&format!("(assert (not {}))\n\n", wf_obligations[0].smt_expr));
     } else {
         let mut all_obs = String::from("(and");
         for ob in &wf_obligations {
             all_obs.push(' ');
-            all_obs.push_str(ob);
+            all_obs.push_str(&ob.smt_expr);
         }
         all_obs.push(')');
         smt.push_str(&format!("(assert (not {}))\n\n", all_obs));
@@ -1753,8 +1817,10 @@ fn infer_expr_type(
 
 fn emit_safety_obligation(
     basic_ob: String,
+    kind: ObligationKind,
+    description: impl Into<String>,
     path_conditions: &[String],
-    obligations: &mut Vec<String>,
+    obligations: &mut Vec<SafetyObligation>,
 ) {
     let final_ob = if path_conditions.is_empty() {
         basic_ob
@@ -1770,8 +1836,12 @@ fn emit_safety_obligation(
         format!("(=> {} {})", cond_str, basic_ob)
     };
 
-    if !obligations.contains(&final_ob) {
-        obligations.push(final_ob);
+    if !obligations.iter().any(|existing| existing.smt_expr == final_ob) {
+        obligations.push(SafetyObligation {
+            smt_expr: final_ob,
+            kind,
+            description: description.into(),
+        });
     }
 }
 
@@ -1872,7 +1942,7 @@ fn collect_safety_obligations_recursive(
     var_types: &HashMap<String, &'static str>,
     subs: &mut HashMap<String, Expr>,
     path_conditions: &[String],
-    obligations: &mut Vec<String>,
+    obligations: &mut Vec<SafetyObligation>,
     ctx: &SmtContext,
     depth: usize,
 ) -> Result<(), String> {
@@ -2018,7 +2088,13 @@ fn collect_safety_obligations_recursive(
                             "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                             op_smt, op_smt
                         );
-                        emit_safety_obligation(ob, path_conditions, obligations);
+                        emit_safety_obligation(
+                            ob,
+                            ObligationKind::Overflow,
+                            "addition does not overflow signed 64-bit integer range",
+                            path_conditions,
+                            obligations,
+                        );
                     }
                     BinaryOperator::Subtract => {
                         let op_smt = format!("(- {} {})", l_smt, r_smt);
@@ -2026,7 +2102,13 @@ fn collect_safety_obligations_recursive(
                             "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                             op_smt, op_smt
                         );
-                        emit_safety_obligation(ob, path_conditions, obligations);
+                        emit_safety_obligation(
+                            ob,
+                            ObligationKind::Overflow,
+                            "subtraction does not overflow signed 64-bit integer range",
+                            path_conditions,
+                            obligations,
+                        );
                     }
                     BinaryOperator::Multiply => {
                         if lt == Some(Type::Decimal) && rt == Some(Type::Decimal) {
@@ -2036,7 +2118,13 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 170141183460469231731687303715884105728)) (<= {} 170141183460469231731687303715884105727))",
                                 intermediate, intermediate
                             );
-                            emit_safety_obligation(intermediate_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                intermediate_ob,
+                                ObligationKind::DecimalScale,
+                                "decimal multiplication intermediate fits in signed 128-bit range",
+                                path_conditions,
+                                obligations,
+                            );
 
                             // 2. i64 result safety obligation after fixed-point scaling recovery
                             let scaled = emit_trunc_div_smt(&intermediate, "1000000");
@@ -2044,7 +2132,13 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 scaled, scaled
                             );
-                            emit_safety_obligation(result_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                result_ob,
+                                ObligationKind::DecimalScale,
+                                "scaled decimal multiplication result fits in signed 64-bit range",
+                                path_conditions,
+                                obligations,
+                            );
                         } else if (lt == Some(Type::Decimal) && rt == Some(Type::Int))
                             || (lt == Some(Type::Int) && rt == Some(Type::Decimal))
                         {
@@ -2053,25 +2147,45 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 170141183460469231731687303715884105728)) (<= {} 170141183460469231731687303715884105727))",
                                 intermediate, intermediate
                             );
-                            emit_safety_obligation(intermediate_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                intermediate_ob,
+                                ObligationKind::DecimalScale,
+                                "mixed decimal/int multiplication intermediate fits in signed 128-bit range",
+                                path_conditions,
+                                obligations,
+                            );
 
                             let result_ob = format!(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 intermediate, intermediate
                             );
-                            emit_safety_obligation(result_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                result_ob,
+                                ObligationKind::DecimalScale,
+                                "mixed decimal/int multiplication result fits in signed 64-bit range",
+                                path_conditions,
+                                obligations,
+                            );
                         } else {
                             let op_smt = format!("(* {} {})", l_smt, r_smt);
                             let ob = format!(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 op_smt, op_smt
                             );
-                            emit_safety_obligation(ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                ob,
+                                ObligationKind::Overflow,
+                                "multiplication does not overflow signed 64-bit integer range",
+                                path_conditions,
+                                obligations,
+                            );
                         }
                     }
                     BinaryOperator::Divide => {
                         emit_safety_obligation(
                             format!("(not (= {} 0))", r_smt),
+                            ObligationKind::DivByZero,
+                            "divisor must not be zero",
                             path_conditions,
                             obligations,
                         );
@@ -2082,7 +2196,13 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 170141183460469231731687303715884105728)) (<= {} 170141183460469231731687303715884105727))",
                                 intermediate, intermediate
                             );
-                            emit_safety_obligation(intermediate_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                intermediate_ob,
+                                ObligationKind::DecimalScale,
+                                "decimal division scaled dividend fits in signed 128-bit range",
+                                path_conditions,
+                                obligations,
+                            );
 
                             // 2. i64 result safety obligation after fixed-point scaling recovery
                             let scaled = emit_trunc_div_smt(&intermediate, &r_smt);
@@ -2090,14 +2210,26 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 scaled, scaled
                             );
-                            emit_safety_obligation(result_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                result_ob,
+                                ObligationKind::DecimalScale,
+                                "scaled decimal division result fits in signed 64-bit range",
+                                path_conditions,
+                                obligations,
+                            );
                         } else if lt == Some(Type::Decimal) && rt == Some(Type::Int) {
                             let scaled = emit_trunc_div_smt(&l_smt, &r_smt);
                             let result_ob = format!(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 scaled, scaled
                             );
-                            emit_safety_obligation(result_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                result_ob,
+                                ObligationKind::DecimalScale,
+                                "decimal/int division result fits in signed 64-bit range",
+                                path_conditions,
+                                obligations,
+                            );
                         } else if lt == Some(Type::Int) && rt == Some(Type::Decimal) {
                             // 1. i128 intermediate safety obligation for left * 1_000_000_000_000
                             let intermediate = format!("(* {} 1000000000000)", l_smt);
@@ -2105,7 +2237,13 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 170141183460469231731687303715884105728)) (<= {} 170141183460469231731687303715884105727))",
                                 intermediate, intermediate
                             );
-                            emit_safety_obligation(intermediate_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                intermediate_ob,
+                                ObligationKind::DecimalScale,
+                                "int/decimal division scaled dividend fits in signed 128-bit range",
+                                path_conditions,
+                                obligations,
+                            );
 
                             // 2. i64 result safety obligation after fixed-point scaling recovery
                             let scaled = emit_trunc_div_smt(&intermediate, &r_smt);
@@ -2113,13 +2251,21 @@ fn collect_safety_obligations_recursive(
                                 "(and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807))",
                                 scaled, scaled
                             );
-                            emit_safety_obligation(result_ob, path_conditions, obligations);
+                            emit_safety_obligation(
+                                result_ob,
+                                ObligationKind::DecimalScale,
+                                "scaled int/decimal division result fits in signed 64-bit range",
+                                path_conditions,
+                                obligations,
+                            );
                         } else {
                             emit_safety_obligation(
                                 format!(
                                     "(not (and (= {} (- 9223372036854775808)) (= {} (- 1))))",
                                     l_smt, r_smt
                                 ),
+                                ObligationKind::Overflow,
+                                "division does not overflow (I64_MIN / -1)",
                                 path_conditions,
                                 obligations,
                             );
@@ -2128,6 +2274,8 @@ fn collect_safety_obligations_recursive(
                     BinaryOperator::Modulo => {
                         emit_safety_obligation(
                             format!("(not (= {} 0))", r_smt),
+                            ObligationKind::DivByZero,
+                            "modulo divisor must not be zero",
                             path_conditions,
                             obligations,
                         );
@@ -2136,6 +2284,8 @@ fn collect_safety_obligations_recursive(
                                 "(not (and (= {} (- 9223372036854775808)) (= {} (- 1))))",
                                 l_smt, r_smt
                             ),
+                            ObligationKind::Overflow,
+                            "modulo does not overflow (I64_MIN % -1)",
                             path_conditions,
                             obligations,
                         );
@@ -2160,7 +2310,13 @@ fn collect_safety_obligations_recursive(
                     let operand_expanded = substitute_expr_with_subs(operand, subs);
                     let inner_smt = expr_to_smt(&operand_expanded, var_types, ctx)?;
                     let ob = format!("(not (= {} (- 9223372036854775808)))", inner_smt);
-                    emit_safety_obligation(ob, path_conditions, obligations);
+                    emit_safety_obligation(
+                        ob,
+                        ObligationKind::Overflow,
+                        "negation does not overflow (operand != I64_MIN)",
+                        path_conditions,
+                        obligations,
+                    );
                 }
             }
         }
@@ -2372,7 +2528,13 @@ fn collect_safety_obligations_recursive(
                             )?;
                             let inlined_req = inline_calls(&fully_expanded_req, ctx, 0)?;
                             let req_smt = expr_to_smt(&inlined_req, var_types, ctx)?;
-                            emit_safety_obligation(req_smt.clone(), path_conditions, obligations);
+                            emit_safety_obligation(
+                                req_smt.clone(),
+                                ObligationKind::RequiresWellFormedness,
+                                format!("callee `{fn_name}` precondition satisfied"),
+                                path_conditions,
+                                obligations,
+                            );
                             callee_path_conditions.push(req_smt);
                         }
                     }

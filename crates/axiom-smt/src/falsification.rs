@@ -1,0 +1,538 @@
+//! Mutation-based contract falsification to detect overly weak `ensures` clauses.
+
+use std::collections::HashSet;
+
+use axiom_ast::{
+    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Type, UnaryOperator,
+    DECIMAL_SCALE,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{verify_function_in_module, SmtResult};
+
+/// Maximum number of deterministic AST mutants evaluated per function.
+const MAX_MUTANTS: usize = 8;
+
+/// Overall outcome of contract strength (mutation) checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FalsificationStatus {
+    Strong,
+    WeakContract,
+    Skipped,
+}
+
+/// A mutated function body that still satisfied the function's contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurvivingMutant {
+    pub mutation: String,
+    pub mutated_expr: String,
+    pub proof_level: String,
+}
+
+/// Report summarizing contract mutation testing for a single function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FalsificationReport {
+    pub status: FalsificationStatus,
+    pub mutants_tested: usize,
+    pub mutants_killed: usize,
+    pub surviving_mutants: Vec<SurvivingMutant>,
+    pub summary: String,
+}
+
+struct Mutant {
+    mutation: String,
+    body: Expr,
+}
+
+/// Runs deterministic AST mutations against `func.body` and re-verifies each mutant
+/// against `func`'s contracts to detect overly weak `ensures` specifications.
+pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> FalsificationReport {
+    if !func.has_contracts() || func.ensures.is_empty() {
+        return skipped_report("function has no ensures contracts");
+    }
+    if !func.effects.is_empty() {
+        return skipped_report("function has side effects");
+    }
+    if func.contains_raw() || expr_contains_hole(&func.body) {
+        return skipped_report("function contains Expr::Raw or unresolved hole");
+    }
+
+    let cap_map = axiom_ast::capability::ModuleCapabilityMap::from_module(module);
+    if let Some(summary) = cap_map.get(&func.name) {
+        if summary.transitive_float_tainted {
+            return skipped_report(
+                "floating-point arithmetic is excluded from sound formal verification",
+            );
+        }
+        if summary.transitive_has_unknown_external_callees {
+            return skipped_report("function calls unknown external functions");
+        }
+    }
+
+    let mutants = generate_mutants(func);
+    if mutants.is_empty() {
+        return skipped_report("no applicable mutations for function body");
+    }
+
+    let mut mutants_tested = 0usize;
+    let mut mutants_killed = 0usize;
+    let mut surviving_mutants = Vec::new();
+
+    for mutant in mutants {
+        let mut mutated_func = func.clone();
+        mutated_func.body = mutant.body;
+
+        let mut mutated_module = module.clone();
+        if let Some(slot) = mutated_module
+            .functions
+            .iter_mut()
+            .find(|f| f.name == func.name)
+        {
+            *slot = mutated_func.clone();
+        } else {
+            mutated_module.functions.push(mutated_func.clone());
+        }
+
+        let mutated_expr = format_expr_compact(&mutated_func.body);
+
+        match verify_function_in_module(&mutated_func, &mutated_module) {
+            SmtResult::Proved { .. } => {
+                mutants_tested += 1;
+                surviving_mutants.push(SurvivingMutant {
+                    mutation: mutant.mutation,
+                    mutated_expr,
+                    proof_level: "Proved".into(),
+                });
+            }
+            SmtResult::Sampled { .. } => {
+                mutants_tested += 1;
+                surviving_mutants.push(SurvivingMutant {
+                    mutation: mutant.mutation,
+                    mutated_expr,
+                    proof_level: "Sampled".into(),
+                });
+            }
+            SmtResult::CounterExample(_) => {
+                mutants_tested += 1;
+                mutants_killed += 1;
+            }
+            SmtResult::Skipped(_) | SmtResult::Unknown(_) | SmtResult::VacuousContract { .. } => {
+                // Do not falsely count inconclusive mutants as killed or surviving.
+            }
+        }
+    }
+
+    if mutants_tested == 0 {
+        return skipped_report("all generated mutants were skipped or inconclusive");
+    }
+
+    if surviving_mutants.is_empty() {
+        FalsificationReport {
+            status: FalsificationStatus::Strong,
+            mutants_tested,
+            mutants_killed,
+            surviving_mutants,
+            summary: format!("all {mutants_killed}/{mutants_tested} mutant(s) killed"),
+        }
+    } else {
+        let survived = surviving_mutants.len();
+        FalsificationReport {
+            status: FalsificationStatus::WeakContract,
+            mutants_tested,
+            mutants_killed,
+            surviving_mutants,
+            summary: format!(
+                "{survived}/{mutants_tested} mutant(s) survived ({mutants_killed} killed); ensures contract may be too weak"
+            ),
+        }
+    }
+}
+
+fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
+    FalsificationReport {
+        status: FalsificationStatus::Skipped,
+        mutants_tested: 0,
+        mutants_killed: 0,
+        surviving_mutants: Vec::new(),
+        summary: reason.into(),
+    }
+}
+
+fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
+    let original_rendered = format_expr_compact(&func.body);
+    let mut seen = HashSet::new();
+    seen.insert(original_rendered);
+
+    let mut out = Vec::new();
+    let mut push = |mutation: String, body: Expr| {
+        if out.len() >= MAX_MUTANTS {
+            return;
+        }
+        let rendered = format_expr_compact(&body);
+        if seen.insert(rendered) {
+            out.push(Mutant { mutation, body });
+        }
+    };
+
+    // 1. Top-level constant zero / false replacement
+    match func.return_type {
+        Type::Int => push(
+            "constant zero replacement".into(),
+            Expr::Literal(Literal::Int(0)),
+        ),
+        Type::Decimal => push(
+            "constant zero replacement".into(),
+            Expr::Literal(Literal::Decimal(0)),
+        ),
+        Type::Bool => push(
+            "constant false replacement".into(),
+            Expr::Literal(Literal::Bool(false)),
+        ),
+        _ => {}
+    }
+
+    // 2. Top-level numeric / bool negation
+    match func.return_type {
+        Type::Int | Type::Decimal => {
+            let negated = match &func.body {
+                Expr::UnaryOp {
+                    op: UnaryOperator::Negate,
+                    operand,
+                } => (**operand).clone(),
+                other => Expr::UnaryOp {
+                    op: UnaryOperator::Negate,
+                    operand: Box::new(other.clone()),
+                },
+            };
+            push("numeric negation".into(), negated);
+        }
+        Type::Bool => {
+            let inverted = match &func.body {
+                Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    operand,
+                } => (**operand).clone(),
+                other => Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    operand: Box::new(other.clone()),
+                },
+            };
+            push("boolean negation".into(), inverted);
+        }
+        _ => {}
+    }
+
+    // 3. Deterministic structural AST mutators (op flips, comparison flips, literal +/- 1)
+    let mut structural = Vec::new();
+    collect_structural_mutants(&func.body, &mut |mutation, body| {
+        structural.push((mutation, body));
+    });
+    for (mutation, body) in structural {
+        push(mutation, body);
+        if out.len() >= MAX_MUTANTS {
+            break;
+        }
+    }
+
+    // 4. Fallback: zero-out individual numeric identifier operands inside top-level arithmetic
+    if out.len() < MAX_MUTANTS {
+        if let Expr::BinaryOp { left, op, right } = &func.body {
+            if matches!(
+                op,
+                BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+            ) {
+                let zero_lit = if func.return_type == Type::Decimal {
+                    Expr::Literal(Literal::Decimal(0))
+                } else {
+                    Expr::Literal(Literal::Int(0))
+                };
+                if matches!(left.as_ref(), Expr::Ident(_)) {
+                    push(
+                        "replace left operand with zero".into(),
+                        Expr::BinaryOp {
+                            left: Box::new(zero_lit.clone()),
+                            op: op.clone(),
+                            right: right.clone(),
+                        },
+                    );
+                }
+                if matches!(right.as_ref(), Expr::Ident(_)) {
+                    push(
+                        "replace right operand with zero".into(),
+                        Expr::BinaryOp {
+                            left: left.clone(),
+                            op: op.clone(),
+                            right: Box::new(zero_lit),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn collect_structural_mutants<F: FnMut(String, Expr)>(expr: &Expr, emit: &mut F) {
+    match expr {
+        Expr::Literal(Literal::Int(n)) => {
+            if let Some(plus) = n.checked_add(1) {
+                emit(
+                    format!("literal {n} -> {plus}"),
+                    Expr::Literal(Literal::Int(plus)),
+                );
+            }
+            if let Some(minus) = n.checked_sub(1) {
+                emit(
+                    format!("literal {n} -> {minus}"),
+                    Expr::Literal(Literal::Int(minus)),
+                );
+            }
+            if *n != 0 {
+                emit(
+                    format!("literal {n} -> 0"),
+                    Expr::Literal(Literal::Int(0)),
+                );
+            }
+        }
+        Expr::Literal(Literal::Decimal(micros)) => {
+            if let Some(plus) = micros.checked_add(DECIMAL_SCALE) {
+                emit(
+                    "decimal literal +1.0".into(),
+                    Expr::Literal(Literal::Decimal(plus)),
+                );
+            }
+            if let Some(minus) = micros.checked_sub(DECIMAL_SCALE) {
+                emit(
+                    "decimal literal -1.0".into(),
+                    Expr::Literal(Literal::Decimal(minus)),
+                );
+            }
+            if *micros != 0 {
+                emit(
+                    "decimal literal -> 0.0".into(),
+                    Expr::Literal(Literal::Decimal(0)),
+                );
+            }
+        }
+        Expr::Literal(Literal::Bool(true)) => {
+            emit(
+                "bool literal true -> false".into(),
+                Expr::Literal(Literal::Bool(false)),
+            );
+        }
+        Expr::BinaryOp { left, op, right } => {
+            if let Some((flipped, label)) = flip_binary_op(op) {
+                emit(
+                    label.into(),
+                    Expr::BinaryOp {
+                        left: left.clone(),
+                        op: flipped,
+                        right: right.clone(),
+                    },
+                );
+            }
+            collect_structural_mutants(left, &mut |mutation, new_left| {
+                emit(
+                    mutation,
+                    Expr::BinaryOp {
+                        left: Box::new(new_left),
+                        op: op.clone(),
+                        right: right.clone(),
+                    },
+                );
+            });
+            collect_structural_mutants(right, &mut |mutation, new_right| {
+                emit(
+                    mutation,
+                    Expr::BinaryOp {
+                        left: left.clone(),
+                        op: op.clone(),
+                        right: Box::new(new_right),
+                    },
+                );
+            });
+        }
+        Expr::UnaryOp { op, operand } => {
+            collect_structural_mutants(operand, &mut |mutation, new_op| {
+                emit(
+                    mutation,
+                    Expr::UnaryOp {
+                        op: op.clone(),
+                        operand: Box::new(new_op),
+                    },
+                );
+            });
+        }
+        Expr::Block { statements, tail } => {
+            if let Some(tail_expr) = tail {
+                collect_structural_mutants(tail_expr, &mut |mutation, new_tail| {
+                    emit(
+                        mutation,
+                        Expr::Block {
+                            statements: statements.clone(),
+                            tail: Some(Box::new(new_tail)),
+                        },
+                    );
+                });
+            }
+            for (idx, stmt) in statements.iter().enumerate() {
+                if let Expr::Let { name, value } = stmt {
+                    collect_structural_mutants(value, &mut |mutation, new_val| {
+                        let mut new_stmts = statements.clone();
+                        new_stmts[idx] = Expr::Let {
+                            name: name.clone(),
+                            value: Box::new(new_val),
+                        };
+                        emit(
+                            mutation,
+                            Expr::Block {
+                                statements: new_stmts,
+                                tail: tail.clone(),
+                            },
+                        );
+                    });
+                }
+            }
+        }
+        Expr::Match { target, arms } => {
+            for (idx, arm) in arms.iter().enumerate() {
+                collect_structural_mutants(&arm.body, &mut |mutation, new_body| {
+                    let mut new_arms = arms.clone();
+                    new_arms[idx].body = new_body;
+                    emit(
+                        mutation,
+                        Expr::Match {
+                            target: target.clone(),
+                            arms: new_arms,
+                        },
+                    );
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flip_binary_op(op: &BinaryOperator) -> Option<(BinaryOperator, &'static str)> {
+    match op {
+        BinaryOperator::Add => Some((BinaryOperator::Subtract, "operator flip + -> -")),
+        BinaryOperator::Subtract => Some((BinaryOperator::Add, "operator flip - -> +")),
+        BinaryOperator::Multiply => Some((BinaryOperator::Divide, "operator flip * -> /")),
+        BinaryOperator::Divide => Some((BinaryOperator::Multiply, "operator flip / -> *")),
+        BinaryOperator::LessThan => {
+            Some((BinaryOperator::LessThanOrEqual, "comparison flip < -> <="))
+        }
+        BinaryOperator::LessThanOrEqual => {
+            Some((BinaryOperator::LessThan, "comparison flip <= -> <"))
+        }
+        BinaryOperator::GreaterThan => Some((
+            BinaryOperator::GreaterThanOrEqual,
+            "comparison flip > -> >=",
+        )),
+        BinaryOperator::GreaterThanOrEqual => {
+            Some((BinaryOperator::GreaterThan, "comparison flip >= -> >"))
+        }
+        BinaryOperator::Equal => Some((BinaryOperator::NotEqual, "comparison flip == -> !=")),
+        BinaryOperator::NotEqual => Some((BinaryOperator::Equal, "comparison flip != -> ==")),
+        _ => None,
+    }
+}
+
+fn format_expr_compact(expr: &Expr) -> String {
+    match expr {
+        Expr::Literal(lit) => match lit {
+            Literal::Int(n) => n.to_string(),
+            Literal::Float(f) if f.fract() == 0.0 => format!("{f:.1}"),
+            Literal::Float(f) => f.to_string(),
+            Literal::Decimal(micros) => {
+                let whole = micros / DECIMAL_SCALE;
+                let frac = (micros % DECIMAL_SCALE).abs();
+                format!("{whole}.{frac:06}d")
+            }
+            Literal::Bool(b) => b.to_string(),
+            Literal::String(s) => format!("{s:?}"),
+            Literal::Unit => "()".into(),
+        },
+        Expr::Ident(name) => name.clone(),
+        Expr::Hole(id) => format!("?{id}"),
+        Expr::UnaryOp { op, operand } => {
+            let prefix = match op {
+                UnaryOperator::Negate => "-",
+                UnaryOperator::Not => "!",
+            };
+            match operand.as_ref() {
+                Expr::BinaryOp { .. } => format!("{prefix}({})", format_expr_compact(operand)),
+                _ => format!("{prefix}{}", format_expr_compact(operand)),
+            }
+        }
+        Expr::BinaryOp { left, op, right } => {
+            let sym = match op {
+                BinaryOperator::Add => "+",
+                BinaryOperator::Subtract => "-",
+                BinaryOperator::Multiply => "*",
+                BinaryOperator::Divide => "/",
+                BinaryOperator::Modulo => "%",
+                BinaryOperator::GreaterThan => ">",
+                BinaryOperator::GreaterThanOrEqual => ">=",
+                BinaryOperator::LessThan => "<",
+                BinaryOperator::LessThanOrEqual => "<=",
+                BinaryOperator::Equal => "==",
+                BinaryOperator::NotEqual => "!=",
+                BinaryOperator::Is => "is",
+                BinaryOperator::And => "&&",
+                BinaryOperator::Or => "||",
+                BinaryOperator::Implies => "=>",
+            };
+            format!(
+                "{} {sym} {}",
+                format_expr_compact(left),
+                format_expr_compact(right)
+            )
+        }
+        Expr::Let { name, value } => format!("let {name} = {}", format_expr_compact(value)),
+        Expr::Block { statements, tail } => {
+            let mut parts: Vec<String> = statements.iter().map(format_expr_compact).collect();
+            if let Some(t) = tail {
+                parts.push(format_expr_compact(t));
+            }
+            format!("{{ {} }}", parts.join("; "))
+        }
+        Expr::Call { callee, args } => format!(
+            "{}({})",
+            format_expr_compact(callee),
+            args.iter()
+                .map(format_expr_compact)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::FieldAccess { target, field } => format!("{}.{field}", format_expr_compact(target)),
+        Expr::RecordInit { ty_name, fields } => format!(
+            "{} {{ {} }}",
+            ty_name.as_deref().unwrap_or(""),
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_expr_compact(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::RecordUpdate { base, updates } => format!(
+            "{{ ...{}, {} }}",
+            format_expr_compact(base),
+            updates
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", format_expr_compact(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Match { target, arms } => format!(
+            "match {} {{ {} arm(s) }}",
+            format_expr_compact(target),
+            arms.len()
+        ),
+        Expr::Raw(src) => src.clone(),
+    }
+}

@@ -5,7 +5,9 @@
 //!   2. Built-in standalone symbolic interval and boundary grid verification.
 
 pub mod cascade;
+pub mod falsification;
 pub mod internal_solver;
+pub mod obligations;
 pub mod process_supervisor;
 pub mod smtlib2;
 pub mod z3_solver;
@@ -13,6 +15,12 @@ pub mod z3_solver;
 use std::collections::HashMap;
 
 use axiom_ast::{FunctionDecl, Module};
+pub use falsification::{
+    check_contract_strength, FalsificationReport, FalsificationStatus, SurvivingMutant,
+};
+pub use obligations::{
+    verify_function_with_obligations, ObligationKind, ObligationOutcome, ObligationReport,
+};
 pub use process_supervisor::{
     execute_process_until_deadline, execute_supervised_command, ProcessExecutionOutput,
     ProcessSupervisor, TimeoutPolicy,
@@ -20,7 +28,8 @@ pub use process_supervisor::{
 pub use smtlib2::{
     generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
     generate_smtlib2, generate_smtlib2_and_obligations, generate_smtlib2_with_module,
-    generate_smtlib2_with_module_and_obligations,
+    generate_smtlib2_with_module_and_obligations, generate_structured_smtlib2_with_module,
+    GeneratedObligation, StructuredSmtQuery,
 };
 pub use z3_solver::{
     compute_file_sha256, find_z3_executable, get_z3_version, resolve_solver_identity, run_z3_query,
