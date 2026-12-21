@@ -12,7 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_agent_pool::{AgentTaskPool, PoolError, PoolVerificationPolicy, SmtResult};
 use axiom_db::{AstDatabase, DbError, NodeHash};
-use axiom_diagnostics::{diagnose_module, diagnose_source, DiagnosticStatus};
+use axiom_diagnostics::{
+    diagnose_module, diagnose_source_with_options, DiagnosticStatus, FalsificationStatus,
+    ObligationOutcome,
+};
 use axiom_ffi_gen::{
     generate_c_abi_rust_glue, generate_c_header_from_source, generate_typescript_from_source,
     FfiError,
@@ -51,6 +54,10 @@ pub enum Commands {
         /// Strict mode: require formal theorem proof (Proved) for all contracted functions (reject Sampled/Skipped).
         #[arg(long)]
         strict: bool,
+
+        /// Run mutation-based contract falsification to detect overly weak ensures clauses.
+        #[arg(long)]
+        check_contract_strength: bool,
     },
 
     /// Export Axiom functions and mathematical contracts to standard SMT-LIB2 (.smt2) format.
@@ -446,7 +453,12 @@ impl Error for CliError {
 pub fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Check { file } => check(&file),
-        Commands::Verify { file, json, strict } => verify(&file, json, strict),
+        Commands::Verify {
+            file,
+            json,
+            strict,
+            check_contract_strength,
+        } => verify(&file, json, strict, check_contract_strength),
         Commands::ExportSmt2 { file, output } => export_smt2(&file, output.as_deref()),
         Commands::ExtractHoles { file, out_dir } => extract(&file, out_dir.as_deref()),
         Commands::EmitRust {
@@ -754,9 +766,14 @@ fn check(file: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn verify(file: &Path, json: bool, strict: bool) -> Result<(), CliError> {
+fn verify(
+    file: &Path,
+    json: bool,
+    strict: bool,
+    check_contract_strength: bool,
+) -> Result<(), CliError> {
     let source = read_source(file)?;
-    let reports = diagnose_source(&source);
+    let reports = diagnose_source_with_options(&source, check_contract_strength);
 
     // Fail-Closed verification evaluation:
     // 1. Any ParseError, TypeError, EffectViolation, UnresolvedHole, ContractViolation, Unknown -> HARD FAIL.
@@ -826,6 +843,14 @@ fn verify(file: &Path, json: bool, strict: bool) -> Result<(), CliError> {
                     if let Some(ce) = &r.counter_example {
                         println!("    Counter-Example: {ce:?}");
                     }
+                    for ob in &r.obligations {
+                        if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
+                            println!(
+                                "    Failed obligation [{:?}]: {} ({})",
+                                ob.kind, ob.description, ob.id
+                            );
+                        }
+                    }
                 }
                 DiagnosticStatus::TypeError => {
                     println!("  [TYPE_ERROR] {func_name} - {}", r.diagnosis);
@@ -838,6 +863,33 @@ fn verify(file: &Path, json: bool, strict: bool) -> Result<(), CliError> {
                 }
                 DiagnosticStatus::UnresolvedHole => {
                     println!("  [UNRESOLVED_HOLE] {func_name} - {}", r.diagnosis);
+                }
+            }
+            if let Some(f) = &r.falsification {
+                match f.status {
+                    FalsificationStatus::WeakContract => {
+                        println!(
+                            "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
+                            f.surviving_mutants.len(),
+                            f.mutants_tested,
+                            f.mutants_killed
+                        );
+                        for m in &f.surviving_mutants {
+                            println!(
+                                "      - [{}] {} => `{}`",
+                                m.proof_level, m.mutation, m.mutated_expr
+                            );
+                        }
+                    }
+                    FalsificationStatus::Strong => {
+                        println!(
+                            "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
+                            f.mutants_killed, f.mutants_tested
+                        );
+                    }
+                    FalsificationStatus::Skipped => {
+                        println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                    }
                 }
             }
         }

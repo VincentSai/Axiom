@@ -6,7 +6,13 @@ use axiom_ast::{BinaryOperator, Expr, Literal, Module, UnaryOperator};
 use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::parse_module;
-use axiom_smt::{verify_function_in_module, SmtResult};
+use axiom_smt::{
+    check_contract_strength, verify_function_with_obligations, SmtResult,
+};
+pub use axiom_smt::{
+    FalsificationReport, FalsificationStatus, ObligationKind, ObligationOutcome, ObligationReport,
+    SurvivingMutant,
+};
 use serde::{Deserialize, Serialize};
 use typecheck::check_module_types;
 
@@ -46,6 +52,10 @@ pub struct DiagnosticReport {
     pub solver_path: Option<String>,
     #[serde(default)]
     pub solver_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obligations: Vec<ObligationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub falsification: Option<FalsificationReport>,
 }
 
 impl Default for DiagnosticReport {
@@ -63,6 +73,8 @@ impl Default for DiagnosticReport {
             solver_version: None,
             solver_path: None,
             solver_sha256: None,
+            obligations: Vec::new(),
+            falsification: None,
         }
     }
 }
@@ -81,8 +93,16 @@ impl DiagnosticReport {
 
 /// Parse and diagnose an Axiom source module.
 pub fn diagnose_source(source: &str) -> Vec<DiagnosticReport> {
+    diagnose_source_with_options(source, false)
+}
+
+/// Parse and diagnose an Axiom source module with optional contract strength checking.
+pub fn diagnose_source_with_options(
+    source: &str,
+    check_contract_strength_flag: bool,
+) -> Vec<DiagnosticReport> {
     match parse_module(source) {
-        Ok(module) => diagnose_module(&module),
+        Ok(module) => diagnose_module_with_options(&module, check_contract_strength_flag),
         Err(error) => vec![DiagnosticReport {
             status: DiagnosticStatus::ParseError,
             diagnosis: error.to_string(),
@@ -100,6 +120,15 @@ pub fn diagnose_source(source: &str) -> Vec<DiagnosticReport> {
 /// The checks follow the compiler pipeline: an effect error prevents contract
 /// verification, holes must be filled, and types must match before SMT verification.
 pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
+    diagnose_module_with_options(module, false)
+}
+
+/// Run effect, hole, type, and contract diagnostics over an already parsed module,
+/// optionally running mutation-based contract falsification on verified contracted functions.
+pub fn diagnose_module_with_options(
+    module: &Module,
+    check_contract_strength_flag: bool,
+) -> Vec<DiagnosticReport> {
     if let Err(error) = check_module_effects(module) {
         return vec![effect_report(error)];
     }
@@ -145,7 +174,16 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
         .iter()
         .map(|function| {
             let has_contracts = !function.requires.is_empty() || !function.ensures.is_empty();
-            match verify_function_in_module(function, module) {
+            let (smt_result, obligations) = verify_function_with_obligations(function, module);
+            let falsification = if check_contract_strength_flag
+                && has_contracts
+                && matches!(smt_result, SmtResult::Proved { .. } | SmtResult::Sampled { .. })
+            {
+                Some(check_contract_strength(function, module))
+            } else {
+                None
+            };
+            match smt_result {
                 SmtResult::Proved {
                     solver,
                     solver_path,
@@ -168,6 +206,8 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
                     solver_version: Some(version),
                     solver_path,
                     solver_sha256,
+                    obligations,
+                    falsification,
                 },
                 SmtResult::VacuousContract { reason } => DiagnosticReport {
                     status: DiagnosticStatus::VacuousContract,
@@ -182,6 +222,8 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
                     solver_version: None,
                     solver_path: None,
                     solver_sha256: None,
+                    obligations,
+                    falsification,
                 },
                 SmtResult::Sampled { points_checked } => DiagnosticReport {
                     status: DiagnosticStatus::Sampled,
@@ -199,26 +241,45 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
                     solver_version: None,
                     solver_path: None,
                     solver_sha256: None,
+                    obligations,
+                    falsification,
                 },
-                SmtResult::CounterExample(counter_example) => DiagnosticReport {
-                    status: DiagnosticStatus::ContractViolation,
-                    function_name: Some(function.name.clone()),
-                    hole_id: None,
-                    violated_clause: function
-                        .ensures
-                        .first()
-                        .map(|clause| format!("ensures: {}", format_expr(clause))),
-                    counter_example: Some(counter_example),
-                    diagnosis: format!(
-                        "Function `{}` violates a postcondition for the reported input.",
-                        function.name
-                    ),
-                    suggested_action:
-                        "Adjust the implementation or strengthen its preconditions, then verify again."
-                            .into(),
-                    has_contracts,
-                    ..Default::default()
-                },
+                SmtResult::CounterExample(counter_example) => {
+                    let violated_clause = obligations
+                        .iter()
+                        .find(|ob| matches!(ob.outcome, ObligationOutcome::Failed { .. }))
+                        .and_then(|ob| match &ob.kind {
+                            ObligationKind::EnsuresClause(idx) => function
+                                .ensures
+                                .get(*idx)
+                                .map(|clause| format!("ensures: {}", format_expr(clause))),
+                            _ => Some(ob.description.clone()),
+                        })
+                        .or_else(|| {
+                            function
+                                .ensures
+                                .first()
+                                .map(|clause| format!("ensures: {}", format_expr(clause)))
+                        });
+                    DiagnosticReport {
+                        status: DiagnosticStatus::ContractViolation,
+                        function_name: Some(function.name.clone()),
+                        hole_id: None,
+                        violated_clause,
+                        counter_example: Some(counter_example),
+                        diagnosis: format!(
+                            "Function `{}` violates a postcondition for the reported input.",
+                            function.name
+                        ),
+                        suggested_action:
+                            "Adjust the implementation or strengthen its preconditions, then verify again."
+                                .into(),
+                        has_contracts,
+                        obligations,
+                        falsification,
+                        ..Default::default()
+                    }
+                }
                 SmtResult::Skipped(reason) => DiagnosticReport {
                     status: DiagnosticStatus::Skipped,
                     function_name: Some(function.name.clone()),
@@ -232,6 +293,8 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
                     suggested_action:
                         "Add supported contracts if formal postcondition verification is required.".into(),
                     has_contracts,
+                    obligations,
+                    falsification,
                     ..Default::default()
                 },
                 SmtResult::Unknown(reason) => DiagnosticReport {
@@ -246,6 +309,8 @@ pub fn diagnose_module(module: &Module) -> Vec<DiagnosticReport> {
                     ),
                     suggested_action: "Check solver timeouts or simplify non-linear constraints.".into(),
                     has_contracts,
+                    obligations,
+                    falsification,
                     ..Default::default()
                 },
             }
@@ -412,5 +477,57 @@ mod tests {
             let sha = r.solver_sha256.as_ref().unwrap();
             assert_eq!(sha.len(), 64);
         }
+    }
+
+    #[test]
+    fn test_diagnostics_obligations_and_falsification_json() {
+        let weak_source = r#"
+            fn add(a: Int, b: Int) -> Int
+                requires { a >= 0, b >= 0, a < 1000, b < 1000 }
+                ensures { result >= 0 }
+            {
+                a + b
+            }
+        "#;
+
+        let default_reports = diagnose_source(weak_source);
+        assert_eq!(default_reports.len(), 1);
+        assert!(!default_reports[0].obligations.is_empty());
+        assert!(default_reports[0].falsification.is_none());
+        let default_json: serde_json::Value =
+            serde_json::from_str(&default_reports[0].to_json()).unwrap();
+        assert!(default_json.get("falsification").is_none());
+        assert!(default_json.get("obligations").is_some());
+
+        let checked_reports = diagnose_source_with_options(weak_source, true);
+        assert_eq!(checked_reports.len(), 1);
+        let falsification = checked_reports[0]
+            .falsification
+            .as_ref()
+            .expect("falsification should be populated");
+        assert_eq!(falsification.status, FalsificationStatus::WeakContract);
+        assert!(!falsification.surviving_mutants.is_empty());
+        let checked_json: serde_json::Value =
+            serde_json::from_str(&checked_reports[0].to_json()).unwrap();
+        assert_eq!(checked_json["falsification"]["status"], "WeakContract");
+    }
+
+    #[test]
+    fn test_diagnostics_violated_clause_targets_failing_obligation() {
+        let source = r#"
+            fn multi(a: Int, b: Int) -> Int
+                requires { a > 0, b > 0, a < 1000, b < 1000 }
+                ensures { result > 0, result == a + b + 1 }
+            {
+                a + b
+            }
+        "#;
+        let reports = diagnose_source(source);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, DiagnosticStatus::ContractViolation);
+        assert_eq!(
+            reports[0].violated_clause.as_deref(),
+            Some("ensures: result == a + b + 1")
+        );
     }
 }
