@@ -1,6 +1,6 @@
 //! Strict static type checker for Axiom AST.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
@@ -17,6 +17,7 @@ pub struct ModuleContext {
     pub records: HashMap<String, HashMap<String, Type>>,
     pub enums: HashMap<String, HashMap<String, Vec<Type>>>,
     pub functions: HashMap<String, (Vec<Type>, Type)>,
+    pub ghost_functions: HashSet<String>,
     pub effects: HashMap<String, HashMap<String, (Vec<Type>, Type)>>,
 }
 
@@ -25,7 +26,7 @@ impl ModuleContext {
         let mut ctx = ModuleContext::default();
         for ty_def in &module.types {
             match ty_def {
-                TypeDef::Record { name, fields } => {
+                TypeDef::Record { name, fields, .. } => {
                     let mut field_map = HashMap::new();
                     for f in fields {
                         field_map.insert(f.name.clone(), f.ty.clone());
@@ -54,6 +55,9 @@ impl ModuleContext {
             let param_types = func.params.iter().map(|p| p.ty.clone()).collect();
             ctx.functions
                 .insert(func.name.clone(), (param_types, func.return_type.clone()));
+            if func.is_ghost {
+                ctx.ghost_functions.insert(func.name.clone());
+            }
         }
         ctx
     }
@@ -61,6 +65,49 @@ impl ModuleContext {
 
 pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
     let ctx = ModuleContext::from_module(module);
+    for ty_def in &module.types {
+        if let TypeDef::Record {
+            name,
+            fields,
+            invariants,
+        } = ty_def
+        {
+            let mut inv_base_env = HashMap::new();
+            inv_base_env.insert("self".to_string(), Type::Custom(name.clone()));
+            for field in fields {
+                inv_base_env.insert(field.name.clone(), field.ty.clone());
+            }
+            for (i, inv) in invariants.iter().enumerate() {
+                let mut inv_env = inv_base_env.clone();
+                match infer_expr_type_with_mode(inv, &mut inv_env, &ctx, true) {
+                    Ok(ty) => {
+                        if ty != Type::Bool {
+                            return Err(TypeError {
+                                function_name: name.clone(),
+                                message: format!(
+                                    "`invariant` clause #{} on record `{}` must evaluate to Bool, got `{:?}`",
+                                    i + 1,
+                                    name,
+                                    ty
+                                ),
+                            });
+                        }
+                    }
+                    Err(err_msg) => {
+                        return Err(TypeError {
+                            function_name: name.clone(),
+                            message: format!(
+                                "type error in `invariant` clause #{} on record `{}`: {}",
+                                i + 1,
+                                name,
+                                err_msg
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
     for func in &module.functions {
         check_function_types_with_ctx(func, &ctx)?;
     }
@@ -94,7 +141,7 @@ pub fn check_function_types_with_ctx(
     // 1. Verify requires contracts evaluate to Bool
     for (i, req) in func.requires.iter().enumerate() {
         let mut req_env = env.clone();
-        match infer_expr_type(req, &mut req_env, ctx) {
+        match infer_expr_type_with_mode(req, &mut req_env, ctx, true) {
             Ok(ty) => {
                 if ty != Type::Bool {
                     return Err(TypeError {
@@ -120,7 +167,7 @@ pub fn check_function_types_with_ctx(
     for (i, ens) in func.ensures.iter().enumerate() {
         let mut ens_env = env.clone();
         ens_env.insert("result".to_string(), func.return_type.clone());
-        match infer_expr_type(ens, &mut ens_env, ctx) {
+        match infer_expr_type_with_mode(ens, &mut ens_env, ctx, true) {
             Ok(ty) => {
                 if ty != Type::Bool {
                     return Err(TypeError {
@@ -148,7 +195,7 @@ pub fn check_function_types_with_ctx(
         return Ok(());
     }
 
-    match infer_expr_type(&func.body, &mut env, ctx) {
+    match infer_expr_type_with_mode(&func.body, &mut env, ctx, func.is_ghost) {
         Ok(inferred) => {
             if !is_type_compatible(&func.return_type, &inferred) {
                 return Err(TypeError {
@@ -173,10 +220,11 @@ pub fn check_function_types_with_ctx(
 
 pub use axiom_ast::expr_contains_raw;
 
-fn infer_expr_type(
+fn infer_expr_type_with_mode(
     expr: &Expr,
     env: &mut HashMap<String, Type>,
     ctx: &ModuleContext,
+    allow_ghost: bool,
 ) -> Result<Type, String> {
     match expr {
         Expr::Literal(Literal::Int(_)) => Ok(Type::Int),
@@ -206,22 +254,22 @@ fn infer_expr_type(
         }
         Expr::Hole(_) => Ok(Type::Unit),
         Expr::Let { name, value } => {
-            let ty = infer_expr_type(value, env, ctx)?;
+            let ty = infer_expr_type_with_mode(value, env, ctx, allow_ghost)?;
             env.insert(name.clone(), ty.clone());
             Ok(ty)
         }
         Expr::Block { statements, tail } => {
             for s in statements {
-                infer_expr_type(s, env, ctx)?;
+                infer_expr_type_with_mode(s, env, ctx, allow_ghost)?;
             }
             if let Some(t) = tail {
-                infer_expr_type(t, env, ctx)
+                infer_expr_type_with_mode(t, env, ctx, allow_ghost)
             } else {
                 Ok(Type::Unit)
             }
         }
         Expr::UnaryOp { op, operand } => {
-            let inner = infer_expr_type(operand, env, ctx)?;
+            let inner = infer_expr_type_with_mode(operand, env, ctx, allow_ghost)?;
             match op {
                 UnaryOperator::Negate => {
                     if is_numeric(&inner) {
@@ -247,7 +295,7 @@ fn infer_expr_type(
         }
         Expr::BinaryOp { left, op, right } => {
             if *op == BinaryOperator::Is {
-                let l = infer_expr_type(left, env, ctx)?;
+                let l = infer_expr_type_with_mode(left, env, ctx, allow_ghost)?;
                 let is_variant_match = match right.as_ref() {
                     Expr::Ident(name) => {
                         let name_str = name.as_str();
@@ -284,7 +332,7 @@ fn infer_expr_type(
                     return Ok(Type::Bool);
                 }
 
-                let r = infer_expr_type(right, env, ctx)?;
+                let r = infer_expr_type_with_mode(right, env, ctx, allow_ghost)?;
                 if l != r && !is_type_compatible(&l, &r) && !is_type_compatible(&r, &l) {
                     return Err(format!(
                         "cannot compare equality between incompatible types `{:?}` and `{:?}`",
@@ -294,8 +342,8 @@ fn infer_expr_type(
                 return Ok(Type::Bool);
             }
 
-            let mut l = infer_expr_type(left, env, ctx)?;
-            let mut r = infer_expr_type(right, env, ctx)?;
+            let mut l = infer_expr_type_with_mode(left, env, ctx, allow_ghost)?;
+            let mut r = infer_expr_type_with_mode(right, env, ctx, allow_ghost)?;
 
             // Contextual literal refinement for Decimal
             if l == Type::Decimal && matches!(right.as_ref(), Expr::Literal(Literal::Float(_))) {
@@ -394,7 +442,7 @@ fn infer_expr_type(
             }
         }
         Expr::Match { target, arms } => {
-            let target_ty = infer_expr_type(target, env, ctx)?;
+            let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
             if arms.is_empty() {
                 return Ok(Type::Unit);
             }
@@ -402,7 +450,7 @@ fn infer_expr_type(
             for arm in arms {
                 let mut arm_env = env.clone();
                 bind_pattern_types(&arm.pattern, &target_ty, &mut arm_env, ctx)?;
-                let arm_ty = infer_expr_type(&arm.body, &mut arm_env, ctx)?;
+                let arm_ty = infer_expr_type_with_mode(&arm.body, &mut arm_env, ctx, allow_ghost)?;
                 if let Some(ref prev_ty) = first_ty {
                     if !is_type_compatible(prev_ty, &arm_ty)
                         && !is_type_compatible(&arm_ty, prev_ty)
@@ -420,12 +468,12 @@ fn infer_expr_type(
         }
         Expr::RecordInit { ty_name, fields } => {
             for (_, expr) in fields {
-                infer_expr_type(expr, env, ctx)?;
+                infer_expr_type_with_mode(expr, env, ctx, allow_ghost)?;
             }
             if let Some(ref name) = ty_name {
                 if let Some(expected_fields) = ctx.records.get(name) {
                     for (fname, fexpr) in fields {
-                        let fty = infer_expr_type(fexpr, env, ctx)?;
+                        let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
                         if let Some(expected_ty) = expected_fields.get(fname) {
                             if !is_type_compatible(expected_ty, &fty) {
                                 return Err(format!(
@@ -444,9 +492,9 @@ fn infer_expr_type(
             }
         }
         Expr::RecordUpdate { base, updates } => {
-            let mut base_ty = infer_expr_type(base, env, ctx)?;
+            let mut base_ty = infer_expr_type_with_mode(base, env, ctx, allow_ghost)?;
             for (_, expr) in updates {
-                infer_expr_type(expr, env, ctx)?;
+                infer_expr_type_with_mode(expr, env, ctx, allow_ghost)?;
             }
             if !matches!(base_ty, Type::Custom(_)) {
                 let update_field_names: Vec<&str> =
@@ -464,7 +512,7 @@ fn infer_expr_type(
             if let Type::Custom(ref name) = base_ty {
                 if let Some(expected_fields) = ctx.records.get(name) {
                     for (fname, fexpr) in updates {
-                        let fty = infer_expr_type(fexpr, env, ctx)?;
+                        let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
                         if let Some(expected_ty) = expected_fields.get(fname) {
                             if !is_type_compatible(expected_ty, &fty) {
                                 return Err(format!(
@@ -493,7 +541,7 @@ fn infer_expr_type(
                     }
                 }
             }
-            let target_ty = infer_expr_type(target, env, ctx)?;
+            let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
             if let Type::Custom(ref name) = target_ty {
                 if let Some(expected_fields) = ctx.records.get(name) {
                     if let Some(fty) = expected_fields.get(field) {
@@ -509,9 +557,15 @@ fn infer_expr_type(
         Expr::Call { callee, args } => {
             let mut arg_types = Vec::new();
             for arg in args {
-                arg_types.push(infer_expr_type(arg, env, ctx)?);
+                arg_types.push(infer_expr_type_with_mode(arg, env, ctx, allow_ghost)?);
             }
             if let Expr::Ident(ref callee_name) = **callee {
+                if !allow_ghost && ctx.ghost_functions.contains(callee_name) {
+                    return Err(format!(
+                        "cannot call ghost function `{}` from a non-ghost function body",
+                        callee_name
+                    ));
+                }
                 if callee_name == "Ok" || callee_name == "Err" {
                     return Ok(Type::Custom("Result".to_string()));
                 }
@@ -766,6 +820,7 @@ mod tests {
             }],
             ensures: vec![],
             body: Expr::Raw("amount + 10".into()),
+            is_ghost: false,
         };
         let ctx = ModuleContext::default();
         let res = check_function_types_with_ctx(&func, &ctx);
@@ -805,6 +860,7 @@ mod tests {
                 left: Box::new(Expr::Ident("amount".into())),
                 right: Box::new(Expr::Ident("rate".into())),
             },
+            is_ghost: false,
         };
         let ctx = ModuleContext::default();
         let res = check_function_types_with_ctx(&func, &ctx);
@@ -828,6 +884,7 @@ mod tests {
             requires: vec![],
             ensures: vec![],
             body: Expr::Literal(Literal::Int(2)),
+            is_ghost: false,
         };
         let ctx = ModuleContext::default();
         let res = check_function_types_with_ctx(&func, &ctx);
@@ -840,6 +897,127 @@ mod tests {
             err.message
                 .contains("declared return type `Decimal`, but body evaluates to `Int`"),
             "expected return type mismatch error, got: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn ghost_function_call_rules_enforced() {
+        let ghost_helper = FunctionDecl {
+            name: "is_nonneg".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                op: BinaryOperator::GreaterThanOrEqual,
+                left: Box::new(Expr::Ident("x".into())),
+                right: Box::new(Expr::Literal(Literal::Int(0))),
+            },
+            is_ghost: true,
+        };
+
+        let ghost_caller = FunctionDecl {
+            name: "both_nonneg".into(),
+            params: vec![
+                FunctionParam {
+                    name: "a".into(),
+                    ty: Type::Int,
+                },
+                FunctionParam {
+                    name: "b".into(),
+                    ty: Type::Int,
+                },
+            ],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                op: BinaryOperator::And,
+                left: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident("is_nonneg".into())),
+                    args: vec![Expr::Ident("a".into())],
+                }),
+                right: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident("is_nonneg".into())),
+                    args: vec![Expr::Ident("b".into())],
+                }),
+            },
+            is_ghost: true,
+        };
+
+        let valid_runtime = FunctionDecl {
+            name: "identity".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![Expr::Call {
+                callee: Box::new(Expr::Ident("is_nonneg".into())),
+                args: vec![Expr::Ident("x".into())],
+            }],
+            ensures: vec![Expr::Call {
+                callee: Box::new(Expr::Ident("is_nonneg".into())),
+                args: vec![Expr::Ident("result".into())],
+            }],
+            body: Expr::Ident("x".into()),
+            is_ghost: false,
+        };
+
+        let valid_module = Module {
+            types: vec![TypeDef::Record {
+                name: "Positive".into(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "value".into(),
+                    ty: Type::Int,
+                }],
+                invariants: vec![Expr::Call {
+                    callee: Box::new(Expr::Ident("is_nonneg".into())),
+                    args: vec![Expr::Ident("value".into())],
+                }],
+            }],
+            effects: vec![],
+            functions: vec![ghost_helper.clone(), ghost_caller, valid_runtime],
+        };
+        assert!(
+            check_module_types(&valid_module).is_ok(),
+            "ghost calls in requires, ensures, invariant, and ghost bodies must be allowed"
+        );
+
+        let invalid_runtime = FunctionDecl {
+            name: "bad_runtime".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Call {
+                callee: Box::new(Expr::Ident("is_nonneg".into())),
+                args: vec![Expr::Ident("x".into())],
+            },
+            is_ghost: false,
+        };
+        let invalid_module = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![ghost_helper, invalid_runtime],
+        };
+        let err = check_module_types(&invalid_module)
+            .expect_err("non-ghost body calling ghost fn must fail typecheck");
+        assert_eq!(err.function_name, "bad_runtime");
+        assert!(
+            err.message.contains("cannot call ghost function"),
+            "unexpected error message: {}",
             err.message
         );
     }

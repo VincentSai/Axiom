@@ -78,6 +78,8 @@ pub enum TypeDef {
     Record {
         name: String,
         fields: Vec<FieldDef>,
+        #[serde(default)]
+        invariants: Vec<Expr>,
     },
     Enum {
         name: String,
@@ -221,6 +223,8 @@ pub struct FunctionDecl {
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Expr,
+    #[serde(default)]
+    pub is_ghost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -228,6 +232,232 @@ pub struct Module {
     pub types: Vec<TypeDef>,
     pub functions: Vec<FunctionDecl>,
     pub effects: Vec<EffectDecl>,
+}
+
+impl Module {
+    /// Expands record invariants for a variable of type `ty` by rewriting bare field
+    /// identifiers and `self.<field>` accesses to `<var_name>.<field>`.
+    pub fn expand_record_invariants_for_var(&self, var_name: &str, ty: &Type) -> Vec<Expr> {
+        let Type::Custom(rec_name) = ty else {
+            return Vec::new();
+        };
+        let Some((fields, invariants)) = self.types.iter().find_map(|def| match def {
+            TypeDef::Record {
+                name,
+                fields,
+                invariants,
+            } if name == rec_name => Some((fields, invariants)),
+            _ => None,
+        }) else {
+            return Vec::new();
+        };
+        if invariants.is_empty() {
+            return Vec::new();
+        }
+        let field_names: std::collections::HashSet<&str> =
+            fields.iter().map(|f| f.name.as_str()).collect();
+        let shadowed = std::collections::HashSet::new();
+        invariants
+            .iter()
+            .map(|inv| rewrite_invariant_expr(inv, var_name, &field_names, &shadowed))
+            .collect()
+    }
+}
+
+fn collect_pattern_bindings(pattern: &Pattern, bindings: &mut std::collections::HashSet<String>) {
+    match pattern {
+        Pattern::Ident(name) => {
+            bindings.insert(name.clone());
+        }
+        Pattern::Variant { fields, .. } => {
+            for field in fields {
+                collect_pattern_bindings(field, bindings);
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+    }
+}
+
+fn rewrite_invariant_expr(
+    expr: &Expr,
+    var_name: &str,
+    field_names: &std::collections::HashSet<&str>,
+    shadowed: &std::collections::HashSet<String>,
+) -> Expr {
+    match expr {
+        Expr::Literal(_) | Expr::Hole(_) | Expr::Raw(_) => expr.clone(),
+        Expr::Ident(name) => {
+            if !shadowed.contains(name.as_str()) && field_names.contains(name.as_str()) {
+                Expr::FieldAccess {
+                    target: Box::new(Expr::Ident(var_name.to_string())),
+                    field: name.clone(),
+                }
+            } else {
+                expr.clone()
+            }
+        }
+        Expr::FieldAccess { target, field } => {
+            if matches!(target.as_ref(), Expr::Ident(id) if id == "self" && !shadowed.contains("self"))
+            {
+                Expr::FieldAccess {
+                    target: Box::new(Expr::Ident(var_name.to_string())),
+                    field: field.clone(),
+                }
+            } else {
+                Expr::FieldAccess {
+                    target: Box::new(rewrite_invariant_expr(
+                        target,
+                        var_name,
+                        field_names,
+                        shadowed,
+                    )),
+                    field: field.clone(),
+                }
+            }
+        }
+        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
+            left: Box::new(rewrite_invariant_expr(
+                left,
+                var_name,
+                field_names,
+                shadowed,
+            )),
+            op: op.clone(),
+            right: Box::new(rewrite_invariant_expr(
+                right,
+                var_name,
+                field_names,
+                shadowed,
+            )),
+        },
+        Expr::UnaryOp { op, operand } => Expr::UnaryOp {
+            op: op.clone(),
+            operand: Box::new(rewrite_invariant_expr(
+                operand,
+                var_name,
+                field_names,
+                shadowed,
+            )),
+        },
+        Expr::Let { name, value } => Expr::Let {
+            name: name.clone(),
+            value: Box::new(rewrite_invariant_expr(
+                value,
+                var_name,
+                field_names,
+                shadowed,
+            )),
+        },
+        Expr::Block { statements, tail } => {
+            let mut local_shadowed = shadowed.clone();
+            let mut new_statements = Vec::with_capacity(statements.len());
+            for stmt in statements {
+                match stmt {
+                    Expr::Let { name, value } => {
+                        let new_value =
+                            rewrite_invariant_expr(value, var_name, field_names, &local_shadowed);
+                        local_shadowed.insert(name.clone());
+                        new_statements.push(Expr::Let {
+                            name: name.clone(),
+                            value: Box::new(new_value),
+                        });
+                    }
+                    other => {
+                        new_statements.push(rewrite_invariant_expr(
+                            other,
+                            var_name,
+                            field_names,
+                            &local_shadowed,
+                        ));
+                    }
+                }
+            }
+            let new_tail = tail.as_ref().map(|t| {
+                Box::new(rewrite_invariant_expr(
+                    t,
+                    var_name,
+                    field_names,
+                    &local_shadowed,
+                ))
+            });
+            Expr::Block {
+                statements: new_statements,
+                tail: new_tail,
+            }
+        }
+        Expr::Call { callee, args } => {
+            let new_callee = if matches!(callee.as_ref(), Expr::Ident(_)) {
+                callee.clone()
+            } else {
+                Box::new(rewrite_invariant_expr(
+                    callee,
+                    var_name,
+                    field_names,
+                    shadowed,
+                ))
+            };
+            let new_args = args
+                .iter()
+                .map(|arg| rewrite_invariant_expr(arg, var_name, field_names, shadowed))
+                .collect();
+            Expr::Call {
+                callee: new_callee,
+                args: new_args,
+            }
+        }
+        Expr::RecordInit { ty_name, fields } => Expr::RecordInit {
+            ty_name: ty_name.clone(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        rewrite_invariant_expr(v, var_name, field_names, shadowed),
+                    )
+                })
+                .collect(),
+        },
+        Expr::RecordUpdate { base, updates } => Expr::RecordUpdate {
+            base: Box::new(rewrite_invariant_expr(
+                base,
+                var_name,
+                field_names,
+                shadowed,
+            )),
+            updates: updates
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        rewrite_invariant_expr(v, var_name, field_names, shadowed),
+                    )
+                })
+                .collect(),
+        },
+        Expr::Match { target, arms } => {
+            let new_target = rewrite_invariant_expr(target, var_name, field_names, shadowed);
+            let new_arms = arms
+                .iter()
+                .map(|arm| {
+                    let mut arm_shadowed = shadowed.clone();
+                    collect_pattern_bindings(&arm.pattern, &mut arm_shadowed);
+                    MatchArm {
+                        pattern: arm.pattern.clone(),
+                        body: rewrite_invariant_expr(
+                            &arm.body,
+                            var_name,
+                            field_names,
+                            &arm_shadowed,
+                        ),
+                    }
+                })
+                .collect();
+            Expr::Match {
+                target: Box::new(new_target),
+                arms: new_arms,
+            }
+        }
+    }
 }
 
 /// Recursively traverses an expression tree, invoking the callback for each sub-expression.

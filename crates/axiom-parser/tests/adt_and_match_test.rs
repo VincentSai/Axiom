@@ -24,6 +24,7 @@ fn parses_record_type_definition() {
                     ty: Type::Float,
                 },
             ],
+            invariants: vec![],
         }]
     );
     assert!(module.functions.is_empty());
@@ -188,5 +189,102 @@ fn parses_literal_patterns() {
             Pattern::Literal(Literal::String("ready".into())),
             Pattern::Literal(Literal::Unit),
         ]
+    );
+}
+
+#[test]
+fn parses_record_invariant_single_multiple_self_and_optional_comma() {
+    let single = parse_module(
+        r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0,
+        }
+        "#,
+    )
+    .expect("single record invariant with trailing comma should parse");
+
+    let TypeDef::Record { invariants, .. } = &single.types[0] else {
+        panic!("expected record type");
+    };
+    assert_eq!(invariants.len(), 1);
+
+    let multi = parse_module(
+        r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            id > 0,
+            self.balance >= 0.0
+        }
+        "#,
+    )
+    .expect("multiple record invariants without trailing comma should parse");
+
+    let TypeDef::Record { invariants, .. } = &multi.types[0] else {
+        panic!("expected record type");
+    };
+    assert_eq!(invariants.len(), 2);
+    assert!(matches!(
+        &invariants[1],
+        Expr::BinaryOp { left, .. }
+            if matches!(left.as_ref(), Expr::FieldAccess { target, field }
+                if matches!(target.as_ref(), Expr::Ident(id) if id == "self") && field == "balance")
+    ));
+
+    let empty = parse_module("type Empty = { x: Int } invariant { }")
+        .expect("empty invariant block should parse");
+    let TypeDef::Record { invariants, .. } = &empty.types[0] else {
+        panic!("expected record type");
+    };
+    assert!(invariants.is_empty());
+
+    let missing_brace = parse_module("type Broken = { x: Int } invariant x > 0");
+    assert!(
+        missing_brace.is_err(),
+        "invariant without braces must fail to parse"
+    );
+}
+
+#[test]
+fn parses_ghost_function_and_rejects_effects() {
+    let module = parse_module(
+        r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0,
+        }
+
+        ghost fn total_balance(a: Account, b: Account) -> Decimal {
+            a.balance + b.balance
+        }
+
+        fn id_val(x: Int) -> Int { x }
+        "#,
+    )
+    .expect("pure ghost fn should parse");
+
+    assert_eq!(module.functions.len(), 2);
+    assert!(module.functions[0].is_ghost);
+    assert_eq!(module.functions[0].name, "total_balance");
+    assert!(module.functions[0].effects.is_empty());
+    assert!(!module.functions[1].is_ghost);
+
+    let err = parse_module(
+        r#"
+        effect Log { fn write(msg: String): () }
+        ghost fn bad(msg: String) -> () with [Log] { Log.write(msg) }
+        "#,
+    )
+    .expect_err("ghost fn with effects must be rejected by parser");
+    assert!(
+        err.message.contains("ghost function cannot declare"),
+        "unexpected error message: {}",
+        err.message
     );
 }

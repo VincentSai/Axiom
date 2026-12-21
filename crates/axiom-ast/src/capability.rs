@@ -565,6 +565,7 @@ mod tests {
                 requires: vec![],
                 ensures: vec![],
                 body: Expr::Literal(Literal::Decimal(100_000_000)),
+                is_ghost: false,
             }],
         };
 

@@ -13,6 +13,7 @@ fn dummy_int_func(name: &str, body: Expr) -> FunctionDecl {
         requires: Vec::new(),
         ensures: Vec::new(),
         body,
+        is_ghost: false,
     }
 }
 

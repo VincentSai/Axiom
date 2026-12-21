@@ -62,7 +62,7 @@ impl<'a> SolverContext<'a> {
     pub fn from_module(module: &'a Module) -> Self {
         let mut records = HashMap::new();
         for ty_def in &module.types {
-            if let TypeDef::Record { name, fields } = ty_def {
+            if let TypeDef::Record { name, fields, .. } = ty_def {
                 records.insert(
                     name.clone(),
                     fields

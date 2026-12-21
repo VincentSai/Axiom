@@ -64,7 +64,7 @@ pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
     }
 
     let mut func_effects = HashMap::new();
-    for f in &module.functions {
+    for f in module.functions.iter().filter(|f| !f.is_ghost) {
         func_effects.insert(f.name.as_str(), f.effects.as_slice());
     }
 
@@ -77,7 +77,7 @@ pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
         })
         .collect();
 
-    for function in &module.functions {
+    for function in module.functions.iter().filter(|f| !f.is_ghost) {
         output.push_str(&transpile_function(
             function,
             module,
@@ -99,7 +99,7 @@ fn is_scalar_type(ty: &Type) -> bool {
 
 fn transpile_type_definition(definition: &TypeDef) -> String {
     match definition {
-        TypeDef::Record { name, fields } => {
+        TypeDef::Record { name, fields, .. } => {
             let all_scalar = fields.iter().all(|f| is_scalar_type(&f.ty));
             let derives = if all_scalar {
                 "#[derive(Debug, Clone, Copy, PartialEq)]"
@@ -387,7 +387,7 @@ fn module_has_decimal(module: &Module) -> bool {
             type_contains_decimal(&op.return_type)
                 || op.params.iter().any(|p| type_contains_decimal(&p.ty))
         })
-    }) || module.functions.iter().any(|f| {
+    }) || module.functions.iter().filter(|f| !f.is_ghost).any(|f| {
         type_contains_decimal(&f.return_type)
             || f.params.iter().any(|p| type_contains_decimal(&p.ty))
             || expr_mentions_decimal(&f.body)
@@ -651,7 +651,7 @@ fn find_record_type_for_expr(
     let update_keys: Vec<&str> = updates.iter().map(|(k, _)| k.as_str()).collect();
     let mut candidate_records = Vec::new();
     for ty_def in &module.types {
-        if let TypeDef::Record { name, fields } = ty_def {
+        if let TypeDef::Record { name, fields, .. } = ty_def {
             if update_keys
                 .iter()
                 .all(|k| fields.iter().any(|f| &f.name == k))

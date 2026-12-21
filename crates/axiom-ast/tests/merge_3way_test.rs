@@ -23,6 +23,7 @@ fn simple_func(name: &str, body: Expr) -> FunctionDecl {
         requires: Vec::new(),
         ensures: Vec::new(),
         body,
+        is_ghost: false,
     }
 }
 
@@ -57,6 +58,7 @@ fn test_independent_type_additions_clean_merge() {
             name: "id".to_string(),
             ty: Type::Int,
         }],
+        invariants: Vec::new(),
     });
 
     let mut theirs = base.clone();
@@ -66,6 +68,7 @@ fn test_independent_type_additions_clean_merge() {
             name: "order_id".to_string(),
             ty: Type::Int,
         }],
+        invariants: Vec::new(),
     });
 
     let merged = merge_modules_3way(&base, &ours, &theirs).expect("clean merge expected");
@@ -251,4 +254,109 @@ fn test_nested_block_statements_clean_merge() {
     } else {
         panic!("expected Block body");
     }
+}
+
+#[test]
+fn test_record_invariants_additive_merge_clean() {
+    let inv_base = Expr::BinaryOp {
+        left: Box::new(Expr::Ident("balance".into())),
+        op: BinaryOperator::GreaterThanOrEqual,
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    };
+    let inv_ours = Expr::BinaryOp {
+        left: Box::new(Expr::Ident("id".into())),
+        op: BinaryOperator::GreaterThan,
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    };
+    let inv_theirs = Expr::BinaryOp {
+        left: Box::new(Expr::Ident("balance".into())),
+        op: BinaryOperator::LessThanOrEqual,
+        right: Box::new(Expr::Literal(Literal::Int(1000))),
+    };
+
+    let make_module = |invariants: Vec<Expr>| Module {
+        types: vec![TypeDef::Record {
+            name: "Account".into(),
+            fields: vec![
+                FieldDef {
+                    name: "id".into(),
+                    ty: Type::Int,
+                },
+                FieldDef {
+                    name: "balance".into(),
+                    ty: Type::Int,
+                },
+            ],
+            invariants,
+        }],
+        effects: vec![],
+        functions: vec![],
+    };
+
+    let base = make_module(vec![inv_base.clone()]);
+    let ours = make_module(vec![inv_base.clone(), inv_ours.clone()]);
+    let theirs = make_module(vec![inv_base.clone(), inv_theirs.clone()]);
+
+    let merged = merge_modules_3way(&base, &ours, &theirs).expect("clean invariant merge expected");
+    assert_eq!(
+        merged.types,
+        vec![TypeDef::Record {
+            name: "Account".into(),
+            fields: vec![
+                FieldDef {
+                    name: "id".into(),
+                    ty: Type::Int,
+                },
+                FieldDef {
+                    name: "balance".into(),
+                    ty: Type::Int,
+                },
+            ],
+            invariants: vec![inv_base, inv_ours, inv_theirs],
+        }]
+    );
+}
+
+#[test]
+fn test_record_invariants_delete_modify_conflict() {
+    let inv_base = Expr::BinaryOp {
+        left: Box::new(Expr::Ident("balance".into())),
+        op: BinaryOperator::GreaterThanOrEqual,
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    };
+    let inv_theirs = Expr::BinaryOp {
+        left: Box::new(Expr::Ident("id".into())),
+        op: BinaryOperator::GreaterThan,
+        right: Box::new(Expr::Literal(Literal::Int(0))),
+    };
+
+    let make_module = |invariants: Vec<Expr>| Module {
+        types: vec![TypeDef::Record {
+            name: "Account".into(),
+            fields: vec![
+                FieldDef {
+                    name: "id".into(),
+                    ty: Type::Int,
+                },
+                FieldDef {
+                    name: "balance".into(),
+                    ty: Type::Int,
+                },
+            ],
+            invariants,
+        }],
+        effects: vec![],
+        functions: vec![],
+    };
+
+    let base = make_module(vec![inv_base.clone()]);
+    let ours = make_module(vec![]);
+    let theirs = make_module(vec![inv_base, inv_theirs]);
+
+    let err = merge_modules_3way(&base, &ours, &theirs)
+        .expect_err("deleting base invariant while other side appends must conflict");
+    assert!(err
+        .conflicts
+        .iter()
+        .any(|c| matches!(c, AstConflict::NodeConflict { path, .. } if path == "types[Account].invariants")));
 }

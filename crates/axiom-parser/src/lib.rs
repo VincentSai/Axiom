@@ -37,10 +37,12 @@ pub fn parse_module(source: &str) -> Result<Module, ParseError> {
             types.push(parser.parse_type_definition()?);
         } else if parser.starts_word("effect") {
             effects.push(parser.parse_effect()?);
+        } else if parser.starts_word("ghost") {
+            functions.push(parser.parse_ghost_function()?);
         } else if parser.starts_word("fn") {
-            functions.push(parser.parse_function()?);
+            functions.push(parser.parse_function(false)?);
         } else {
-            return Err(parser.error("expected `type`, `effect`, or `fn` declaration"));
+            return Err(parser.error("expected `type`, `effect`, `fn`, or `ghost fn` declaration"));
         }
         parser.skip_whitespace();
     }
@@ -131,7 +133,17 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(TypeDef::Record { name, fields })
+        let invariants = if self.starts_word("invariant") {
+            self.expect_word("invariant")?;
+            self.parse_contract_block()?
+        } else {
+            Vec::new()
+        };
+        Ok(TypeDef::Record {
+            name,
+            fields,
+            invariants,
+        })
     }
 
     fn parse_enum_type_definition(&mut self, name: String) -> Result<TypeDef, ParseError> {
@@ -173,7 +185,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_function(&mut self) -> Result<FunctionDecl, ParseError> {
+    fn parse_ghost_function(&mut self) -> Result<FunctionDecl, ParseError> {
+        self.expect_word("ghost")?;
+        self.parse_function(true)
+    }
+
+    fn parse_function(&mut self, is_ghost: bool) -> Result<FunctionDecl, ParseError> {
         self.expect_word("fn")?;
         let name = self.parse_ident()?;
         self.expect_char('(')?;
@@ -203,6 +220,9 @@ impl<'a> Parser<'a> {
         let mut ensures = Vec::new();
         loop {
             if self.starts_word("with") {
+                if is_ghost {
+                    return Err(self.error("ghost function cannot declare `with [...]` effects"));
+                }
                 self.expect_word("with")?;
                 self.expect_char('[')?;
                 if !self.consume_char(']') {
@@ -248,6 +268,7 @@ impl<'a> Parser<'a> {
             requires,
             ensures,
             body,
+            is_ghost,
         })
     }
 

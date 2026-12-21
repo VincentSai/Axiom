@@ -157,7 +157,7 @@ impl<'a> TypeEnv<'a> {
                 let target_ty = self.infer_type(target);
                 if let Some(Type::Custom(ref record_name)) = target_ty {
                     for ty_def in &self.module.types {
-                        if let TypeDef::Record { name, fields } = ty_def {
+                        if let TypeDef::Record { name, fields, .. } = ty_def {
                             if name == record_name {
                                 for f in fields {
                                     if &f.name == field {

@@ -168,6 +168,7 @@ fn contracted_function_with_expr_raw_fails_transpilation() {
             }],
             ensures: vec![],
             body: Expr::Raw("x + 100".into()),
+            is_ghost: false,
         }],
     };
 
@@ -306,5 +307,33 @@ fn contracted_function_with_unknown_external_callee_fails_transpilation() {
     assert!(
         res.is_err(),
         "Transpiler must reject contracted function calling unknown external functions via Capability gates"
+    );
+}
+
+#[test]
+fn transpiler_erases_ghost_functions_and_preserves_runtime_code() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0,
+        }
+
+        ghost fn total_balance(a: Account, b: Account) -> Decimal {
+            a.balance + b.balance
+        }
+
+        fn get_id(a: Account) -> Int {
+            a.id
+        }
+    "#;
+
+    let rust = transpile_source_to_rust(source).expect("transpilation should succeed");
+    assert!(rust.contains("pub struct Account"));
+    assert!(rust.contains("pub fn get_id"));
+    assert!(
+        !rust.contains("total_balance"),
+        "ghost fn must be completely erased from transpiled Rust:\n{rust}"
     );
 }

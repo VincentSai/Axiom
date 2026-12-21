@@ -87,3 +87,40 @@ fn game_loop_c_abi_rust_glue_compiles() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn ffi_gen_erases_ghost_functions_in_ts_c_and_rust_glue() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0,
+        }
+
+        ghost fn total_balance(a: Account, b: Account) -> Decimal {
+            a.balance + b.balance
+        }
+
+        fn get_id(a: Account) -> Int {
+            a.id
+        }
+    "#;
+
+    let ts = generate_typescript_from_source(source).expect("TypeScript bindings should generate");
+    assert!(ts.contains("export interface Account"));
+    assert!(ts.contains("export declare function get_id"));
+    assert!(!ts.contains("total_balance"));
+
+    let c_header =
+        generate_c_header_from_source(source, "AXIOM_ACCOUNT_H").expect("C header should generate");
+    assert!(c_header.contains("struct Account"));
+    assert!(c_header.contains("int64_t get_id(Account a);"));
+    assert!(!c_header.contains("total_balance"));
+
+    let module = parse_module(source).expect("source should parse");
+    let rust_glue = generate_c_abi_rust_glue(&module).expect("Rust glue should generate");
+    assert!(rust_glue.contains("pub struct Account"));
+    assert!(rust_glue.contains("pub extern \"C\" fn axiom_get_id"));
+    assert!(!rust_glue.contains("total_balance"));
+}

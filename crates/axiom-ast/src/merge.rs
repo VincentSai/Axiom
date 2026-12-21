@@ -169,6 +169,54 @@ fn merge_types_3way(
                     merged.push((*t_val).clone());
                 } else if o_val == t_val {
                     merged.push((*o_val).clone());
+                } else if let (
+                    TypeDef::Record {
+                        name: b_name,
+                        fields: b_fields,
+                        invariants: b_invariants,
+                    },
+                    TypeDef::Record {
+                        fields: o_fields,
+                        invariants: o_invariants,
+                        ..
+                    },
+                    TypeDef::Record {
+                        fields: t_fields,
+                        invariants: t_invariants,
+                        ..
+                    },
+                ) = (b_val, o_val, t_val)
+                {
+                    let merged_fields = if o_fields == b_fields && t_fields == b_fields {
+                        b_fields.clone()
+                    } else if o_fields != b_fields && t_fields == b_fields {
+                        o_fields.clone()
+                    } else if o_fields == b_fields && t_fields != b_fields {
+                        t_fields.clone()
+                    } else if o_fields == t_fields {
+                        o_fields.clone()
+                    } else {
+                        conflicts.push(AstConflict::NodeConflict {
+                            path: format!("types[{b_name}].fields"),
+                            base: format!("{b_fields:?}"),
+                            ours: format!("{o_fields:?}"),
+                            theirs: format!("{t_fields:?}"),
+                            reason: "conflicting record field definitions".to_string(),
+                        });
+                        o_fields.clone()
+                    };
+                    let merged_invariants = merge_expr_list_3way(
+                        &format!("types[{b_name}].invariants"),
+                        b_invariants,
+                        o_invariants,
+                        t_invariants,
+                        conflicts,
+                    );
+                    merged.push(TypeDef::Record {
+                        name: b_name.clone(),
+                        fields: merged_fields,
+                        invariants: merged_invariants,
+                    });
                 } else {
                     conflicts.push(AstConflict::NodeConflict {
                         path: format!("types[{name}]"),
@@ -426,24 +474,49 @@ fn merge_single_function_3way(
     }
 
     // 1. 签名三向合并 (Signature)
-    let sig_b = (&b.params, &b.return_type, &b.effects);
-    let sig_o = (&o.params, &o.return_type, &o.effects);
-    let sig_t = (&t.params, &t.return_type, &t.effects);
+    let sig_b = (&b.params, &b.return_type, &b.effects, b.is_ghost);
+    let sig_o = (&o.params, &o.return_type, &o.effects, o.is_ghost);
+    let sig_t = (&t.params, &t.return_type, &t.effects, t.is_ghost);
 
-    let (params, return_type, effects) = if sig_o == sig_b && sig_t == sig_b {
-        (b.params.clone(), b.return_type.clone(), b.effects.clone())
+    let (params, return_type, effects, is_ghost) = if sig_o == sig_b && sig_t == sig_b {
+        (
+            b.params.clone(),
+            b.return_type.clone(),
+            b.effects.clone(),
+            b.is_ghost,
+        )
     } else if sig_o != sig_b && sig_t == sig_b {
-        (o.params.clone(), o.return_type.clone(), o.effects.clone())
+        (
+            o.params.clone(),
+            o.return_type.clone(),
+            o.effects.clone(),
+            o.is_ghost,
+        )
     } else if sig_o == sig_b && sig_t != sig_b {
-        (t.params.clone(), t.return_type.clone(), t.effects.clone())
+        (
+            t.params.clone(),
+            t.return_type.clone(),
+            t.effects.clone(),
+            t.is_ghost,
+        )
     } else if sig_o == sig_t {
-        (o.params.clone(), o.return_type.clone(), o.effects.clone())
+        (
+            o.params.clone(),
+            o.return_type.clone(),
+            o.effects.clone(),
+            o.is_ghost,
+        )
     } else {
         conflicts.push(AstConflict::SignatureConflict {
             symbol: b.name.clone(),
             reason: "incompatible signature modifications between ours and theirs".to_string(),
         });
-        (o.params.clone(), o.return_type.clone(), o.effects.clone())
+        (
+            o.params.clone(),
+            o.return_type.clone(),
+            o.effects.clone(),
+            o.is_ghost,
+        )
     };
 
     // 2. 契约三向合并 (Contracts: requires & ensures)
@@ -480,6 +553,7 @@ fn merge_single_function_3way(
         requires: merged_requires,
         ensures: merged_ensures,
         body: merged_body,
+        is_ghost,
     })
 }
 
