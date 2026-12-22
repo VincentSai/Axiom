@@ -250,18 +250,28 @@ fn transpile_function(
 
     let mut body_code = String::new();
 
-    // 1. Generate requires preconditions
-    for req in &function.requires {
+    // 1. Generate requires preconditions (erase clauses that reference ghost functions)
+    let runtime_requires: Vec<&Expr> = function
+        .requires
+        .iter()
+        .filter(|req| !expr_calls_ghost(req, module))
+        .collect();
+    for req in &runtime_requires {
         let req_str = transpile_expr(req, &ctx)?;
         body_code.push_str(&format!(
             "    debug_assert!({req_str}, \"requires clause failed: {req_str}\");\n"
         ));
     }
 
-    // 2. Generate function body & postconditions
+    // 2. Generate function body & postconditions (erase clauses that reference ghost functions)
+    let runtime_ensures: Vec<&Expr> = function
+        .ensures
+        .iter()
+        .filter(|ens| !expr_calls_ghost(ens, module))
+        .collect();
     let body_expr = transpile_expr(&function.body, &ctx)?;
-    if function.ensures.is_empty() {
-        if function.requires.is_empty() {
+    if runtime_ensures.is_empty() {
+        if runtime_requires.is_empty() {
             body_code.push_str(&format!("    {body_expr}\n"));
         } else {
             body_code.push_str(&format!(
@@ -272,7 +282,7 @@ fn transpile_function(
         body_code.push_str(&format!(
             "    let result = {{\n        {body_expr}\n    }};\n"
         ));
-        for ens in &function.ensures {
+        for ens in &runtime_ensures {
             let ens_str = transpile_expr(ens, &ctx)?;
             body_code.push_str(&format!(
                 "    debug_assert!({ens_str}, \"ensures clause failed: {ens_str}\");\n"
@@ -286,6 +296,24 @@ fn transpile_function(
         function.name,
         rust_type(&function.return_type)
     ))
+}
+
+fn expr_calls_ghost(expr: &Expr, module: &Module) -> bool {
+    let mut found = false;
+    axiom_ast::visit_expr(expr, &mut |node| {
+        if let Expr::Call { callee, .. } = node {
+            if let Expr::Ident(name) = callee.as_ref() {
+                if module
+                    .functions
+                    .iter()
+                    .any(|f| f.is_ghost && &f.name == name)
+                {
+                    found = true;
+                }
+            }
+        }
+    });
+    found
 }
 
 fn rust_type(ty: &Type) -> String {

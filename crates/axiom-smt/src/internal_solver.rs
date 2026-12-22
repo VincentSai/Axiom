@@ -130,10 +130,7 @@ fn verify_with_internal_solver_impl(
             return SmtResult::Skipped("ghost helper function has no standalone contract".into());
         }
         if func.ensures.is_empty() && return_invariants.is_empty() {
-            return SmtResult::Skipped(format!(
-                "function `{}` has no ensures clauses",
-                func.name
-            ));
+            return SmtResult::Skipped(format!("function `{}` has no ensures clauses", func.name));
         }
     }
 

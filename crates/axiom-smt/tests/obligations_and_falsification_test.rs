@@ -123,10 +123,8 @@ fn div_by_zero_and_vacuous_obligations_are_classified_with_z3() {
     let (div_res, div_obs) = verify_function_with_obligations(&div_mod.functions[0], &div_mod);
     assert!(matches!(div_res, SmtResult::CounterExample(_)));
     assert!(
-        div_obs
-            .iter()
-            .any(|o| o.kind == ObligationKind::DivByZero
-                && matches!(o.outcome, ObligationOutcome::Failed { .. })),
+        div_obs.iter().any(|o| o.kind == ObligationKind::DivByZero
+            && matches!(o.outcome, ObligationOutcome::Failed { .. })),
         "expected failed DivByZero obligation, got: {div_obs:?}"
     );
 

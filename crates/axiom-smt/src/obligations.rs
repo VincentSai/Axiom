@@ -290,9 +290,7 @@ pub fn verify_function_with_obligations(
                                 counter_example: ob_ce,
                             },
                             Ok(Z3Result::Unknown(reason)) => ObligationOutcome::Unknown(reason),
-                            Err(err) => {
-                                ObligationOutcome::Unknown(format!("solver error: {err}"))
-                            }
+                            Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
                         };
                         reports.push(ObligationReport {
                             id: ob.id.clone(),
@@ -325,9 +323,7 @@ pub fn verify_function_with_obligations(
                                 counter_example: ob_ce,
                             },
                             Ok(Z3Result::Unknown(r)) => ObligationOutcome::Unknown(r),
-                            Err(err) => {
-                                ObligationOutcome::Unknown(format!("solver error: {err}"))
-                            }
+                            Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
                         };
                         reports.push(ObligationReport {
                             id: ob.id.clone(),

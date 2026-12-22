@@ -166,30 +166,37 @@ fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
     seen.insert(original_rendered);
 
     let mut out = Vec::new();
-    let mut push = |mutation: String, body: Expr| {
+    let mut push = |mutation: String, body: Expr| -> bool {
         if out.len() >= MAX_MUTANTS {
-            return;
+            return false;
         }
         let rendered = format_expr_compact(&body);
         if seen.insert(rendered) {
             out.push(Mutant { mutation, body });
         }
+        out.len() < MAX_MUTANTS
     };
 
     // 1. Top-level constant zero / false replacement
     match func.return_type {
-        Type::Int => push(
-            "constant zero replacement".into(),
-            Expr::Literal(Literal::Int(0)),
-        ),
-        Type::Decimal => push(
-            "constant zero replacement".into(),
-            Expr::Literal(Literal::Decimal(0)),
-        ),
-        Type::Bool => push(
-            "constant false replacement".into(),
-            Expr::Literal(Literal::Bool(false)),
-        ),
+        Type::Int => {
+            push(
+                "constant zero replacement".into(),
+                Expr::Literal(Literal::Int(0)),
+            );
+        }
+        Type::Decimal => {
+            push(
+                "constant zero replacement".into(),
+                Expr::Literal(Literal::Decimal(0)),
+            );
+        }
+        Type::Bool => {
+            push(
+                "constant false replacement".into(),
+                Expr::Literal(Literal::Bool(false)),
+            );
+        }
         _ => {}
     }
 
@@ -230,47 +237,44 @@ fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
         structural.push((mutation, body));
     });
     for (mutation, body) in structural {
-        push(mutation, body);
-        if out.len() >= MAX_MUTANTS {
+        if !push(mutation, body) {
             break;
         }
     }
 
     // 4. Fallback: zero-out individual numeric identifier operands inside top-level arithmetic
-    if out.len() < MAX_MUTANTS {
-        if let Expr::BinaryOp { left, op, right } = &func.body {
-            if matches!(
-                op,
-                BinaryOperator::Add
-                    | BinaryOperator::Subtract
-                    | BinaryOperator::Multiply
-                    | BinaryOperator::Divide
-            ) {
-                let zero_lit = if func.return_type == Type::Decimal {
-                    Expr::Literal(Literal::Decimal(0))
-                } else {
-                    Expr::Literal(Literal::Int(0))
-                };
-                if matches!(left.as_ref(), Expr::Ident(_)) {
-                    push(
-                        "replace left operand with zero".into(),
-                        Expr::BinaryOp {
-                            left: Box::new(zero_lit.clone()),
-                            op: op.clone(),
-                            right: right.clone(),
-                        },
-                    );
-                }
-                if matches!(right.as_ref(), Expr::Ident(_)) {
-                    push(
-                        "replace right operand with zero".into(),
-                        Expr::BinaryOp {
-                            left: left.clone(),
-                            op: op.clone(),
-                            right: Box::new(zero_lit),
-                        },
-                    );
-                }
+    if let Expr::BinaryOp { left, op, right } = &func.body {
+        if matches!(
+            op,
+            BinaryOperator::Add
+                | BinaryOperator::Subtract
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+        ) {
+            let zero_lit = if func.return_type == Type::Decimal {
+                Expr::Literal(Literal::Decimal(0))
+            } else {
+                Expr::Literal(Literal::Int(0))
+            };
+            if matches!(left.as_ref(), Expr::Ident(_)) {
+                push(
+                    "replace left operand with zero".into(),
+                    Expr::BinaryOp {
+                        left: Box::new(zero_lit.clone()),
+                        op: op.clone(),
+                        right: right.clone(),
+                    },
+                );
+            }
+            if matches!(right.as_ref(), Expr::Ident(_)) {
+                push(
+                    "replace right operand with zero".into(),
+                    Expr::BinaryOp {
+                        left: left.clone(),
+                        op: op.clone(),
+                        right: Box::new(zero_lit),
+                    },
+                );
             }
         }
     }
@@ -278,7 +282,7 @@ fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
     out
 }
 
-fn collect_structural_mutants<F: FnMut(String, Expr)>(expr: &Expr, emit: &mut F) {
+fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
     match expr {
         Expr::Literal(Literal::Int(n)) => {
             if let Some(plus) = n.checked_add(1) {
@@ -294,10 +298,7 @@ fn collect_structural_mutants<F: FnMut(String, Expr)>(expr: &Expr, emit: &mut F)
                 );
             }
             if *n != 0 {
-                emit(
-                    format!("literal {n} -> 0"),
-                    Expr::Literal(Literal::Int(0)),
-                );
+                emit(format!("literal {n} -> 0"), Expr::Literal(Literal::Int(0)));
             }
         }
         Expr::Literal(Literal::Decimal(micros)) => {

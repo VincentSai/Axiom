@@ -235,7 +235,10 @@ pub(crate) fn return_type_invariant_record_name(
 }
 
 /// Collects expanded record invariants for all function parameters paired with their record name.
-pub(crate) fn collect_param_invariants(func: &FunctionDecl, module: &Module) -> Vec<(String, Expr)> {
+pub(crate) fn collect_param_invariants(
+    func: &FunctionDecl,
+    module: &Module,
+) -> Vec<(String, Expr)> {
     let mut out = Vec::new();
     for p in &func.params {
         if let Type::Custom(rec_name) = &p.ty {
@@ -1845,7 +1848,10 @@ pub fn generate_requires_well_formedness_smtlib2(
 
     let obligations_count = wf_obligations.len();
     if wf_obligations.len() == 1 {
-        smt.push_str(&format!("(assert (not {}))\n\n", wf_obligations[0].smt_expr));
+        smt.push_str(&format!(
+            "(assert (not {}))\n\n",
+            wf_obligations[0].smt_expr
+        ));
     } else {
         let mut all_obs = String::from("(and");
         for ob in &wf_obligations {
@@ -1963,7 +1969,10 @@ fn emit_safety_obligation(
         format!("(=> {} {})", cond_str, basic_ob)
     };
 
-    if !obligations.iter().any(|existing| existing.smt_expr == final_ob) {
+    if !obligations
+        .iter()
+        .any(|existing| existing.smt_expr == final_ob)
+    {
         obligations.push(SafetyObligation {
             smt_expr: final_ob,
             kind,
@@ -2088,7 +2097,8 @@ fn collect_safety_obligations_recursive(
                 depth,
             )?;
             if *op == BinaryOperator::And {
-                let left_expanded = substitute_expr_with_subs(left, subs);
+                let left_expanded =
+                    inline_calls(&substitute_expr_with_subs(left, subs), ctx, depth)?;
                 if let Ok(l_smt) = expr_to_smt(&left_expanded, var_types, ctx) {
                     let mut right_paths = path_conditions.to_vec();
                     right_paths.push(l_smt);
@@ -2113,7 +2123,8 @@ fn collect_safety_obligations_recursive(
                     )?;
                 }
             } else if *op == BinaryOperator::Or {
-                let left_expanded = substitute_expr_with_subs(left, subs);
+                let left_expanded =
+                    inline_calls(&substitute_expr_with_subs(left, subs), ctx, depth)?;
                 if let Ok(l_smt) = expr_to_smt(&left_expanded, var_types, ctx) {
                     let mut right_paths = path_conditions.to_vec();
                     right_paths.push(format!("(not {})", l_smt));
@@ -2149,8 +2160,8 @@ fn collect_safety_obligations_recursive(
                 )?;
             }
 
-            let left_expanded = substitute_expr_with_subs(left, subs);
-            let right_expanded = substitute_expr_with_subs(right, subs);
+            let left_expanded = inline_calls(&substitute_expr_with_subs(left, subs), ctx, depth)?;
+            let right_expanded = inline_calls(&substitute_expr_with_subs(right, subs), ctx, depth)?;
 
             let mut lt = ctx.infer_type(left);
             let mut rt = ctx.infer_type(right);
@@ -2434,7 +2445,8 @@ fn collect_safety_obligations_recursive(
             if *op == UnaryOperator::Negate {
                 let is_real = infer_expr_type(operand, var_types, subs) == "Real";
                 if !is_real {
-                    let operand_expanded = substitute_expr_with_subs(operand, subs);
+                    let operand_expanded =
+                        inline_calls(&substitute_expr_with_subs(operand, subs), ctx, depth)?;
                     let inner_smt = expr_to_smt(&operand_expanded, var_types, ctx)?;
                     let ob = format!("(not (= {} (- 9223372036854775808)))", inner_smt);
                     emit_safety_obligation(
@@ -2521,7 +2533,8 @@ fn collect_safety_obligations_recursive(
                 ctx,
                 depth,
             )?;
-            let target_expanded = substitute_expr_with_subs(target, subs);
+            let target_expanded =
+                inline_calls(&substitute_expr_with_subs(target, subs), ctx, depth)?;
             let target_smt_res = expr_to_smt(&target_expanded, var_types, ctx);
             let target_ty = ctx.infer_type(target);
 

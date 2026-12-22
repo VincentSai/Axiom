@@ -6,9 +6,7 @@ use axiom_ast::{BinaryOperator, Expr, Literal, Module, UnaryOperator};
 use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::parse_module;
-use axiom_smt::{
-    check_contract_strength, verify_function_with_obligations, SmtResult,
-};
+use axiom_smt::{check_contract_strength, verify_function_with_obligations, SmtResult};
 pub use axiom_smt::{
     FalsificationReport, FalsificationStatus, ObligationKind, ObligationOutcome, ObligationReport,
     SurvivingMutant,

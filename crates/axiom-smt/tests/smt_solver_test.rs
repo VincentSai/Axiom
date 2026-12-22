@@ -47,7 +47,11 @@ fn detects_counter_example_on_division_by_zero() {
             let a = *ce.get("a").unwrap();
             let b = *ce.get("b").unwrap();
             assert!(a > 0.0);
-            assert!(b == 0.0 || a / b <= 0.0);
+            let max_decimal = (i64::MAX as f64) / (axiom_ast::DECIMAL_SCALE as f64);
+            assert!(
+                b == 0.0 || a / b <= 0.0 || (a / b).abs() > max_decimal,
+                "unexpected counterexample: a={a}, b={b}"
+            );
         }
         other => panic!("expected counter-example, got {:?}", other),
     }

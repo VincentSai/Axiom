@@ -16,15 +16,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 }
 
 fn axiom_bin() -> PathBuf {
-    let mut path = std::env::current_exe().expect("test binary path should exist");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    let exe_name = if cfg!(windows) { "axiom.exe" } else { "axiom" };
-    path.push(exe_name);
-    assert!(path.exists(), "axiom binary must exist at {:?}", path);
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_axiom"))
 }
 
 #[test]

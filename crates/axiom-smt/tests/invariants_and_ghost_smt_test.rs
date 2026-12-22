@@ -208,12 +208,16 @@ fn ghost_fn_in_ensures_inlines_and_verifies() {
         structured.combined_query
     );
     assert!(
-        structured.combined_query.contains("(+ a_balance b_balance)"),
+        structured
+            .combined_query
+            .contains("(+ a_balance b_balance)"),
         "expected inlined total_balance body in query:\n{}",
         structured.combined_query
     );
     assert!(
-        structured.combined_query.contains("(+ a_balance a_balance)"),
+        structured
+            .combined_query
+            .contains("(+ a_balance a_balance)"),
         "expected inlined nested doubled_balance body in query:\n{}",
         structured.combined_query
     );
@@ -262,8 +266,7 @@ fn uncontracted_ghost_fn_is_skipped_and_contracted_ghost_fn_verifies() {
 
     let module = parse_module(source).expect("source should parse");
 
-    let (helper_res, helper_obs) =
-        verify_function_with_obligations(&module.functions[0], &module);
+    let (helper_res, helper_obs) = verify_function_with_obligations(&module.functions[0], &module);
     assert_eq!(
         helper_res,
         SmtResult::Skipped("ghost helper function has no standalone contract".into())

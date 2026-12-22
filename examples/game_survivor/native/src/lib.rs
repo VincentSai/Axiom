@@ -521,8 +521,14 @@ impl SurvivorRuntime {
         }
 
         // 2. Look for inactive slot
-        for i in 1..self.entity_count {
-            if self.entities[i].active == 0 {
+        for (i, entity) in self
+            .entities
+            .iter()
+            .enumerate()
+            .take(self.entity_count)
+            .skip(1)
+        {
+            if entity.active == 0 {
                 return i;
             }
         }
