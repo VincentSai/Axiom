@@ -44,6 +44,23 @@ match state {
 
 ---
 
-## 3. 黄金准则
-1. **纯粹性**：只能读取参数与局部 `let`，禁止修改外部变量。
-2. **契约对齐**：若函数有 `requires { b != 0.0 }` 与 `ensures { result * b == a }`，函数体直接写 `a / b` 即可通过 SMT 证明。
+## 3. 阅读富化 `HoleTask` 与池反馈字段
+
+新版提取器与验证池会在 JSON 中附带以下关键上下文（为空时省略）：
+
+1. **`type_invariants`**（数组元素：`{ "type_name": String, "invariants": Vec<String> }`）
+   - 列出当前函数参数与返回值涉及的 Record `invariant { ... }` 约束。
+   - **参数不变式**可作为已知前提；**返回值不变式**是隐式后置证明义务（`ObligationKind::TypeInvariant(type_name)`），构造或更新 Record 时必须用守卫/夹取保证其成立。
+2. **`ghost_helpers`**（数组元素：`{ "name": String, "signature": String, "body": String }`）
+   - 展示 `requires` / `ensures` / `invariant` 引用的 `ghost fn` 逻辑定义，帮助你准确理解契约含义。
+   - **严禁**在普通（非 ghost）函数体或 `?hole` 实现中调用任何 `ghost fn`（会被 `TypeError` 拒绝，且 `ghost fn` 在代码生成阶段会被完全擦除）。
+3. **`failed_obligations`**（`Vec<ObligationReport>`，出现在 `SubmitOutcomeDto`、`HealStepRecord` 与 `CascadeFailure` 中；完整诊断对应 `DiagnosticReport.obligations`）
+   - 每条记录含 `{ id, kind, description, outcome }`。
+   - 迭代修复时优先定位 `outcome` 为 `Failed { counter_example }` 的条目，按 `kind`（如 `DivByZero`、`Overflow`、`DecimalScale`、`EnsuresClause(i)`、`TypeInvariant(TypeName)`）定向补齐守卫或修正公式，避免盲改已通过分支。
+
+---
+
+## 4. 黄金准则
+1. **纯粹性**：只能读取参数与局部 `let`，禁止修改外部变量，禁止调用 `ghost fn`。
+2. **契约与不变式对齐**：若函数有 `requires { b != 0.0 }` 与 `ensures { result * b == a }`，函数体直接写 `a / b` 即可通过 SMT 证明；若返回带 `invariant` 的 Record，必须保证所有分支均满足 `type_invariants`。
+3. **禁止削弱规约**：只输出函数体表达式，不要试图修改签名、`requires`、`ensures` 或 `invariant`。

@@ -8,10 +8,10 @@
 > **Axiom** 是一个专门面向 **AI 协作的受限纯函数 DSL、形式化验证与多 Agent 协同流水线**。  
 > **核心战略定位**：**不替代通用语言 (Rust / C# / TypeScript)**，而是与其深度共生——Axiom 专注于最适合 AI 生成、最需要确定性防御的核心逻辑层（数值管线、状态机转移、规则判定、权限校验），外围无缝转译并嵌入 Rust、Unity C#、WASM 与 C。  
 > **生产级能力链与核心价值**：
-> 1. **受限纯表达式与充要契约**：语言内核仅保留纯表达式、代数效应边界与定点数微元制，消除隐式副作用与精度漂移，收敛在可判定的 SMT 理论域；
-> 2. **深模块与统一级联提交内核**：通过 `VerifiedWorkspace` 封装 CAS 内容寻址与 AST 3-Way 合并，所有提交路径强制执行符号依赖闭包级联重验，杜绝隐式语义破坏；
-> 3. **SMT 反例驱动单步自愈**：精确提取机器反例引导 Agent 单步增加守卫分支，自愈收敛耗时低于通用重试；
-> 4. **定理证明与业务 Oracle 双重闭环**：不仅在全域取值上通过 Z3 形式化证明杜绝溢出/除零/越界，更通过转译为原生 Rust 执行业务测试向量验收，杜绝契约不充要带来的业务偏差；
+> 1. **受限纯表达式与充要契约**：语言内核仅保留纯表达式、代数效应边界、定点数微元制、Record `invariant { ... }` 类型不变式与仅用于验证/代码生成时擦除的 `ghost fn`，消除隐式副作用与精度漂移，收敛在可判定的 SMT 理论域；
+> 2. **深模块与统一级联提交内核**：通过 `VerifiedWorkspace` 封装 CAS 内容寻址与 AST 3-Way 合并，所有提交路径强制执行符号依赖闭包级联重验，并透出逐条 `ObligationReport`（`obligations` / `failed_obligations`）杜绝隐式语义破坏；
+> 3. **SMT 反例驱动单步自愈**：精确提取机器反例与逐条失败义务引导 Agent 单步增加守卫分支，自愈收敛耗时低于通用重试；
+> 4. **定理证明、契约强度检验与业务 Oracle 闭环**：不仅通过 Z3 形式化证明杜绝溢出/除零/不变式违背，还支持 `--check-contract-strength` 变异检验识别弱契约，并通过转译为原生 Rust（含非 ghost Record 不变式的 `debug_assert!`）执行业务测试向量验收；
 > 5. **可审计的验证门禁与基准体系**：构建涵盖全要素离线协议仿真与模型实测的双轨评测，以不可变 `run_id` 快照持久化每一次实验过程；在历史探索基准中曾测得 21.0% Token 节省记录（定性为待新一轮对决复核的产品假说，详见正文说明）。
 
 ---
@@ -88,8 +88,8 @@ Axiom 构建了涵盖**离线全要素协议仿真 (Mock)**与**真实模型宏�
 ## 💻 CLI 工具链核心命令
 
 ```powershell
-# 1. 语法、类型与形式化契约全域验证 (自动检测 Z3，支持 --strict 模式)
-axiom verify examples/benchmark_200/ax/engine_200.ax --strict
+# 1. 语法、类型与形式化契约全域验证 (自动检测 Z3，支持 --strict 与 --check-contract-strength 契约强度变异检验)
+axiom verify examples/benchmark_200/ax/engine_200.ax --strict --check-contract-strength
 
 # 2. 机械化提取打洞任务 JSON (派发给 Worker Agents 并发填洞)
 axiom extract-holes examples/transfer.ax --out-dir .scratch/hole-tasks
@@ -121,6 +121,8 @@ axiom export-wit examples/transfer.ax --package axiom:transfer -o transfer.wit
 
 ## 📂 项目文档导航
 
+- 🧭 [Agent 入门与工程硬规则 (AGENTS.md)](AGENTS.md)
+- 🛡️ [威胁模型与可信计算基 (docs/THREAT_MODEL.md)](docs/THREAT_MODEL.md)
 - 📘 [Axiom 技术成果白皮书与审查终卷 (docs/WHITEPAPER.md)](docs/WHITEPAPER.md)
 - 🔬 [单一变量 A/B 科学对照评测方法与实证报告 (examples/benchmark_eval/EVALUATION_REPORT.md)](examples/benchmark_eval/EVALUATION_REPORT.md)
 - 📊 [200 函数高压基准实测报告 (examples/benchmark_200/Benchmark_ax.md)](examples/benchmark_200/Benchmark_ax.md)
