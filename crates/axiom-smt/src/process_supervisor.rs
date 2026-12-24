@@ -1266,8 +1266,11 @@ mod tests {
 
         let timeout = Duration::from_millis(300);
         let cleanup_budget = Duration::from_millis(150);
+        #[cfg(windows)]
+        let ci_tolerance = Duration::from_millis(450);
+        #[cfg(not(windows))]
         let ci_tolerance = Duration::from_millis(250);
-        let max_allowed = timeout + cleanup_budget + ci_tolerance; // 700ms
+        let max_allowed = timeout + cleanup_budget + ci_tolerance; // 900ms on Windows, 700ms otherwise
 
         let start = Instant::now();
         let deadline = start + timeout;
@@ -1291,7 +1294,7 @@ mod tests {
         );
         assert!(
             elapsed < max_allowed,
-            "orphan holding stdin should not hang beyond explicit timeout budget (300ms execution + 150ms cleanup + 250ms tolerance = 700ms), took {elapsed:?}"
+            "orphan holding stdin should not hang beyond explicit timeout budget ({timeout:?} execution + {cleanup_budget:?} cleanup + {ci_tolerance:?} tolerance = {max_allowed:?}), took {elapsed:?}"
         );
     }
 

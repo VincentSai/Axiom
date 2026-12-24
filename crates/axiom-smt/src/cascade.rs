@@ -10,7 +10,8 @@ use axiom_ast::analysis::CallGraph;
 use axiom_ast::Module;
 use serde::{Deserialize, Serialize};
 
-use crate::{verify_function_in_module, SmtResult};
+use crate::smtlib2::is_uncontracted_ghost_helper;
+use crate::{verify_function_with_obligations, ObligationOutcome, ObligationReport, SmtResult};
 
 /// 级联验证报告
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +56,9 @@ pub struct CascadeFailure {
     pub trigger_symbol: String,
     /// 失败原因摘要
     pub reason: String,
+    /// 失败或未知的证明义务明细
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_obligations: Vec<ObligationReport>,
 }
 
 /// 针对变更符号集合，计算下游传递影响闭包并执行级联 SMT 定理证明
@@ -87,7 +91,14 @@ pub fn verify_dependent_closure(
     let trigger_sym = changed_symbols.first().copied().unwrap_or("unknown");
 
     for func in &module.functions {
-        if closure.contains(&func.name) && func.has_contracts() {
+        let has_return_invariant = !module
+            .expand_record_invariants_for_var("result", &func.return_type)
+            .is_empty();
+        let is_contracted = func.has_contracts() || has_return_invariant;
+        if closure.contains(&func.name)
+            && is_contracted
+            && !is_uncontracted_ghost_helper(func, module)
+        {
             report.verified_functions.push(func.name.clone());
 
             let is_downstream = !changed_symbols.contains(&func.name.as_str());
@@ -102,7 +113,7 @@ pub fn verify_dependent_closure(
                 continue;
             }
 
-            let result = verify_function_in_module(func, module);
+            let (result, obligations) = verify_function_with_obligations(func, module);
             if !result.is_proved() {
                 let reason = match &result {
                     SmtResult::CounterExample(ce) => {
@@ -118,11 +129,21 @@ pub fn verify_dependent_closure(
                     }
                     SmtResult::Proved { .. } => unreachable!(),
                 };
+                let failed_obligations = obligations
+                    .into_iter()
+                    .filter(|o| {
+                        matches!(
+                            o.outcome,
+                            ObligationOutcome::Failed { .. } | ObligationOutcome::Unknown(_)
+                        )
+                    })
+                    .collect();
 
                 report.failures.push(CascadeFailure {
                     function_name: func.name.clone(),
                     trigger_symbol: trigger_sym.to_string(),
                     reason,
+                    failed_obligations,
                 });
             }
             report.results.insert(func.name.clone(), result);

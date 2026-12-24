@@ -270,3 +270,174 @@ fn falsification_handles_decimal_and_skip_cases() {
         FalsificationStatus::Skipped
     );
 }
+
+#[test]
+fn falsification_classifies_record_init_contracts() {
+    let weak_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn open_account(id: Int, amount: Decimal) -> Account
+            requires { id > 0, id < 1000, amount >= 0.0d, amount < 1000.0d }
+            ensures { result.balance >= 0.0d }
+        {
+            Account { id: id, balance: amount }
+        }
+    "#;
+    let weak_mod = parse_module(weak_src).expect("weak record init should parse");
+    let weak_rep = check_contract_strength(&weak_mod.functions[0], &weak_mod);
+    assert_eq!(
+        weak_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract for weak RecordInit contract, got {weak_rep:?}"
+    );
+    assert!(weak_rep.mutants_tested > 0);
+    assert!(!weak_rep.surviving_mutants.is_empty());
+
+    let strong_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn open_account(id: Int, amount: Decimal) -> Account
+            requires { id > 0, id < 1000, amount >= 0.0d, amount < 1000.0d }
+            ensures { result.id == id, result.balance == amount }
+        {
+            Account { id: id, balance: amount }
+        }
+    "#;
+    let strong_mod = parse_module(strong_src).expect("strong record init should parse");
+    let strong_rep = check_contract_strength(&strong_mod.functions[0], &strong_mod);
+    assert_eq!(
+        strong_rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong for exact RecordInit contract, got {strong_rep:?}"
+    );
+    assert!(strong_rep.mutants_tested > 0);
+    assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
+}
+
+#[test]
+fn falsification_classifies_record_update_contracts() {
+    let weak_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn deposit(acc: Account, amount: Decimal) -> Account
+            requires { acc.balance < 1000.0d, amount > 0.0d, amount < 100.0d }
+            ensures { result.balance >= acc.balance }
+        {
+            { ...acc, balance: acc.balance + amount }
+        }
+    "#;
+    let weak_mod = parse_module(weak_src).expect("weak record update should parse");
+    let weak_rep = check_contract_strength(&weak_mod.functions[0], &weak_mod);
+    assert_eq!(
+        weak_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract for weak RecordUpdate contract, got {weak_rep:?}"
+    );
+    assert!(
+        weak_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation.contains("drop record update")),
+        "expected drop record update mutant to survive: {:?}",
+        weak_rep.surviving_mutants
+    );
+
+    let strong_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn deposit(acc: Account, amount: Decimal) -> Account
+            requires { acc.balance < 1000.0d, amount > 0.0d, amount < 100.0d }
+            ensures { result.id == acc.id, result.balance == acc.balance + amount }
+        {
+            { ...acc, balance: acc.balance + amount }
+        }
+    "#;
+    let strong_mod = parse_module(strong_src).expect("strong record update should parse");
+    let strong_rep = check_contract_strength(&strong_mod.functions[0], &strong_mod);
+    assert_eq!(
+        strong_rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong for exact RecordUpdate contract, got {strong_rep:?}"
+    );
+    assert!(strong_rep.mutants_tested > 0);
+    assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
+}
+
+#[test]
+fn falsification_classifies_helper_call_contracts() {
+    let weak_src = r#"
+        fn add_one(x: Int) -> Int
+            requires { x >= 0, x < 100 }
+            ensures { result == x + 1 }
+        {
+            x + 1
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 100 }
+            ensures { result >= 0 }
+        {
+            add_one(x)
+        }
+    "#;
+    let weak_mod = parse_module(weak_src).expect("weak helper caller should parse");
+    let weak_rep = check_contract_strength(&weak_mod.functions[1], &weak_mod);
+    assert_eq!(
+        weak_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract for weak helper-calling contract, got {weak_rep:?}"
+    );
+    assert!(
+        weak_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation.contains("call arg 0")),
+        "expected call arg mutation to survive: {:?}",
+        weak_rep.surviving_mutants
+    );
+
+    let strong_src = r#"
+        fn add_one(x: Int) -> Int
+            requires { x >= 0, x < 100 }
+            ensures { result == x + 1 }
+        {
+            x + 1
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 100 }
+            ensures { result == x + 1 }
+        {
+            add_one(x)
+        }
+    "#;
+    let strong_mod = parse_module(strong_src).expect("strong helper caller should parse");
+    let strong_rep = check_contract_strength(&strong_mod.functions[1], &strong_mod);
+    assert_eq!(
+        strong_rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong for exact helper-calling contract, got {strong_rep:?}"
+    );
+    assert!(strong_rep.mutants_tested > 0);
+    assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
+}

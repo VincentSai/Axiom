@@ -3,15 +3,15 @@
 use std::collections::HashSet;
 
 use axiom_ast::{
-    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Type, UnaryOperator,
-    DECIMAL_SCALE,
+    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Type, TypeDef,
+    TypeEnv, UnaryOperator, DECIMAL_SCALE,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{verify_function_in_module, SmtResult};
 
 /// Maximum number of deterministic AST mutants evaluated per function.
-const MAX_MUTANTS: usize = 8;
+const MAX_MUTANTS: usize = 10;
 
 /// Overall outcome of contract strength (mutation) checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +71,7 @@ pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> Falsific
         }
     }
 
-    let mutants = generate_mutants(func);
+    let mutants = generate_mutants(func, module);
     if mutants.is_empty() {
         return skipped_report("no applicable mutations for function body");
     }
@@ -160,7 +160,7 @@ fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
     }
 }
 
-fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
+fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
     let original_rendered = format_expr_compact(&func.body);
     let mut seen = HashSet::new();
     seen.insert(original_rendered);
@@ -231,9 +231,11 @@ fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
         _ => {}
     }
 
-    // 3. Deterministic structural AST mutators (op flips, comparison flips, literal +/- 1)
+    // 3. Deterministic structural AST mutators (op flips, comparison flips, literal +/- 1,
+    // record field/update mutations, and call argument mutations)
+    let mut env = TypeEnv::new(module, Some(func));
     let mut structural = Vec::new();
-    collect_structural_mutants(&func.body, &mut |mutation, body| {
+    collect_structural_mutants(&func.body, &mut env, &mut |mutation, body| {
         structural.push((mutation, body));
     });
     for (mutation, body) in structural {
@@ -282,7 +284,11 @@ fn generate_mutants(func: &FunctionDecl) -> Vec<Mutant> {
     out
 }
 
-fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
+fn collect_structural_mutants(
+    expr: &Expr,
+    env: &mut TypeEnv<'_>,
+    emit: &mut dyn FnMut(String, Expr),
+) {
     match expr {
         Expr::Literal(Literal::Int(n)) => {
             if let Some(plus) = n.checked_add(1) {
@@ -327,6 +333,12 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                 Expr::Literal(Literal::Bool(false)),
             );
         }
+        Expr::Literal(Literal::Bool(false)) => {
+            emit(
+                "bool literal false -> true".into(),
+                Expr::Literal(Literal::Bool(true)),
+            );
+        }
         Expr::BinaryOp { left, op, right } => {
             if let Some((flipped, label)) = flip_binary_op(op) {
                 emit(
@@ -338,7 +350,7 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                     },
                 );
             }
-            collect_structural_mutants(left, &mut |mutation, new_left| {
+            collect_structural_mutants(left, env, &mut |mutation, new_left| {
                 emit(
                     mutation,
                     Expr::BinaryOp {
@@ -348,7 +360,7 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                     },
                 );
             });
-            collect_structural_mutants(right, &mut |mutation, new_right| {
+            collect_structural_mutants(right, env, &mut |mutation, new_right| {
                 emit(
                     mutation,
                     Expr::BinaryOp {
@@ -360,7 +372,7 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
             });
         }
         Expr::UnaryOp { op, operand } => {
-            collect_structural_mutants(operand, &mut |mutation, new_op| {
+            collect_structural_mutants(operand, env, &mut |mutation, new_op| {
                 emit(
                     mutation,
                     Expr::UnaryOp {
@@ -372,7 +384,15 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
         }
         Expr::Block { statements, tail } => {
             if let Some(tail_expr) = tail {
-                collect_structural_mutants(tail_expr, &mut |mutation, new_tail| {
+                env.push_scope();
+                for stmt in statements {
+                    if let Expr::Let { name, value } = stmt {
+                        if let Some(ty) = env.infer_type(value) {
+                            env.insert(name.clone(), ty);
+                        }
+                    }
+                }
+                collect_structural_mutants(tail_expr, env, &mut |mutation, new_tail| {
                     emit(
                         mutation,
                         Expr::Block {
@@ -381,10 +401,12 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                         },
                     );
                 });
+                env.pop_scope();
             }
+            env.push_scope();
             for (idx, stmt) in statements.iter().enumerate() {
                 if let Expr::Let { name, value } = stmt {
-                    collect_structural_mutants(value, &mut |mutation, new_val| {
+                    collect_structural_mutants(value, env, &mut |mutation, new_val| {
                         let mut new_stmts = statements.clone();
                         new_stmts[idx] = Expr::Let {
                             name: name.clone(),
@@ -398,12 +420,16 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                             },
                         );
                     });
+                    if let Some(ty) = env.infer_type(value) {
+                        env.insert(name.clone(), ty);
+                    }
                 }
             }
+            env.pop_scope();
         }
         Expr::Match { target, arms } => {
             for (idx, arm) in arms.iter().enumerate() {
-                collect_structural_mutants(&arm.body, &mut |mutation, new_body| {
+                collect_structural_mutants(&arm.body, env, &mut |mutation, new_body| {
                     let mut new_arms = arms.clone();
                     new_arms[idx].body = new_body;
                     emit(
@@ -415,6 +441,232 @@ fn collect_structural_mutants(expr: &Expr, emit: &mut dyn FnMut(String, Expr)) {
                     );
                 });
             }
+        }
+        Expr::RecordInit { ty_name, fields } => {
+            for (idx, (field_name, field_val)) in fields.iter().enumerate() {
+                let field_ty = resolve_record_field_type(env, ty_name.as_deref(), field_name);
+                let label = format!("record field {field_name}");
+                collect_structural_mutants(field_val, env, &mut |mutation, new_val| {
+                    let mut new_fields = fields.clone();
+                    new_fields[idx].1 = new_val;
+                    emit(
+                        mutation,
+                        Expr::RecordInit {
+                            ty_name: ty_name.clone(),
+                            fields: new_fields,
+                        },
+                    );
+                });
+                emit_value_mutants(
+                    field_val,
+                    field_ty.as_ref(),
+                    &label,
+                    env,
+                    &mut |mutation, new_val| {
+                        let mut new_fields = fields.clone();
+                        new_fields[idx].1 = new_val;
+                        emit(
+                            mutation,
+                            Expr::RecordInit {
+                                ty_name: ty_name.clone(),
+                                fields: new_fields,
+                            },
+                        );
+                    },
+                );
+            }
+        }
+        Expr::RecordUpdate { base, updates } => {
+            // Drop individual updates (forgetting to update a field)
+            for (idx, (field_name, _)) in updates.iter().enumerate() {
+                let label = format!("drop record update {field_name}");
+                if updates.len() == 1 {
+                    emit(label, (**base).clone());
+                } else {
+                    let mut new_updates = updates.clone();
+                    new_updates.remove(idx);
+                    emit(
+                        label,
+                        Expr::RecordUpdate {
+                            base: base.clone(),
+                            updates: new_updates,
+                        },
+                    );
+                }
+            }
+            let base_record_name = match env.infer_type(base) {
+                Some(Type::Custom(name)) => Some(name),
+                _ => None,
+            };
+            for (idx, (field_name, field_val)) in updates.iter().enumerate() {
+                let field_ty =
+                    resolve_record_field_type(env, base_record_name.as_deref(), field_name);
+                let label = format!("update field {field_name}");
+                collect_structural_mutants(field_val, env, &mut |mutation, new_val| {
+                    let mut new_updates = updates.clone();
+                    new_updates[idx].1 = new_val;
+                    emit(
+                        mutation,
+                        Expr::RecordUpdate {
+                            base: base.clone(),
+                            updates: new_updates,
+                        },
+                    );
+                });
+                emit_value_mutants(
+                    field_val,
+                    field_ty.as_ref(),
+                    &label,
+                    env,
+                    &mut |mutation, new_val| {
+                        let mut new_updates = updates.clone();
+                        new_updates[idx].1 = new_val;
+                        emit(
+                            mutation,
+                            Expr::RecordUpdate {
+                                base: base.clone(),
+                                updates: new_updates,
+                            },
+                        );
+                    },
+                );
+            }
+        }
+        Expr::Call { callee, args } => {
+            let callee_params = if let Expr::Ident(name) = callee.as_ref() {
+                env.module()
+                    .functions
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .map(|f| f.params.clone())
+            } else {
+                None
+            };
+            for (idx, arg) in args.iter().enumerate() {
+                let param_ty = callee_params
+                    .as_ref()
+                    .and_then(|ps| ps.get(idx))
+                    .map(|p| &p.ty);
+                let label = format!("call arg {idx}");
+                collect_structural_mutants(arg, env, &mut |mutation, new_arg| {
+                    let mut new_args = args.clone();
+                    new_args[idx] = new_arg;
+                    emit(
+                        mutation,
+                        Expr::Call {
+                            callee: callee.clone(),
+                            args: new_args,
+                        },
+                    );
+                });
+                emit_value_mutants(arg, param_ty, &label, env, &mut |mutation, new_arg| {
+                    let mut new_args = args.clone();
+                    new_args[idx] = new_arg;
+                    emit(
+                        mutation,
+                        Expr::Call {
+                            callee: callee.clone(),
+                            args: new_args,
+                        },
+                    );
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_record_field_type(
+    env: &TypeEnv<'_>,
+    ty_name: Option<&str>,
+    field_name: &str,
+) -> Option<Type> {
+    let record_name = ty_name?;
+    env.module().types.iter().find_map(|def| match def {
+        TypeDef::Record { name, fields, .. } if name == record_name => fields
+            .iter()
+            .find(|f| f.name == field_name)
+            .map(|f| f.ty.clone()),
+        _ => None,
+    })
+}
+
+fn emit_value_mutants(
+    expr: &Expr,
+    explicit_ty: Option<&Type>,
+    label_prefix: &str,
+    env: &TypeEnv<'_>,
+    emit: &mut dyn FnMut(String, Expr),
+) {
+    let is_ident_or_field = matches!(expr, Expr::Ident(_) | Expr::FieldAccess { .. });
+    let is_literal = matches!(
+        expr,
+        Expr::Literal(Literal::Int(_) | Literal::Decimal(_) | Literal::Bool(_))
+    );
+    if !is_ident_or_field && !is_literal {
+        return;
+    }
+
+    let ty = explicit_ty.cloned().or_else(|| env.infer_type(expr));
+    match ty {
+        Some(Type::Int) => {
+            if is_ident_or_field {
+                emit(
+                    format!("{label_prefix} -> 0"),
+                    Expr::Literal(Literal::Int(0)),
+                );
+                emit(
+                    format!("negate {label_prefix}"),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Negate,
+                        operand: Box::new(expr.clone()),
+                    },
+                );
+            } else if matches!(expr, Expr::Literal(Literal::Int(n)) if *n != 0) {
+                emit(
+                    format!("negate {label_prefix}"),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Negate,
+                        operand: Box::new(expr.clone()),
+                    },
+                );
+            }
+        }
+        Some(Type::Decimal) => {
+            if is_ident_or_field {
+                emit(
+                    format!("{label_prefix} -> 0.0"),
+                    Expr::Literal(Literal::Decimal(0)),
+                );
+                emit(
+                    format!("negate {label_prefix}"),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Negate,
+                        operand: Box::new(expr.clone()),
+                    },
+                );
+            } else if matches!(expr, Expr::Literal(Literal::Decimal(m)) if *m != 0) {
+                emit(
+                    format!("negate {label_prefix}"),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Negate,
+                        operand: Box::new(expr.clone()),
+                    },
+                );
+            }
+        }
+        Some(Type::Bool) if is_ident_or_field => {
+            emit(
+                format!("{label_prefix} -> false"),
+                Expr::Literal(Literal::Bool(false)),
+            );
+            emit(
+                format!("invert {label_prefix}"),
+                Expr::UnaryOp {
+                    op: UnaryOperator::Not,
+                    operand: Box::new(expr.clone()),
+                },
+            );
         }
         _ => {}
     }
