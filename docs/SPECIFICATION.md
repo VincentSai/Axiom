@@ -28,7 +28,7 @@ Axiom 拥有严格的静态类型系统，所有数据均为**不可变（Immuta
 
 ### 2.2 代数数据类型 (ADT)
 
-#### 记录类型 (Product Type / Record)
+#### 记录类型 (Product Type / Record) 与类型不变式 (`invariant`)
 ```rust
 type Point = {
     x: Float,
@@ -38,7 +38,19 @@ type Point = {
 // 不可变更新 (Record Update)
 let p1 = Point { x: 1.0, y: 2.0 };
 let p2 = { ...p1, x: 3.0 }; // 生成新对象，不修改 p1
+
+// 带类型不变式 (Record Invariant)
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    balance >= 0.0,
+    self.id >= 0,
+}
 ```
+- `invariant { ... }` 子句求值类型必须为 `Bool`，字段支持裸写（`balance`）或通过 `self.` 引用（`self.id`）。
+- 在形式化验证中，Record 参数的 `invariant` 自动注入为前置假设（`requires`），Record 返回值的 `invariant` 自动注入为后置证明义务（`ObligationKind::TypeInvariant(type_name)`）。
+- 在 Rust 转译（`axiom-transpiler`）中，不含 `ghost fn` 调用的参数与返回值 Record 不变式会生成对应的运行时 `debug_assert!` 断言；含 `ghost fn` 调用的子句在代码生成阶段被擦除。
 
 #### 和类型 (Sum Type / Enum)
 ```rust
@@ -108,6 +120,49 @@ fn divide(numerator: Float, denominator: Float) -> Float
 }
 ```
 
+### 4.1 幽灵辅助函数 (`ghost fn`)
+`ghost fn` 用于封装仅在规约验证中使用的纯逻辑（如守恒关系或抽象状态计算）：
+
+```rust
+ghost fn total_balance(a: Account, b: Account) -> Decimal {
+    a.balance + b.balance
+}
+
+fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
+    requires {
+        amount > 0.0,
+        from.balance >= amount,
+    }
+    ensures {
+        total_balance(result.from, result.to) == total_balance(from, to),
+    }
+{
+    ?transfer_logic
+}
+```
+- **纯洁性约束**：`ghost fn` **严禁** 声明 `with [...]` 效应或调用带副作用的操作。
+- **调用边界**：仅允许在 `requires`、`ensures`、`invariant` 或其他 `ghost fn` 函数体内调用 `ghost fn`；在普通（非 ghost）函数体内调用会被静态类型检查拒绝（`TypeError`）。
+- **零运行时开销与擦除**：`ghost fn` 定义以及任何调用了 `ghost fn` 的契约子句，会在 `axiom-transpiler`、`axiom-ffi-gen`、`axiom-wit` 与 Unity Bridge 代码生成阶段被完全擦除。
+
+### 4.2 逐条证明义务反馈 (`ObligationReport`)
+验证器对每条独立形式化义务输出结构化 `ObligationReport`：
+- `id: String` — 义务标识（如 `"obl_0"`）
+- `kind: ObligationKind` — `RequiresWellFormedness` | `PreconditionSatisfiability` | `DivByZero` | `Overflow` | `DecimalScale` | `EnsuresClause(usize)` | `TypeInvariant(String)`
+- `description: String` — 人类可读的义务说明
+- `outcome: ObligationOutcome` — `Proved` | `Failed { counter_example }` | `Unknown(String)` | `Skipped(String)`
+
+`ObligationReport` 统一透出至：
+- `DiagnosticReport.obligations`
+- `SubmitOutcomeDto.failed_obligations`
+- `HealStepRecord.failed_obligations`
+- `CascadeFailure.failed_obligations`
+
+### 4.3 契约强度检查 (`--check-contract-strength`)
+运行 `axiom verify <file> --check-contract-strength`（可与 `--json`、`--strict` 组合）会对函数体执行确定性 AST 变异检验（Contract Falsification），防止过于宽松的契约（如 `ensures { true }`）伪装成有效证明：
+- **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零，以及 `RecordInit`、`RecordUpdate` 和 `Call` 参数表达式变异。
+- **报告结构 (`FalsificationReport`)**：包含 `status`（`Strong` | `WeakContract` | `Skipped`）、`mutants_tested`、`mutants_killed`、`surviving_mutants`（`{ mutation, mutated_expr, proof_level }`）与 `summary`。
+- 若存在存活变异体，输出 `FalsificationStatus::WeakContract` 并在人类可读日志中打印 `WEAK CONTRACT WARNING`。
+
 ---
 
 ## 5. 打洞协同语法 (Hole-Driven Syntax)
@@ -143,9 +198,23 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
   "contracts": {
     "requires": ["income >= 0.0", "rate >= 0.0 && rate <= 1.0"],
     "ensures": ["result >= 0.0"]
-  }
+  },
+  "type_invariants": [
+    {
+      "type_name": "Account",
+      "invariants": ["balance >= 0.0"]
+    }
+  ],
+  "ghost_helpers": [
+    {
+      "name": "total_balance",
+      "signature": "ghost fn total_balance(a: Account, b: Account) -> Decimal",
+      "body": "a.balance + b.balance"
+    }
+  ]
 }
 ```
+> 注：`type_invariants` 与 `ghost_helpers` 为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。当目标函数涉及带 `invariant` 的 Record 类型或契约引用了 `ghost fn` 时，提取器会自动将其内联至任务 JSON 供 Worker 参考。
 
 ---
 
