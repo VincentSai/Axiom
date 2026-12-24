@@ -5,15 +5,23 @@ use std::collections::HashMap;
 
 use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
+    VariantDef,
 };
 
 use crate::SmtResult;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    Num { val: f64, is_int: bool },
+    Num {
+        val: f64,
+        is_int: bool,
+    },
     Bool(bool),
     Record(HashMap<String, Value>),
+    Enum {
+        enum_name: String,
+        variant_name: String,
+    },
 }
 
 impl Value {
@@ -32,7 +40,7 @@ impl Value {
         match self {
             Self::Num { val, .. } => Some(*val),
             Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Record(_) => None,
+            Self::Record(_) | Self::Enum { .. } => None,
         }
     }
 
@@ -55,6 +63,8 @@ impl Value {
 #[derive(Debug, Clone, Default)]
 pub struct SolverContext<'a> {
     pub records: HashMap<String, Vec<(String, Type)>>,
+    /// Unit-variant enums supported by the fallback sampler (payload/empty enums excluded fail-closed).
+    pub enums: HashMap<String, Vec<VariantDef>>,
     pub functions: HashMap<String, &'a FunctionDecl>,
     pub module: Option<&'a Module>,
 }
@@ -62,15 +72,23 @@ pub struct SolverContext<'a> {
 impl<'a> SolverContext<'a> {
     pub fn from_module(module: &'a Module) -> Self {
         let mut records = HashMap::new();
+        let mut enums = HashMap::new();
         for ty_def in &module.types {
-            if let TypeDef::Record { name, fields, .. } = ty_def {
-                records.insert(
-                    name.clone(),
-                    fields
-                        .iter()
-                        .map(|f| (f.name.clone(), f.ty.clone()))
-                        .collect(),
-                );
+            match ty_def {
+                TypeDef::Record { name, fields, .. } => {
+                    records.insert(
+                        name.clone(),
+                        fields
+                            .iter()
+                            .map(|f| (f.name.clone(), f.ty.clone()))
+                            .collect(),
+                    );
+                }
+                TypeDef::Enum { name, variants } => {
+                    if !variants.is_empty() && variants.iter().all(|v| v.fields.is_empty()) {
+                        enums.insert(name.clone(), variants.clone());
+                    }
+                }
             }
         }
         let mut functions = HashMap::new();
@@ -79,6 +97,7 @@ impl<'a> SolverContext<'a> {
         }
         Self {
             records,
+            enums,
             functions,
             module: Some(module),
         }
@@ -141,13 +160,15 @@ fn verify_with_internal_solver_impl(
         ));
     }
 
-    // Flatten parameters (scalars and record fields)
+    // Flatten parameters (scalars, unit enums, and record fields)
     let empty_records = HashMap::new();
+    let empty_enums = HashMap::new();
     let records = ctx.map(|c| &c.records).unwrap_or(&empty_records);
+    let enums = ctx.map(|c| &c.enums).unwrap_or(&empty_enums);
     let mut param_names = Vec::new();
 
     for p in &func.params {
-        if !flatten_param(&p.name, &p.ty, records, &mut param_names, 0) {
+        if !flatten_param(&p.name, &p.ty, records, enums, &mut param_names, 0) {
             return SmtResult::Skipped(format!(
                 "unsupported parameter type `{:?}` in function `{}`",
                 p.ty, func.name
@@ -195,12 +216,12 @@ fn verify_with_internal_solver_impl(
     candidates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     candidates.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
 
-    let grid = generate_grid(&param_names, &candidates);
+    let grid = generate_grid(&param_names, &candidates, enums);
     let param_type_map: HashMap<String, Type> = param_names.into_iter().collect();
 
     for point in &grid {
         let mut env = HashMap::new();
-        populate_env_records(point, &param_type_map, &mut env);
+        populate_env_records(point, &param_type_map, enums, &mut env);
 
         // 1. Evaluate parameter record invariants and requires
         let mut req_met = true;
@@ -274,6 +295,7 @@ fn flatten_param(
     prefix: &str,
     ty: &Type,
     records: &HashMap<String, Vec<(String, Type)>>,
+    enums: &HashMap<String, Vec<VariantDef>>,
     out: &mut Vec<(String, Type)>,
     depth: usize,
 ) -> bool {
@@ -289,10 +311,13 @@ fn flatten_param(
             if let Some(fields) = records.get(custom_name) {
                 for (f_name, f_ty) in fields {
                     let field_prefix = format!("{}.{}", prefix, f_name);
-                    if !flatten_param(&field_prefix, f_ty, records, out, depth + 1) {
+                    if !flatten_param(&field_prefix, f_ty, records, enums, out, depth + 1) {
                         return false;
                     }
                 }
+                true
+            } else if enums.contains_key(custom_name) {
+                out.push((prefix.to_string(), ty.clone()));
                 true
             } else {
                 false
@@ -302,24 +327,39 @@ fn flatten_param(
     }
 }
 
+fn leaf_value_from_point(
+    val: f64,
+    ty: Option<&Type>,
+    enums: &HashMap<String, Vec<VariantDef>>,
+) -> Value {
+    if let Some(Type::Custom(enum_name)) = ty {
+        if let Some(variants) = enums.get(enum_name) {
+            let idx = (val.round() as isize).clamp(0, (variants.len() - 1) as isize) as usize;
+            return Value::Enum {
+                enum_name: enum_name.clone(),
+                variant_name: variants[idx].name.clone(),
+            };
+        }
+    }
+    let is_int = ty.is_some_and(|t| matches!(t, Type::Int));
+    Value::Num { val, is_int }
+}
+
 fn populate_env_records(
     point: &HashMap<String, f64>,
     param_types: &HashMap<String, Type>,
+    enums: &HashMap<String, Vec<VariantDef>>,
     env: &mut HashMap<String, Value>,
 ) {
     for (key, &val) in point {
-        let is_int = param_types
-            .get(key)
-            .is_some_and(|ty| matches!(ty, Type::Int));
-        env.insert(key.clone(), Value::Num { val, is_int });
+        let leaf = leaf_value_from_point(val, param_types.get(key), enums);
+        env.insert(key.clone(), leaf);
     }
     for (key, &val) in point {
-        let is_int = param_types
-            .get(key)
-            .is_some_and(|ty| matches!(ty, Type::Int));
         let parts: Vec<&str> = key.split('.').collect();
         if parts.len() > 1 {
-            insert_nested_record(env, &parts, Value::Num { val, is_int });
+            let leaf = leaf_value_from_point(val, param_types.get(key), enums);
+            insert_nested_record(env, &parts, leaf);
         }
     }
 }
@@ -397,9 +437,10 @@ fn contains_hole_or_unsupported(expr: &Expr, ctx: Option<&SolverContext>) -> boo
         }
         Expr::Match { target, arms } => {
             contains_hole_or_unsupported(target, ctx)
-                || arms
-                    .iter()
-                    .any(|a| contains_hole_or_unsupported(&a.body, ctx))
+                || arms.iter().any(|a| {
+                    matches!(&a.pattern, Pattern::Variant { fields, .. } if !fields.is_empty())
+                        || contains_hole_or_unsupported(&a.body, ctx)
+                })
         }
         Expr::BinaryOp { left, right, .. } => {
             contains_hole_or_unsupported(left, ctx) || contains_hole_or_unsupported(right, ctx)
@@ -476,7 +517,11 @@ fn extract_constants(expr: &Expr, list: &mut Vec<f64>) {
     }
 }
 
-fn generate_grid(params: &[(String, Type)], candidates: &[f64]) -> Vec<HashMap<String, f64>> {
+fn generate_grid(
+    params: &[(String, Type)],
+    candidates: &[f64],
+    enums: &HashMap<String, Vec<VariantDef>>,
+) -> Vec<HashMap<String, f64>> {
     if params.is_empty() {
         return vec![HashMap::new()];
     }
@@ -511,6 +556,13 @@ fn generate_grid(params: &[(String, Type)], candidates: &[f64]) -> Vec<HashMap<S
         let values: Vec<f64> = match ty {
             Type::Bool => vec![0.0, 1.0],
             Type::Int => sampled_candidates.iter().map(|c| c.round()).collect(),
+            Type::Custom(enum_name) => {
+                if let Some(variants) = enums.get(enum_name) {
+                    (0..variants.len()).map(|i| i as f64).collect()
+                } else {
+                    sampled_candidates.to_vec()
+                }
+            }
             _ => sampled_candidates.to_vec(),
         };
 
@@ -570,6 +622,24 @@ fn eval_expr_internal(
                     return Ok(v.clone());
                 }
             }
+            // Third try resolving unit-variant Enum literal like "Status.Pending"
+            if let Expr::Ident(enum_name) = target.as_ref() {
+                if !env.contains_key(enum_name) {
+                    if let Some(ctx) = ctx {
+                        if let Some(variants) = ctx.enums.get(enum_name) {
+                            if variants
+                                .iter()
+                                .any(|v| v.name == *field && v.fields.is_empty())
+                            {
+                                return Ok(Value::Enum {
+                                    enum_name: enum_name.clone(),
+                                    variant_name: field.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             Err(format!("cannot access field `{field}` on expression"))
         }
         Expr::RecordInit { fields, .. } => {
@@ -625,6 +695,23 @@ fn eval_expr_internal(
                     Pattern::Ident(name) => {
                         arm_env.insert(name.clone(), target_val.clone());
                         matched = true;
+                    }
+                    Pattern::Variant {
+                        enum_name,
+                        variant_name,
+                        fields,
+                    } if fields.is_empty() => {
+                        if let Value::Enum {
+                            enum_name: ref ve,
+                            variant_name: ref vv,
+                        } = target_val
+                        {
+                            if vv == variant_name
+                                && enum_name.as_deref().is_none_or(|en| en == ve.as_str())
+                            {
+                                matched = true;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -796,6 +883,16 @@ fn eval_expr_internal(
                     }
                     (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l == r)),
                     (Value::Record(l), Value::Record(r)) => Ok(Value::Bool(records_equal(l, r))),
+                    (
+                        Value::Enum {
+                            enum_name: e1,
+                            variant_name: v1,
+                        },
+                        Value::Enum {
+                            enum_name: e2,
+                            variant_name: v2,
+                        },
+                    ) => Ok(Value::Bool(e1 == e2 && v1 == v2)),
                     _ => Ok(Value::Bool(false)),
                 },
                 BinaryOperator::NotEqual => match (&l_val, &r_val) {
@@ -804,6 +901,16 @@ fn eval_expr_internal(
                     }
                     (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l != r)),
                     (Value::Record(l), Value::Record(r)) => Ok(Value::Bool(!records_equal(l, r))),
+                    (
+                        Value::Enum {
+                            enum_name: e1,
+                            variant_name: v1,
+                        },
+                        Value::Enum {
+                            enum_name: e2,
+                            variant_name: v2,
+                        },
+                    ) => Ok(Value::Bool(e1 != e2 || v1 != v2)),
                     _ => Ok(Value::Bool(true)),
                 },
                 BinaryOperator::And => {
@@ -857,6 +964,20 @@ fn records_equal(l: &HashMap<String, Value>, r: &HashMap<String, Value>) -> bool
                 }
                 (Value::Record(r1), Value::Record(r2)) => {
                     if !records_equal(r1, r2) {
+                        return false;
+                    }
+                }
+                (
+                    Value::Enum {
+                        enum_name: e1,
+                        variant_name: v1,
+                    },
+                    Value::Enum {
+                        enum_name: e2,
+                        variant_name: v2,
+                    },
+                ) => {
+                    if e1 != e2 || v1 != v2 {
                         return false;
                     }
                 }
