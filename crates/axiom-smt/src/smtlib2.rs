@@ -2422,6 +2422,9 @@ fn expr_to_smt(
                         && matches!(arg, Expr::Literal(Literal::Float(_)))
                     {
                         if let Expr::Literal(Literal::Float(f)) = arg {
+                            if !f.is_finite() {
+                                return Err("non-finite float in SMT query".into());
+                            }
                             let micros = axiom_ast::float_to_decimal_micros(*f);
                             if micros < 0 {
                                 format!("(- {})", micros.abs())
@@ -3754,15 +3757,26 @@ fn collect_safety_obligations_recursive(
                         if let Some(ref mut env) = arm_ctx.type_env {
                             env.push_scope();
                         }
-                        for (var_name, acc_smt, field_ty) in pat_bindings {
-                            arm_var_types
-                                .insert(var_name.clone(), axiom_type_to_smt_sort(&field_ty));
-                            arm_ctx
-                                .local_decimals
-                                .insert(var_name.clone(), field_ty == Type::Decimal);
+                        let bind_id = ctx.next_call_id();
+                        for (seq, (var_name, acc_smt, field_ty)) in
+                            pat_bindings.into_iter().enumerate()
+                        {
+                            // Hygienic fresh symbol avoids variable capture when an arm body
+                            // binds `let d = x;` and later shadows `x` with `let x = ...;` or
+                            // a nested `match` pattern binding.
+                            let fresh = arm_ctx.alloc_fresh_id(&var_name, bind_id, seq + 1);
+                            let sort = axiom_type_to_smt_sort(&field_ty);
+                            let is_dec = field_ty == Type::Decimal;
+                            arm_var_types.insert(fresh.clone(), sort.clone());
+                            arm_var_types.insert(var_name.clone(), sort);
+                            arm_ctx.local_decimals.insert(fresh.clone(), is_dec);
+                            arm_ctx.local_decimals.insert(var_name.clone(), is_dec);
                             arm_ctx.local_records.remove(&var_name);
-                            arm_ctx.local_smt_bindings.insert(var_name.clone(), acc_smt);
+                            arm_ctx.local_smt_bindings.remove(&var_name);
+                            arm_ctx.local_smt_bindings.insert(fresh.clone(), acc_smt);
+                            arm_subs.insert(var_name.clone(), Expr::Ident(fresh.clone()));
                             if let Some(ref mut env) = arm_ctx.type_env {
+                                env.insert(fresh, field_ty.clone());
                                 env.insert(var_name, field_ty);
                             }
                         }

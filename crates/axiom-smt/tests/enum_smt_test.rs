@@ -1042,3 +1042,170 @@ fn falsification_classifies_weak_and_strong_enum_contracts() {
         "expected Strong, got {strong_report:?}"
     );
 }
+
+#[test]
+fn pattern_binding_shadowing_does_not_capture_div_by_zero_safety() {
+    if find_z3_executable().is_none() {
+        return;
+    }
+
+    let boxed_enum = TypeDef::Enum {
+        name: "Boxed".into(),
+        variants: vec![
+            unit_variant("Empty"),
+            VariantDef {
+                name: "Val".into(),
+                fields: vec![FieldDef {
+                    name: "x".into(),
+                    ty: Type::Int,
+                }],
+            },
+        ],
+    };
+
+    // Case (a): `match a { Boxed.Val(x) => { let d = x; let x = 1; 10 / d }, Boxed.Empty => 0 }`
+    let let_shadow_fn = FunctionDecl {
+        name: "div_after_let_shadow".into(),
+        params: vec![FunctionParam {
+            name: "a".into(),
+            ty: Type::Custom("Boxed".into()),
+        }],
+        return_type: Type::Int,
+        effects: vec![],
+        requires: vec![],
+        ensures: vec![Expr::Literal(Literal::Bool(true))],
+        body: Expr::Match {
+            target: Box::new(Expr::Ident("a".into())),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: Some("Boxed".into()),
+                        variant_name: "Val".into(),
+                        fields: vec![Pattern::Ident("x".into())],
+                    },
+                    body: Expr::Block {
+                        statements: vec![
+                            Expr::Let {
+                                name: "d".into(),
+                                value: Box::new(Expr::Ident("x".into())),
+                            },
+                            Expr::Let {
+                                name: "x".into(),
+                                value: Box::new(Expr::Literal(Literal::Int(1))),
+                            },
+                        ],
+                        tail: Some(Box::new(Expr::BinaryOp {
+                            left: Box::new(Expr::Literal(Literal::Int(10))),
+                            op: BinaryOperator::Divide,
+                            right: Box::new(Expr::Ident("d".into())),
+                        })),
+                    },
+                },
+                MatchArm {
+                    pattern: unit_pat("Boxed", "Empty"),
+                    body: Expr::Literal(Literal::Int(0)),
+                },
+            ],
+        },
+        is_ghost: false,
+    };
+
+    // Case (b): `match a { Boxed.Val(x) => { let d = x; match b { Boxed.Val(x) => 10 / d, Boxed.Empty => 0 } }, Boxed.Empty => 0 }`
+    let nested_match_shadow_fn = FunctionDecl {
+        name: "div_after_nested_match_shadow".into(),
+        params: vec![
+            FunctionParam {
+                name: "a".into(),
+                ty: Type::Custom("Boxed".into()),
+            },
+            FunctionParam {
+                name: "b".into(),
+                ty: Type::Custom("Boxed".into()),
+            },
+        ],
+        return_type: Type::Int,
+        effects: vec![],
+        requires: vec![eq(
+            Expr::Ident("b".into()),
+            enum_call("Boxed", "Val", vec![Expr::Literal(Literal::Int(1))]),
+        )],
+        ensures: vec![Expr::Literal(Literal::Bool(true))],
+        body: Expr::Match {
+            target: Box::new(Expr::Ident("a".into())),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: Some("Boxed".into()),
+                        variant_name: "Val".into(),
+                        fields: vec![Pattern::Ident("x".into())],
+                    },
+                    body: Expr::Block {
+                        statements: vec![Expr::Let {
+                            name: "d".into(),
+                            value: Box::new(Expr::Ident("x".into())),
+                        }],
+                        tail: Some(Box::new(Expr::Match {
+                            target: Box::new(Expr::Ident("b".into())),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: Pattern::Variant {
+                                        enum_name: Some("Boxed".into()),
+                                        variant_name: "Val".into(),
+                                        fields: vec![Pattern::Ident("x".into())],
+                                    },
+                                    body: Expr::BinaryOp {
+                                        left: Box::new(Expr::Literal(Literal::Int(10))),
+                                        op: BinaryOperator::Divide,
+                                        right: Box::new(Expr::Ident("d".into())),
+                                    },
+                                },
+                                MatchArm {
+                                    pattern: unit_pat("Boxed", "Empty"),
+                                    body: Expr::Literal(Literal::Int(0)),
+                                },
+                            ],
+                        })),
+                    },
+                },
+                MatchArm {
+                    pattern: unit_pat("Boxed", "Empty"),
+                    body: Expr::Literal(Literal::Int(0)),
+                },
+            ],
+        },
+        is_ghost: false,
+    };
+
+    let module = Module {
+        types: vec![boxed_enum],
+        functions: vec![let_shadow_fn.clone(), nested_match_shadow_fn.clone()],
+        effects: vec![],
+    };
+
+    let (res_a, obs_a) = axiom_smt::verify_function_with_obligations(&let_shadow_fn, &module);
+    assert!(
+        matches!(res_a, SmtResult::CounterExample(_)),
+        "let-shadowing must not capture outer pattern var; got {res_a:?}"
+    );
+    assert!(
+        obs_a
+            .iter()
+            .any(|ob| ob.kind == axiom_smt::ObligationKind::DivByZero
+                && matches!(ob.outcome, axiom_smt::ObligationOutcome::Failed { .. })),
+        "expected failed DivByZero obligation for case (a), got {obs_a:?}"
+    );
+
+    let (res_b, obs_b) =
+        axiom_smt::verify_function_with_obligations(&nested_match_shadow_fn, &module);
+    assert!(
+        matches!(res_b, SmtResult::CounterExample(_)),
+        "nested match pattern shadowing must not capture outer pattern var; got {res_b:?}"
+    );
+    assert!(
+        obs_b
+            .iter()
+            .any(|ob| ob.kind == axiom_smt::ObligationKind::DivByZero
+                && matches!(ob.outcome, axiom_smt::ObligationOutcome::Failed { .. })),
+        "expected failed DivByZero obligation for case (b), got {obs_b:?}"
+    );
+}
