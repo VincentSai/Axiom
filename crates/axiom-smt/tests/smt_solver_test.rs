@@ -1555,3 +1555,61 @@ fn test_smt_transitive_contract_propagation_across_multiple_call_levels() {
         );
     }
 }
+
+#[test]
+fn test_smt_self_referential_let_shadowing_does_not_stack_overflow() {
+    let code = r#"
+        fn shadow_self_ref(x: Int) -> Int
+            requires { x >= -100, x <= 100 }
+            ensures { result == x * 2 + 3 }
+        {
+            let x = x * 2;
+            x + 3
+        }
+
+        fn shadow_self_ref_twice(x: Int) -> Int
+            requires { x >= -100, x <= 100 }
+            ensures { result == (x * 2 + 1) * 3 }
+        {
+            let x = x * 2;
+            let x = x + 1;
+            x * 3
+        }
+
+        fn shadow_self_ref_bad(x: Int) -> Int
+            requires { x >= -100, x <= 100 }
+            ensures { result == x + 3 }
+        {
+            let x = x * 2;
+            x + 3
+        }
+    "#;
+    let module = axiom_parser::parse_module(code).expect("module should parse");
+
+    let smt = axiom_smt::generate_smtlib2_with_module(&module.functions[0], Some(&module))
+        .expect("self-referential let shadowing should generate SMT-LIB2");
+    assert!(
+        smt.contains("(let ((x (* x 2))) (+ x 3))"),
+        "expected non-recursive SMT let shadowing, got:\n{smt}"
+    );
+
+    if axiom_smt::find_z3_executable().is_some() {
+        let res_ok = axiom_smt::verify_function_in_module(&module.functions[0], &module);
+        assert!(
+            matches!(res_ok, SmtResult::Proved { .. }),
+            "shadow_self_ref must be Proved under Z3, got: {res_ok:?}"
+        );
+
+        let res_twice = axiom_smt::verify_function_in_module(&module.functions[1], &module);
+        assert!(
+            matches!(res_twice, SmtResult::Proved { .. }),
+            "shadow_self_ref_twice must be Proved under Z3, got: {res_twice:?}"
+        );
+
+        let res_bad = axiom_smt::verify_function_in_module(&module.functions[2], &module);
+        assert!(
+            matches!(res_bad, SmtResult::CounterExample(_)),
+            "shadow_self_ref_bad must produce CounterExample, got: {res_bad:?}"
+        );
+    }
+}
