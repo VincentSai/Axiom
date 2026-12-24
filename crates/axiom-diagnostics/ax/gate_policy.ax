@@ -1,0 +1,48 @@
+// Self-hosted Axiom Fail-Closed verification and emit gate policy kernel.
+// Keep generated Rust in sync: crates/axiom-diagnostics/src/generated_gate_policy.rs
+
+type GateStatus =
+    | Proved
+    | Tested
+    | Sampled
+    | ContractViolation
+    | VacuousContract
+    | Skipped
+    | Unknown
+    | TypeError
+    | EffectViolation
+    | ParseError
+    | UnresolvedHole
+
+fn verify_status_passes(strict: Bool, status: GateStatus, has_contracts: Bool) -> Bool
+    ensures {
+        result == (
+            status == GateStatus.Proved
+            || status == GateStatus.Tested
+            || (status == GateStatus.Sampled && !strict)
+            || (status == GateStatus.Skipped && !has_contracts)
+        )
+    }
+{
+    match status {
+        GateStatus.Proved => true,
+        GateStatus.Tested => true,
+        GateStatus.Sampled => !strict,
+        GateStatus.Skipped => !has_contracts,
+        GateStatus.ContractViolation => false,
+        GateStatus.VacuousContract => false,
+        GateStatus.Unknown => false,
+        GateStatus.TypeError => false,
+        GateStatus.EffectViolation => false,
+        GateStatus.ParseError => false,
+        GateStatus.UnresolvedHole => false,
+    }
+}
+
+fn emit_gate_allows(unsafe_unverified: Bool, has_contracts: Bool, is_proved: Bool) -> Bool
+    ensures {
+        result == (unsafe_unverified || !has_contracts || is_proved)
+    }
+{
+    unsafe_unverified || !has_contracts || is_proved
+}

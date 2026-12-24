@@ -1,3 +1,4 @@
+pub mod generated_gate_policy;
 pub mod typecheck;
 
 use std::collections::HashMap;
@@ -28,6 +29,36 @@ pub enum DiagnosticStatus {
     EffectViolation,
     ParseError,
     UnresolvedHole,
+}
+
+fn to_gate_status(status: DiagnosticStatus) -> generated_gate_policy::GateStatus {
+    match status {
+        DiagnosticStatus::Proved => generated_gate_policy::GateStatus::Proved,
+        DiagnosticStatus::Tested => generated_gate_policy::GateStatus::Tested,
+        DiagnosticStatus::Sampled => generated_gate_policy::GateStatus::Sampled,
+        DiagnosticStatus::ContractViolation => generated_gate_policy::GateStatus::ContractViolation,
+        DiagnosticStatus::VacuousContract => generated_gate_policy::GateStatus::VacuousContract,
+        DiagnosticStatus::Skipped => generated_gate_policy::GateStatus::Skipped,
+        DiagnosticStatus::Unknown => generated_gate_policy::GateStatus::Unknown,
+        DiagnosticStatus::TypeError => generated_gate_policy::GateStatus::TypeError,
+        DiagnosticStatus::EffectViolation => generated_gate_policy::GateStatus::EffectViolation,
+        DiagnosticStatus::ParseError => generated_gate_policy::GateStatus::ParseError,
+        DiagnosticStatus::UnresolvedHole => generated_gate_policy::GateStatus::UnresolvedHole,
+    }
+}
+
+/// Evaluate whether a diagnostic passes the fail-closed `axiom verify` gate.
+///
+/// Backed by the Z3-proved self-hosted policy kernel in `ax/gate_policy.ax`.
+pub fn evaluate_verify_gate(strict: bool, status: DiagnosticStatus, has_contracts: bool) -> bool {
+    generated_gate_policy::verify_status_passes(strict, to_gate_status(status), has_contracts)
+}
+
+/// Evaluate whether code emission (`emit-rust` / `run`) is allowed by the fail-closed gate.
+///
+/// Backed by the Z3-proved self-hosted policy kernel in `ax/gate_policy.ax`.
+pub fn evaluate_emit_gate(unsafe_unverified: bool, has_contracts: bool, is_proved: bool) -> bool {
+    generated_gate_policy::emit_gate_allows(unsafe_unverified, has_contracts, is_proved)
 }
 
 /// A single actionable compiler diagnostic.
