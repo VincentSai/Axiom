@@ -1,7 +1,7 @@
 use axiom_agent_pool::auto_heal::{
     build_hole_prompt, build_hole_prompt_with_obligations, solve_and_heal_with_strategy,
 };
-use axiom_agent_pool::{AgentTaskPool, SubmitStatus, VerifiedWorkspace};
+use axiom_agent_pool::{AgentTaskPool, CasEvent, SubmitStatus, VerifiedWorkspace};
 use axiom_smt::{ObligationKind, ObligationOutcome};
 
 const ACCOUNT_SKELETON: &str = r#"
@@ -228,4 +228,77 @@ fn assemble_verified_module_allows_uncontracted_ghost_helper() {
         .assemble_verified_module()
         .expect("uncontracted ghost helpers must not block assemble_verified_module");
     assert_eq!(assembled.functions.len(), 3);
+}
+
+#[test]
+fn cascade_failure_propagates_failed_obligations_on_submit_outcome_dto() {
+    let source = r#"
+        fn helper(x: Int) -> Int
+            requires { x > 100, x < 1000 }
+            ensures { result >= 0 }
+        {
+            ?helper_hole
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x > 100, x < 1000 }
+            ensures { result > 10 }
+        {
+            helper(x)
+        }
+    "#;
+
+    let mut ws = VerifiedWorkspace::from_source(source).expect("source should parse");
+
+    let bad = ws
+        .submit_source("helper_hole", "0")
+        .expect("bad submission should return SubmitOutcomeDto");
+    assert_eq!(bad.status, SubmitStatus::Rejected);
+    assert!(!bad.proved);
+    assert!(
+        bad.cas_events.iter().any(|ev| matches!(
+            ev,
+            CasEvent::CascadeVerificationFailed { failed_functions, .. }
+                if failed_functions.iter().any(|f| f == "caller")
+        )),
+        "expected CascadeVerificationFailed for caller, got: {:?}",
+        bad.cas_events
+    );
+    assert!(
+        !bad.failed_obligations.is_empty(),
+        "cascade failure must propagate failed_obligations on SubmitOutcomeDto"
+    );
+    assert!(
+        bad.failed_obligations
+            .iter()
+            .any(|ob| ob.kind == ObligationKind::EnsuresClause(0)),
+        "expected EnsuresClause(0) in cascade failed_obligations, got: {:?}",
+        bad.failed_obligations
+    );
+    assert!(
+        bad.failed_obligations.iter().all(|ob| matches!(
+            ob.outcome,
+            ObligationOutcome::Failed { .. } | ObligationOutcome::Unknown(_)
+        )),
+        "cascade failed_obligations should only contain Failed or Unknown outcomes"
+    );
+
+    let bad_json: serde_json::Value = serde_json::to_value(&bad).expect("serialize bad dto");
+    assert!(
+        bad_json.get("failed_obligations").is_some(),
+        "non-empty failed_obligations must be serialized in JSON"
+    );
+
+    let good = ws
+        .submit_source("helper_hole", "x")
+        .expect("valid submission should succeed");
+    assert_eq!(good.status, SubmitStatus::Accepted);
+    assert!(good.proved);
+    assert!(good.failed_obligations.is_empty());
+
+    let good_json: serde_json::Value = serde_json::to_value(&good).expect("serialize good dto");
+    assert!(
+        good_json.get("failed_obligations").is_none(),
+        "empty failed_obligations must be omitted from JSON"
+    );
 }
