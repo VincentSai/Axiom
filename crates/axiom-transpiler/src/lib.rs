@@ -225,7 +225,12 @@ fn transpile_function(
         capabilities,
     };
 
-    if function.has_contracts() && function.contains_raw() {
+    let has_return_invariants = !module
+        .expand_record_invariants_for_var("result", &function.return_type)
+        .is_empty();
+    let enforces_contracts = function.has_contracts() || has_return_invariants;
+
+    if enforces_contracts && function.contains_raw() {
         return Err(TranspileError::UnsupportedExpression(format!(
             "Expr::Raw is forbidden in contracted function `{}` to guarantee formal verification soundness",
             function.name
@@ -233,7 +238,7 @@ fn transpile_function(
     }
 
     if let Some(summary) = ctx.capabilities.get(&function.name) {
-        if function.has_contracts() && summary.transitive_has_unknown_external_callees {
+        if enforces_contracts && summary.transitive_has_unknown_external_callees {
             return Err(TranspileError::UnsupportedExpression(format!(
                 "Contracted function `{}` transitively invokes unknown external callees, which violates formal verification safety boundaries",
                 function.name
@@ -250,7 +255,27 @@ fn transpile_function(
 
     let mut body_code = String::new();
 
-    // 1. Generate requires preconditions (erase clauses that reference ghost functions)
+    // 1. Generate parameter record type invariants and requires preconditions
+    //    (erase clauses that reference ghost functions)
+    let mut has_entry_checks = false;
+    for param in &function.params {
+        if let Type::Custom(ref rec_name) = param.ty {
+            for inv in module
+                .expand_record_invariants_for_var(&param.name, &param.ty)
+                .into_iter()
+                .filter(|inv| !expr_calls_ghost(inv, module))
+            {
+                let inv_str = transpile_expr(&inv, &ctx)?;
+                let msg = format_assert_message(&format!(
+                    "type invariant failed for `{rec_name}` on parameter `{}`: {inv_str}",
+                    param.name
+                ));
+                body_code.push_str(&format!("    debug_assert!({inv_str}, {msg});\n"));
+                has_entry_checks = true;
+            }
+        }
+    }
+
     let runtime_requires: Vec<&Expr> = function
         .requires
         .iter()
@@ -261,17 +286,31 @@ fn transpile_function(
         body_code.push_str(&format!(
             "    debug_assert!({req_str}, \"requires clause failed: {req_str}\");\n"
         ));
+        has_entry_checks = true;
     }
 
-    // 2. Generate function body & postconditions (erase clauses that reference ghost functions)
+    // 2. Generate function body, postconditions & return type record invariants
+    //    (erase clauses that reference ghost functions)
     let runtime_ensures: Vec<&Expr> = function
         .ensures
         .iter()
         .filter(|ens| !expr_calls_ghost(ens, module))
         .collect();
+    let runtime_return_invariants: Vec<(&str, Expr)> =
+        if let Type::Custom(ref rec_name) = function.return_type {
+            module
+                .expand_record_invariants_for_var("result", &function.return_type)
+                .into_iter()
+                .filter(|inv| !expr_calls_ghost(inv, module))
+                .map(|inv| (rec_name.as_str(), inv))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     let body_expr = transpile_expr(&function.body, &ctx)?;
-    if runtime_ensures.is_empty() {
-        if runtime_requires.is_empty() {
+    if runtime_ensures.is_empty() && runtime_return_invariants.is_empty() {
+        if !has_entry_checks {
             body_code.push_str(&format!("    {body_expr}\n"));
         } else {
             body_code.push_str(&format!(
@@ -288,6 +327,13 @@ fn transpile_function(
                 "    debug_assert!({ens_str}, \"ensures clause failed: {ens_str}\");\n"
             ));
         }
+        for (rec_name, inv) in &runtime_return_invariants {
+            let inv_str = transpile_expr(inv, &ctx)?;
+            let msg = format_assert_message(&format!(
+                "return type invariant failed for `{rec_name}`: {inv_str}"
+            ));
+            body_code.push_str(&format!("    debug_assert!({inv_str}, {msg});\n"));
+        }
         body_code.push_str("    result\n");
     }
 
@@ -296,6 +342,11 @@ fn transpile_function(
         function.name,
         rust_type(&function.return_type)
     ))
+}
+
+fn format_assert_message(msg: &str) -> String {
+    let escaped_braces = msg.replace('{', "{{").replace('}', "}}");
+    format!("{escaped_braces:?}")
 }
 
 fn expr_calls_ghost(expr: &Expr, module: &Module) -> bool {

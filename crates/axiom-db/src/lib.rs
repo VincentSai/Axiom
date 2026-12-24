@@ -227,8 +227,10 @@ impl fmt::Display for ProofLevel {
 /// typed IR environment, decimal scale guards, transitive float closures,
 /// ANF inlining safety bindings, hygienic renamer, callee preconditions obligation,
 /// lexical scoped call-site preconditions, specification well-formedness checks,
-/// transitive callee body safety obligations, cross-language micros ABI, and solver requirements.
-pub const CURRENT_VERIFICATION_PROFILE: &str = "axiom-smt-v9-transitive-callee-safety";
+/// transitive callee body safety obligations, record invariants and ghost function
+/// obligations/erasure, cross-language micros ABI, and solver requirements.
+pub const CURRENT_VERIFICATION_PROFILE: &str =
+    "axiom-smt-v10-record-invariants-and-ghost-obligations";
 
 /// Current database schema version (Version 5 incorporates typed lexical IR & decimal scale guards).
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
