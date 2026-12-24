@@ -180,8 +180,150 @@ fn safe_abs(x: Int) -> Int
     assert_eq!(outcome.history.len(), 2);
     assert!(!outcome.history[0].proved);
     assert!(outcome.history[0].counter_example.is_some());
+    assert!(!outcome.history[0].failed_obligations.is_empty());
     assert!(outcome.history[1].proved);
     assert!(outcome.history[1].counter_example.is_none());
+    assert!(outcome.history[1].failed_obligations.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pool_cli_submit_and_solve_surface_failed_obligations() {
+    let dir = temp_dir("cli-failed-obligations");
+
+    // 1. axiom pool submit violating Record invariant (human + --json)
+    let account_path = dir.join("account_skeleton.ax");
+    let account_source = r#"
+type Account = {
+    id: Int,
+    balance: Int,
+} invariant {
+    balance >= 0,
+}
+
+fn withdraw(acc: Account, amount: Int) -> Account
+    requires { amount >= 0 }
+{
+    ?withdraw_impl
+}
+"#;
+    fs::write(&account_path, account_source).expect("account skeleton write should succeed");
+
+    let submit_human = Command::new(axiom_bin())
+        .args([
+            "pool",
+            "submit",
+            account_path.to_str().unwrap(),
+            "--hole",
+            "withdraw_impl",
+            "--expr",
+            "Account { id: acc.id, balance: acc.balance - amount }",
+        ])
+        .output()
+        .expect("pool submit human should execute");
+    assert!(
+        !submit_human.status.success(),
+        "submit violating invariant must exit non-zero"
+    );
+    let human_stdout = String::from_utf8_lossy(&submit_human.stdout);
+    assert!(
+        human_stdout.contains("Failed obligations:"),
+        "expected Failed obligations section in human output, got:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("TypeInvariant(\"Account\")"),
+        "expected TypeInvariant(\"Account\") in human output, got:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("Counter-example:"),
+        "expected Counter-example line in human output, got:\n{human_stdout}"
+    );
+
+    let submit_json = Command::new(axiom_bin())
+        .args([
+            "pool",
+            "submit",
+            account_path.to_str().unwrap(),
+            "--hole",
+            "withdraw_impl",
+            "--expr",
+            "Account { id: acc.id, balance: acc.balance - amount }",
+            "--json",
+        ])
+        .output()
+        .expect("pool submit json should execute");
+    assert!(
+        !submit_json.status.success(),
+        "submit --json violating invariant must exit non-zero"
+    );
+    let json_stdout = String::from_utf8_lossy(&submit_json.stdout);
+    let dto: axiom_agent_pool::SubmitOutcomeDto =
+        serde_json::from_str(&json_stdout).expect("submit --json must deserialize cleanly");
+    assert_eq!(dto.status, axiom_agent_pool::SubmitStatus::Rejected);
+    assert!(!dto.proved);
+    assert!(
+        dto.failed_obligations
+            .iter()
+            .any(|ob| ob.kind == axiom_smt::ObligationKind::TypeInvariant("Account".into())),
+        "expected TypeInvariant(\"Account\") in JSON failed_obligations, got: {:?}",
+        dto.failed_obligations
+    );
+    let raw_json: serde_json::Value = serde_json::from_str(&json_stdout).expect("parse raw json");
+    assert!(
+        raw_json.get("failed_obligations").is_some(),
+        "JSON output must include failed_obligations when non-empty"
+    );
+
+    // 2. axiom pool solve human output surfaces failed obligations on rejected healing step
+    let abs_path = dir.join("abs_skeleton.ax");
+    let abs_source = r#"
+fn safe_abs(x: Int) -> Int
+    requires {
+        x > -1000000,
+        x < 1000000,
+    }
+    ensures {
+        result >= 0,
+    }
+{
+    ?abs_hole
+}
+"#;
+    fs::write(&abs_path, abs_source).expect("abs skeleton write should succeed");
+
+    let solve_human = Command::new(axiom_bin())
+        .args([
+            "pool",
+            "solve",
+            abs_path.to_str().unwrap(),
+            "--hole",
+            "abs_hole",
+            "--engine",
+            "mock",
+            "--max-steps",
+            "3",
+        ])
+        .output()
+        .expect("pool solve human should execute");
+    assert!(
+        solve_human.status.success(),
+        "solve human should succeed with mock engine. stderr: {}",
+        String::from_utf8_lossy(&solve_human.stderr)
+    );
+    let solve_stdout = String::from_utf8_lossy(&solve_human.stdout);
+    assert!(
+        solve_stdout.contains("Failed obligations:"),
+        "expected Failed obligations section in solve human output, got:\n{solve_stdout}"
+    );
+    assert!(
+        solve_stdout.contains("EnsuresClause(0)"),
+        "expected EnsuresClause(0) in solve human output, got:\n{solve_stdout}"
+    );
+    assert!(
+        solve_stdout.contains("Counter-example:"),
+        "expected Counter-example line in solve human output, got:\n{solve_stdout}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

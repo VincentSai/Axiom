@@ -890,8 +890,11 @@ impl AgentTaskPool {
                 .iter()
                 .map(|f| format!("{}: {}", f.function_name, f.reason))
                 .collect();
-            let cascade_failed_obligations =
-                collect_cascade_failed_obligations(&candidate_module, &failed_funcs);
+            let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
+                .failures
+                .iter()
+                .flat_map(|f| f.failed_obligations.iter().cloned())
+                .collect();
             cas_events.push(CasEvent::CascadeVerificationFailed {
                 failed_functions: failed_funcs,
                 reasons: failure_reasons,
@@ -1021,8 +1024,11 @@ impl AgentTaskPool {
                         .iter()
                         .map(|f| format!("{}: {}", f.function_name, f.reason))
                         .collect();
-                    let cascade_failed_obligations =
-                        collect_cascade_failed_obligations(&rebased_module, &failed_funcs);
+                    let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
+                        .failures
+                        .iter()
+                        .flat_map(|f| f.failed_obligations.iter().cloned())
+                        .collect();
                     cas_events.push(CasEvent::CascadeVerificationFailed {
                         failed_functions: failed_funcs,
                         reasons: failure_reasons,
@@ -1252,20 +1258,6 @@ fn extract_failed_obligations(obligations: &[ObligationReport]) -> Vec<Obligatio
         })
         .cloned()
         .collect()
-}
-
-fn collect_cascade_failed_obligations(
-    module: &Module,
-    failed_functions: &[String],
-) -> Vec<ObligationReport> {
-    let mut failed_obligations = Vec::new();
-    for func_name in failed_functions {
-        if let Some(func) = module.functions.iter().find(|f| &f.name == func_name) {
-            let (_, obligations) = verify_function_with_obligations(func, module);
-            failed_obligations.extend(extract_failed_obligations(&obligations));
-        }
-    }
-    failed_obligations
 }
 
 /// 预检给定模块中被填洞替换影响的所有函数的 SMT 证明结果及义务明细

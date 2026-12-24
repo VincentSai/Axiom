@@ -1408,6 +1408,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     if let Some(ce) = &step.counter_example {
                         println!("      Counterexample: {ce}");
                     }
+                    print_failed_obligations(&step.failed_obligations, "      ");
                 }
             }
 
@@ -1418,6 +1419,28 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     "failed to find verified solution within {max_steps} steps"
                 )))
             }
+        }
+    }
+}
+
+fn print_failed_obligations(obligations: &[axiom_agent_pool::ObligationReport], indent: &str) {
+    if obligations.is_empty() {
+        return;
+    }
+    println!("{indent}Failed obligations:");
+    for ob in obligations {
+        println!("{indent}  - [{}] {:?}: {}", ob.id, ob.kind, ob.description);
+        match &ob.outcome {
+            ObligationOutcome::Failed { counter_example } => {
+                println!("{indent}      Counter-example: {counter_example:?}");
+            }
+            ObligationOutcome::Unknown(reason) => {
+                println!("{indent}      Unknown reason: {reason}");
+            }
+            ObligationOutcome::Skipped(reason) => {
+                println!("{indent}      Skipped reason: {reason}");
+            }
+            ObligationOutcome::Proved => {}
         }
     }
 }
@@ -1530,6 +1553,7 @@ fn render_submit_outcome(
                 );
             }
         }
+        print_failed_obligations(&dto.failed_obligations, "");
     }
 
     match dto.status {
