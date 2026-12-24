@@ -318,7 +318,10 @@ fn apply_gem_pickup(player: Player, exp_gain: Int) -> Player
     }
 {
     let total_exp = player.exp + exp_gain;
-    let upgraded = can_level_up(total_exp, player.level);
+    let upgraded = match total_exp <= 1000000000 {
+        true => can_level_up(total_exp, player.level),
+        false => true,
+    };
     match upgraded {
         true => {
             let next_level = player.level + 1;
