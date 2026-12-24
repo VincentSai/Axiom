@@ -475,89 +475,221 @@ fn module_has_decimal(module: &Module) -> bool {
     })
 }
 
+const PREC_TOP: u8 = 0;
+const PREC_OR: u8 = 1;
+const PREC_AND: u8 = 2;
+const PREC_CMP: u8 = 3;
+const PREC_ADD: u8 = 4;
+const PREC_MUL: u8 = 5;
+const PREC_CAST: u8 = 6;
+const PREC_UNARY: u8 = 7;
+const PREC_ATOM: u8 = 8;
+
+fn wrap_if_needed(rendered: String, expr_prec: u8, min_prec: u8) -> String {
+    if expr_prec < min_prec {
+        format!("({rendered})")
+    } else {
+        rendered
+    }
+}
+
+fn binary_op_prec(op: &BinaryOperator) -> (u8, u8, u8) {
+    match op {
+        BinaryOperator::Or => (PREC_OR, PREC_OR, PREC_OR + 1),
+        BinaryOperator::And => (PREC_AND, PREC_AND, PREC_AND + 1),
+        BinaryOperator::Equal
+        | BinaryOperator::NotEqual
+        | BinaryOperator::Is
+        | BinaryOperator::LessThan
+        | BinaryOperator::LessThanOrEqual
+        | BinaryOperator::GreaterThan
+        | BinaryOperator::GreaterThanOrEqual => (PREC_CMP, PREC_CMP + 1, PREC_CMP + 1),
+        BinaryOperator::Add | BinaryOperator::Subtract => (PREC_ADD, PREC_ADD, PREC_ADD + 1),
+        BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => {
+            (PREC_MUL, PREC_MUL, PREC_MUL + 1)
+        }
+        BinaryOperator::Implies => (PREC_OR, PREC_UNARY, PREC_OR + 1),
+    }
+}
+
+fn is_negative_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Literal(Literal::Int(v)) if *v < 0
+    ) || matches!(
+        expr,
+        Expr::Literal(Literal::Float(v)) if v.is_sign_negative()
+    ) || matches!(
+        expr,
+        Expr::Literal(Literal::Decimal(v)) if *v < 0
+    )
+}
+
+fn format_record_field(
+    name: &str,
+    value: &Expr,
+    ctx: &TranspileContext,
+) -> Result<String, TranspileError> {
+    if matches!(value, Expr::Ident(id) if id == name) {
+        Ok(name.to_string())
+    } else {
+        Ok(format!("{name}: {}", transpile_expr(value, ctx)?))
+    }
+}
+
 fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, TranspileError> {
+    transpile_expr_with_prec(expr, ctx, PREC_TOP)
+}
+
+fn transpile_expr_with_prec(
+    expr: &Expr,
+    ctx: &TranspileContext,
+    min_prec: u8,
+) -> Result<String, TranspileError> {
     match expr {
-        Expr::Literal(literal) => Ok(transpile_literal(literal)),
+        Expr::Literal(literal) => {
+            let prec = if is_negative_literal(expr) {
+                PREC_UNARY
+            } else {
+                PREC_ATOM
+            };
+            Ok(wrap_if_needed(transpile_literal(literal), prec, min_prec))
+        }
         Expr::Ident(name) => Ok(name.clone()),
         Expr::Hole(name) => Err(TranspileError::ContainsHole(name.clone())),
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinaryOperator::Implies) {
-                let left_str = transpile_expr(left, ctx)?;
-                let right_str = transpile_expr(right, ctx)?;
-                return Ok(format!("(!{left_str} || {right_str})"));
+                let left_str = transpile_expr_with_prec(left, ctx, PREC_UNARY)?;
+                let right_str = transpile_expr_with_prec(right, ctx, PREC_OR + 1)?;
+                return Ok(wrap_if_needed(
+                    format!("!{left_str} || {right_str}"),
+                    PREC_OR,
+                    min_prec,
+                ));
             }
-            let mut left_str = transpile_expr(left, ctx)?;
-            let mut right_str = transpile_expr(right, ctx)?;
             let mut left_ty = ctx.type_env.infer_type(left);
             let mut right_ty = ctx.type_env.infer_type(right);
+            let mut left_coerced: Option<(String, u8)> = None;
+            let mut right_coerced: Option<(String, u8)> = None;
 
             if left_ty == Some(Type::Decimal) {
                 if let Expr::Literal(Literal::Float(f)) = right.as_ref() {
                     let micros = axiom_ast::float_to_decimal_micros(*f);
-                    right_str = format!("{micros}_i64");
+                    let prec = if micros < 0 { PREC_UNARY } else { PREC_ATOM };
+                    right_coerced = Some((format!("{micros}_i64"), prec));
                     right_ty = Some(Type::Decimal);
                 }
             } else if right_ty == Some(Type::Decimal) {
                 if let Expr::Literal(Literal::Float(f)) = left.as_ref() {
                     let micros = axiom_ast::float_to_decimal_micros(*f);
-                    left_str = format!("{micros}_i64");
+                    let prec = if micros < 0 { PREC_UNARY } else { PREC_ATOM };
+                    left_coerced = Some((format!("{micros}_i64"), prec));
                     left_ty = Some(Type::Decimal);
                 }
             }
 
-            match (left_ty, right_ty) {
-                (Some(Type::Decimal), Some(Type::Decimal)) => match op {
-                    BinaryOperator::Multiply => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) * ({right_str} as i128)) / 1_000_000_i128) as i64)"
-                        ));
-                    }
-                    BinaryOperator::Divide => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) * 1_000_000_i128) / ({right_str} as i128)) as i64)"
-                        ));
-                    }
-                    _ => {}
-                },
-                (Some(Type::Decimal), Some(Type::Int)) => match op {
-                    BinaryOperator::Multiply => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) * ({right_str} as i128))) as i64)"
-                        ));
-                    }
-                    BinaryOperator::Divide => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) / ({right_str} as i128))) as i64)"
-                        ));
-                    }
-                    _ => {}
-                },
-                (Some(Type::Int), Some(Type::Decimal)) => match op {
-                    BinaryOperator::Multiply => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) * ({right_str} as i128))) as i64)"
-                        ));
-                    }
-                    BinaryOperator::Divide => {
-                        return Ok(format!(
-                            "(((({left_str} as i128) * 1_000_000_000_000_i128) / ({right_str} as i128)) as i64)"
-                        ));
-                    }
-                    _ => {}
-                },
-                _ => {}
+            let render_operand = |operand: &Expr,
+                                  coerced: &Option<(String, u8)>,
+                                  operand_min_prec: u8|
+             -> Result<String, TranspileError> {
+                if let Some((ref text, prec)) = coerced {
+                    Ok(wrap_if_needed(text.clone(), *prec, operand_min_prec))
+                } else {
+                    transpile_expr_with_prec(operand, ctx, operand_min_prec)
+                }
+            };
+
+            let scaled_expr = match (left_ty, right_ty, op) {
+                (Some(Type::Decimal), Some(Type::Decimal), BinaryOperator::Multiply) => {
+                    let l = render_operand(left, &left_coerced, PREC_CAST)?;
+                    let r = render_operand(right, &right_coerced, PREC_CAST)?;
+                    Some(format!(
+                        "({l} as i128 * {r} as i128 / 1_000_000_i128) as i64"
+                    ))
+                }
+                (Some(Type::Decimal), Some(Type::Decimal), BinaryOperator::Divide) => {
+                    let l = render_operand(left, &left_coerced, PREC_CAST)?;
+                    let r = render_operand(right, &right_coerced, PREC_CAST)?;
+                    Some(format!(
+                        "({l} as i128 * 1_000_000_i128 / {r} as i128) as i64"
+                    ))
+                }
+                (Some(Type::Decimal), Some(Type::Int), BinaryOperator::Multiply)
+                | (Some(Type::Int), Some(Type::Decimal), BinaryOperator::Multiply) => {
+                    let l = render_operand(left, &left_coerced, PREC_CAST)?;
+                    let r = render_operand(right, &right_coerced, PREC_CAST)?;
+                    Some(format!("({l} as i128 * {r} as i128) as i64"))
+                }
+                (Some(Type::Decimal), Some(Type::Int), BinaryOperator::Divide) => {
+                    let l = render_operand(left, &left_coerced, PREC_CAST)?;
+                    let r = render_operand(right, &right_coerced, PREC_CAST)?;
+                    Some(format!("({l} as i128 / {r} as i128) as i64"))
+                }
+                (Some(Type::Int), Some(Type::Decimal), BinaryOperator::Divide) => {
+                    let l = render_operand(left, &left_coerced, PREC_CAST)?;
+                    let r = render_operand(right, &right_coerced, PREC_CAST)?;
+                    Some(format!(
+                        "({l} as i128 * 1_000_000_000_000_i128 / {r} as i128) as i64"
+                    ))
+                }
+                _ => None,
+            };
+
+            if let Some(rendered) = scaled_expr {
+                return Ok(wrap_if_needed(rendered, PREC_CAST, min_prec));
             }
 
-            Ok(format!("({left_str} {} {right_str})", binary_operator(op)))
+            let (op_prec, left_min_prec, right_min_prec) = binary_op_prec(op);
+            let left_str = render_operand(left, &left_coerced, left_min_prec)?;
+            let mut right_str = render_operand(right, &right_coerced, right_min_prec)?;
+            // Avoid emitting ambiguous-looking `a - -b` when subtracting a negative literal or negate.
+            if matches!(op, BinaryOperator::Subtract)
+                && (matches!(
+                    right.as_ref(),
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Negate,
+                        ..
+                    }
+                ) || is_negative_literal(right)
+                    || right_coerced
+                        .as_ref()
+                        .is_some_and(|(_, p)| *p == PREC_UNARY))
+                && !right_str.starts_with('(')
+            {
+                right_str = format!("({right_str})");
+            }
+            Ok(wrap_if_needed(
+                format!("{left_str} {} {right_str}", binary_operator(op)),
+                op_prec,
+                min_prec,
+            ))
         }
-        Expr::UnaryOp { op, operand } => Ok(format!(
-            "({}{})",
-            match op {
+        Expr::UnaryOp { op, operand } => {
+            let operand_min_prec = match op {
+                UnaryOperator::Negate
+                    if matches!(
+                        operand.as_ref(),
+                        Expr::UnaryOp {
+                            op: UnaryOperator::Negate,
+                            ..
+                        }
+                    ) || is_negative_literal(operand) =>
+                {
+                    PREC_ATOM
+                }
+                _ => PREC_UNARY,
+            };
+            let op_str = match op {
                 UnaryOperator::Negate => "-",
                 UnaryOperator::Not => "!",
-            },
-            transpile_expr(operand, ctx)?
-        )),
+            };
+            let operand_str = transpile_expr_with_prec(operand, ctx, operand_min_prec)?;
+            Ok(wrap_if_needed(
+                format!("{op_str}{operand_str}"),
+                PREC_UNARY,
+                min_prec,
+            ))
+        }
         Expr::Let { name, value } => Ok(format!("let {name} = {};", transpile_expr(value, ctx)?)),
         Expr::Block { statements, tail } => {
             let mut block_ctx = ctx.clone();
@@ -618,7 +750,7 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
                 }
             }
 
-            let callee_str = transpile_expr(callee, ctx)?;
+            let callee_str = transpile_expr_with_prec(callee, ctx, PREC_ATOM)?;
             let mut args_rendered = args
                 .iter()
                 .map(|a| transpile_expr(a, ctx))
@@ -649,14 +781,14 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
                     return Ok(format!("{handler_name}.{field}"));
                 }
             }
-            let target_str = transpile_expr(target, ctx)?;
+            let target_str = transpile_expr_with_prec(target, ctx, PREC_ATOM)?;
             Ok(format!("{target_str}.{field}"))
         }
         Expr::RecordInit { ty_name, fields } => {
             let name = ty_name.as_deref().unwrap_or("Record");
             let fields_str = fields
                 .iter()
-                .map(|(k, v)| Ok(format!("{k}: {}", transpile_expr(v, ctx)?)))
+                .map(|(k, v)| format_record_field(k, v, ctx))
                 .collect::<Result<Vec<_>, TranspileError>>()?
                 .join(", ");
             Ok(format!("{name} {{ {fields_str} }}"))
@@ -665,7 +797,7 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
             let base_str = transpile_expr(base, ctx)?;
             let updates_str = updates
                 .iter()
-                .map(|(k, v)| Ok(format!("{k}: {}", transpile_expr(v, ctx)?)))
+                .map(|(k, v)| format_record_field(k, v, ctx))
                 .collect::<Result<Vec<_>, TranspileError>>()?
                 .join(", ");
 
@@ -683,7 +815,13 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
             }
         }
         Expr::Match { target, arms } => {
-            let target_str = transpile_expr(target, ctx)?;
+            let mut target_str = transpile_expr(target, ctx)?;
+            if matches!(
+                target.as_ref(),
+                Expr::RecordInit { .. } | Expr::RecordUpdate { .. }
+            ) {
+                target_str = format!("({target_str})");
+            }
             let target_ty = ctx.type_env.infer_type(target);
             let mut arms_rendered = Vec::new();
             for arm in arms {
@@ -703,7 +841,7 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
                 arms_rendered.join("\n")
             ))
         }
-        Expr::Raw(s) => Ok(s.clone()),
+        Expr::Raw(s) => Ok(wrap_if_needed(s.clone(), PREC_TOP, min_prec)),
     }
 }
 
