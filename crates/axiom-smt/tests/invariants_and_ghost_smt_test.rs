@@ -288,3 +288,390 @@ fn uncontracted_ghost_fn_is_skipped_and_contracted_ghost_fn_verifies() {
         );
     }
 }
+
+#[test]
+fn record_update_proves_when_guarded_and_fails_when_unguarded() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn safe_withdraw(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt <= acc.balance }
+            ensures { result.id == acc.id, result.balance == acc.balance - amt }
+        {
+            { ...acc, balance: acc.balance - amt }
+        }
+
+        fn unsafe_withdraw(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id }
+        {
+            { ...acc, balance: acc.balance - amt }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+
+    let (safe_res, safe_obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(
+        safe_obs
+            .iter()
+            .any(|ob| ob.kind == ObligationKind::TypeInvariant("Account".into())),
+        "expected TypeInvariant(Account) obligation, got: {safe_obs:?}"
+    );
+    if find_z3_executable().is_some() {
+        assert!(
+            matches!(safe_res, SmtResult::Proved { .. }),
+            "guarded RecordUpdate should be Proved under Z3, got: {safe_res:?}"
+        );
+        assert!(
+            safe_obs
+                .iter()
+                .all(|ob| ob.outcome == ObligationOutcome::Proved),
+            "all obligations for safe_withdraw should be Proved: {safe_obs:?}"
+        );
+    }
+
+    let (unsafe_res, unsafe_obs) = verify_function_with_obligations(&module.functions[1], &module);
+    if find_z3_executable().is_some() {
+        assert!(
+            matches!(unsafe_res, SmtResult::CounterExample(_)),
+            "unguarded RecordUpdate should fail with CounterExample, got: {unsafe_res:?}"
+        );
+        let inv_ob = unsafe_obs
+            .iter()
+            .find(|ob| ob.kind == ObligationKind::TypeInvariant("Account".into()))
+            .expect("expected TypeInvariant(Account) obligation");
+        assert!(
+            matches!(inv_ob.outcome, ObligationOutcome::Failed { .. }),
+            "expected TypeInvariant(Account) to fail on unsafe_withdraw, got: {inv_ob:?}"
+        );
+    }
+}
+
+#[test]
+fn match_returning_record_branches_proves_type_invariant_and_ensures() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn try_withdraw(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d }
+            ensures {
+                result.id == acc.id,
+                result.balance <= acc.balance,
+                (amt <= acc.balance) => result.balance == acc.balance - amt,
+                (amt > acc.balance) => result.balance == acc.balance,
+            }
+        {
+            match amt <= acc.balance {
+                true => { ...acc, balance: acc.balance - amt },
+                false => acc,
+            }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let structured = generate_structured_smtlib2_with_module(&module.functions[0], Some(&module))
+        .expect("match returning record should generate SMT-LIB2");
+    assert!(
+        structured.preamble.contains("(ite "),
+        "expected ite encoding for match returning record:\n{}",
+        structured.preamble
+    );
+
+    let (result, obligations) = verify_function_with_obligations(&module.functions[0], &module);
+    if find_z3_executable().is_some() {
+        assert!(
+            matches!(result, SmtResult::Proved { .. }),
+            "expected Proved under Z3 for match returning record, got: {result:?}"
+        );
+        assert!(
+            obligations
+                .iter()
+                .all(|ob| ob.outcome == ObligationOutcome::Proved),
+            "expected all obligations Proved, got: {obligations:?}"
+        );
+    }
+}
+
+#[test]
+fn match_with_buggy_record_branch_fails_type_invariant_with_counterexample() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn buggy_try_withdraw(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d }
+            ensures { result.id == acc.id }
+        {
+            match amt <= acc.balance {
+                true => { ...acc, balance: acc.balance - amt },
+                false => { ...acc, balance: -1.0d },
+            }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let (result, obligations) = verify_function_with_obligations(&module.functions[0], &module);
+
+    if find_z3_executable().is_some() {
+        match result {
+            SmtResult::CounterExample(ref ce) => {
+                assert!(
+                    ce.contains_key("amt") && ce.contains_key("acc_balance"),
+                    "expected concrete counterexample variables, got: {ce:?}"
+                );
+                assert!(
+                    ce["amt"] > ce["acc_balance"],
+                    "counterexample must hit the buggy false branch: {ce:?}"
+                );
+            }
+            other => panic!("expected CounterExample for buggy match branch, got: {other:?}"),
+        }
+        let inv_ob = obligations
+            .iter()
+            .find(|ob| ob.kind == ObligationKind::TypeInvariant("Account".into()))
+            .expect("expected TypeInvariant(Account) obligation");
+        assert!(
+            matches!(inv_ob.outcome, ObligationOutcome::Failed { .. }),
+            "expected TypeInvariant(Account) to fail, got: {inv_ob:?}"
+        );
+    }
+}
+
+#[test]
+fn local_record_let_binding_and_shadowing_prove_under_z3() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn deposit_let(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id, result.balance == acc.balance + amt }
+        {
+            let updated = { ...acc, balance: acc.balance + amt };
+            updated
+        }
+
+        fn deposit_and_read_balance(acc: Account, amt: Decimal) -> Decimal
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result == acc.balance + amt }
+        {
+            let updated = { ...acc, balance: acc.balance + amt };
+            updated.balance
+        }
+
+        fn deposit_chained_update(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id, result.balance == acc.balance + amt + 1.0d }
+        {
+            let updated = { ...acc, balance: acc.balance + amt };
+            { ...updated, balance: updated.balance + 1.0d }
+        }
+
+        fn deposit_scalar_shadowing(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id, result.balance == acc.balance + amt }
+        {
+            let delta = amt;
+            let updated = { ...acc, balance: acc.balance + delta };
+            let delta = -1000.0d;
+            updated
+        }
+
+        fn deposit_record_shadowing(acc: Account, amt: Decimal) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id, result.balance == acc.balance + amt + 5.0d }
+        {
+            let acc = { ...acc, balance: acc.balance + amt };
+            let acc = { ...acc, balance: acc.balance + 5.0d };
+            acc
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    if find_z3_executable().is_some() {
+        for func in &module.functions {
+            let (res, obs) = verify_function_with_obligations(func, &module);
+            assert!(
+                matches!(res, SmtResult::Proved { .. }),
+                "expected `{}` to be Proved under Z3, got: {res:?} (obs: {obs:?})",
+                func.name
+            );
+            assert!(
+                obs.iter().all(|ob| ob.outcome == ObligationOutcome::Proved),
+                "expected all obligations for `{}` to be Proved: {obs:?}",
+                func.name
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_match_and_local_record_in_arms_and_ident_pattern_prove_under_z3() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn adjust_nested(acc: Account, amt: Decimal, bonus: Bool) -> Account
+            requires { amt >= 0.0d, amt < 1000.0d, acc.balance < 1000.0d }
+            ensures { result.id == acc.id, result.balance >= acc.balance }
+        {
+            let base_acc = { ...acc, balance: acc.balance + amt };
+            match amt > 0.0d {
+                true => match bonus {
+                    true => { ...base_acc, balance: base_acc.balance + 10.0d },
+                    false => base_acc,
+                },
+                _ => acc,
+            }
+        }
+
+        fn identity_via_match_ident(acc: Account) -> Account
+            ensures { result.id == acc.id, result.balance == acc.balance }
+        {
+            match acc {
+                a => { ...a, balance: a.balance },
+            }
+        }
+
+        type Inner = {
+            x: Int,
+            y: Int,
+        } invariant {
+            x >= 0,
+        }
+
+        type Outer = {
+            inner: Inner,
+            tag: Int,
+        }
+
+        fn bump_outer(o: Outer) -> Outer
+            requires { o.inner.x < 1000 }
+            ensures { result.inner.x == o.inner.x + 1, result.inner.y == o.inner.y, result.tag == o.tag }
+        {
+            { ...o, inner: { ...o.inner, x: o.inner.x + 1 } }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    if find_z3_executable().is_some() {
+        for name in ["adjust_nested", "identity_via_match_ident", "bump_outer"] {
+            let func = module
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing function `{name}`"));
+            let (res, obs) = verify_function_with_obligations(func, &module);
+            assert!(
+                matches!(res, SmtResult::Proved { .. }),
+                "expected `{name}` to be Proved under Z3, got: {res:?} (obs: {obs:?})"
+            );
+            assert!(
+                obs.iter().all(|ob| ob.outcome == ObligationOutcome::Proved),
+                "expected all obligations for `{name}` to be Proved: {obs:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn record_let_shadowing_swap_avoids_symbol_collision_and_field_capture() {
+    let source = r#"
+        type Pair = {
+            a: Int,
+            b: Int,
+        }
+
+        fn swap_check_b(p: Pair) -> Int
+            ensures { result == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r.b
+        }
+
+        fn swap_check_a_and_b_record(p: Pair) -> Pair
+            ensures { result.a == p.b, result.b == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r
+        }
+
+        fn swap_nested_record(p: Pair) -> Pair
+            ensures { result.a == p.b, result.b == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            {
+                let r = Pair { a: r.b, b: r.a };
+                r
+            }
+        }
+
+        fn swap_check_b_wrong(p: Pair) -> Int
+            ensures { result == p.b }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r.b
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    if find_z3_executable().is_some() {
+        for name in [
+            "swap_check_b",
+            "swap_check_a_and_b_record",
+            "swap_nested_record",
+        ] {
+            let func = module
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing function `{name}`"));
+            let (res, obs) = verify_function_with_obligations(func, &module);
+            assert!(
+                matches!(res, SmtResult::Proved { .. }),
+                "expected `{name}` to be Proved under Z3, got: {res:?} (obs: {obs:?})"
+            );
+            assert!(
+                obs.iter().all(|ob| ob.outcome == ObligationOutcome::Proved),
+                "expected all obligations for `{name}` to be Proved: {obs:?}"
+            );
+        }
+
+        let wrong_fn = module
+            .functions
+            .iter()
+            .find(|f| f.name == "swap_check_b_wrong")
+            .unwrap();
+        let (wrong_res, _) = verify_function_with_obligations(wrong_fn, &module);
+        assert!(
+            matches!(wrong_res, SmtResult::CounterExample(_)),
+            "expected swap_check_b_wrong to fail with CounterExample, got: {wrong_res:?}"
+        );
+    }
+}

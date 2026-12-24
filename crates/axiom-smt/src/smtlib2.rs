@@ -54,6 +54,8 @@ pub struct SmtContext<'a> {
     pub functions: HashMap<String, &'a FunctionDecl>,
     pub current_func: Option<&'a FunctionDecl>,
     pub local_decimals: HashMap<String, bool>,
+    /// Lexically scoped record bindings mapped to their flattened `(field_key, smt_symbol)` pairs.
+    pub local_records: HashMap<String, Vec<(String, String)>>,
     pub type_env: Option<axiom_ast::TypeEnv<'a>>,
     pub reserved_names: RefCell<HashSet<String>>,
     pub call_id_counter: Cell<usize>,
@@ -83,6 +85,7 @@ impl<'a> SmtContext<'a> {
             functions,
             current_func: None,
             local_decimals: HashMap::new(),
+            local_records: HashMap::new(),
             type_env: Some(axiom_ast::TypeEnv::new(module, None)),
             reserved_names: RefCell::new(reserved_names),
             call_id_counter: Cell::new(1),
@@ -576,48 +579,421 @@ fn bind_record_body_to_results(
     smt: &mut String,
     ctx: &SmtContext,
 ) -> Result<(), String> {
-    let mut let_bindings = Vec::new();
-    let mut current = body;
-    let mut child_ctx = ctx.clone();
+    let fields = record_expr_to_field_smts(body, var_types, ctx)?;
+    for (f_name, full_val) in fields {
+        smt.push_str(&format!("(assert (= result_{} {}))\n", f_name, full_val));
+    }
+    smt.push('\n');
+    Ok(())
+}
 
-    while let Expr::Block { statements, tail } = current {
-        if let Some(ref mut env) = child_ctx.type_env {
-            env.push_scope();
+fn is_record_expr(expr: &Expr, ctx: &SmtContext) -> bool {
+    if matches!(expr, Expr::RecordInit { .. } | Expr::RecordUpdate { .. }) {
+        return true;
+    }
+    if let Expr::Ident(ref name) = expr {
+        if ctx.local_records.contains_key(name) {
+            return true;
         }
-        for s in statements {
-            if let Expr::Let { name, value } = s {
-                let val_smt = expr_to_smt(value, var_types, &child_ctx)?;
-                let is_dec = child_ctx.is_decimal(value);
-                child_ctx.local_decimals.insert(name.clone(), is_dec);
-                if let Some(ref mut env) = child_ctx.type_env {
-                    if let Some(v_ty) = env.infer_type(value) {
-                        env.insert(name.clone(), v_ty);
+    }
+    matches!(
+        ctx.infer_type(expr),
+        Some(Type::Custom(ref name)) if ctx.records.contains_key(name)
+    )
+}
+
+fn record_field_sorts(
+    ty: Option<&Type>,
+    records: &HashMap<String, Vec<(String, Type)>>,
+) -> HashMap<String, &'static str> {
+    let mut sorts = HashMap::new();
+    if let Some(Type::Custom(rec_name)) = ty {
+        let mut flat = Vec::new();
+        if flatten_type_to_smt(
+            "__r",
+            &Type::Custom(rec_name.clone()),
+            records,
+            &mut flat,
+            0,
+        )
+        .is_ok()
+        {
+            for (full_name, sort) in flat {
+                if let Some(key) = full_name.strip_prefix("__r_") {
+                    sorts.insert(key.to_string(), sort);
+                }
+            }
+        }
+    }
+    sorts
+}
+
+fn wrap_with_let_group(smt: &mut String, bindings: &[(String, String)]) {
+    if bindings.is_empty() {
+        return;
+    }
+    let pairs = bindings
+        .iter()
+        .map(|(k, v)| format!("({k} {v})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    *smt = format!("(let ({pairs}) {smt})");
+}
+
+fn wrap_with_let_groups(smt: &mut String, groups: &[Vec<(String, String)>]) {
+    for group in groups.iter().rev() {
+        wrap_with_let_group(smt, group);
+    }
+}
+
+fn upsert_field(fields: &mut Vec<(String, String)>, key: String, val: String) {
+    if let Some(entry) = fields.iter_mut().find(|(k, _)| k == &key) {
+        entry.1 = val;
+    } else {
+        fields.push((key, val));
+    }
+}
+
+fn bind_local_record(
+    name: &str,
+    inferred_ty: Option<&Type>,
+    rec_fields: Vec<(String, String)>,
+    child_ctx: &mut SmtContext,
+    child_var_types: &mut HashMap<String, &'static str>,
+) -> Vec<(String, String)> {
+    let field_sorts = record_field_sorts(inferred_ty, &child_ctx.records);
+    let call_id = child_ctx.next_call_id();
+    let mut seq = 0usize;
+    let mut bindings = Vec::with_capacity(rec_fields.len());
+    let mut local_map = Vec::with_capacity(rec_fields.len());
+    for (f_key, f_smt) in rec_fields {
+        seq += 1;
+        let fresh = child_ctx.alloc_fresh_id(&format!("{name}_{f_key}"), call_id, seq);
+        let sort = field_sorts.get(&f_key).copied().unwrap_or("Int");
+        child_var_types.insert(fresh.clone(), sort);
+        bindings.push((fresh.clone(), f_smt));
+        local_map.push((f_key, fresh));
+    }
+    child_ctx.local_records.insert(name.to_string(), local_map);
+    child_ctx.local_decimals.remove(name);
+    if let Some(ref mut env) = child_ctx.type_env {
+        if let Some(v_ty) = inferred_ty {
+            env.insert(name.to_string(), v_ty.clone());
+        }
+    }
+    bindings
+}
+
+fn merge_record_ite_fields(
+    cond_smt: &str,
+    then_fields: Vec<(String, String)>,
+    else_fields: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, String> {
+    if then_fields.len() != else_fields.len() {
+        return Err("match arms return records with mismatched field counts".into());
+    }
+    let mut merged = Vec::with_capacity(then_fields.len());
+    for (k, then_smt) in then_fields {
+        let (_, else_smt) = else_fields
+            .iter()
+            .find(|(ek, _)| ek == &k)
+            .ok_or_else(|| format!("match arms disagree on record field `{k}`"))?;
+        merged.push((k, format!("(ite {cond_smt} {then_smt} {else_smt})")));
+    }
+    Ok(merged)
+}
+
+fn eval_record_match_arm(
+    arm: &axiom_ast::MatchArm,
+    target: &Expr,
+    cond_str: Option<&str>,
+    var_types: &HashMap<String, &'static str>,
+    ctx: &SmtContext,
+) -> Result<Vec<(String, String)>, String> {
+    if let Pattern::Ident(ref id) = arm.pattern {
+        let inferred_target_ty = ctx.infer_type(target);
+        if is_record_expr(target, ctx) {
+            let target_fields = record_expr_to_field_smts(target, var_types, ctx)?;
+            let mut arm_ctx = ctx.clone();
+            let mut arm_var_types = var_types.clone();
+            if let Some(ref mut env) = arm_ctx.type_env {
+                env.push_scope();
+            }
+            let bindings = bind_local_record(
+                id,
+                inferred_target_ty.as_ref(),
+                target_fields,
+                &mut arm_ctx,
+                &mut arm_var_types,
+            );
+            let mut arm_fields = record_expr_to_field_smts(&arm.body, &arm_var_types, &arm_ctx)?;
+            for (_, val_smt) in &mut arm_fields {
+                wrap_with_let_group(val_smt, &bindings);
+            }
+            return Ok(arm_fields);
+        }
+
+        let target_smt = match cond_str {
+            Some(s) => s.to_string(),
+            None => expr_to_smt(target, var_types, ctx)?,
+        };
+        let mut arm_var_types = var_types.clone();
+        let empty_subs = HashMap::new();
+        let target_ty = infer_expr_type(target, var_types, &empty_subs);
+        arm_var_types.insert(id.clone(), target_ty);
+        let mut arm_ctx = ctx.clone();
+        let target_is_dec = ctx.is_decimal(target);
+        arm_ctx.local_decimals.insert(id.clone(), target_is_dec);
+        arm_ctx.local_records.remove(id);
+        if let Some(ref mut env) = arm_ctx.type_env {
+            env.push_scope();
+            if let Some(ty) = inferred_target_ty {
+                env.insert(id.clone(), ty);
+            }
+        }
+        let mut arm_fields = record_expr_to_field_smts(&arm.body, &arm_var_types, &arm_ctx)?;
+        for (_, val_smt) in &mut arm_fields {
+            *val_smt = format!("(let (({id} {target_smt})) {val_smt})");
+        }
+        return Ok(arm_fields);
+    }
+
+    record_expr_to_field_smts(&arm.body, var_types, ctx)
+}
+
+fn record_expr_to_field_smts(
+    expr: &Expr,
+    var_types: &HashMap<String, &'static str>,
+    ctx: &SmtContext,
+) -> Result<Vec<(String, String)>, String> {
+    match expr {
+        Expr::RecordInit { fields, .. } => {
+            let mut out = Vec::new();
+            for (f_name, f_expr) in fields {
+                if is_record_expr(f_expr, ctx) {
+                    let sub_fields = record_expr_to_field_smts(f_expr, var_types, ctx)?;
+                    for (sub_k, sub_smt) in sub_fields {
+                        upsert_field(&mut out, format!("{f_name}_{sub_k}"), sub_smt);
+                    }
+                } else {
+                    let val_smt = expr_to_smt(f_expr, var_types, ctx)?;
+                    upsert_field(&mut out, f_name.clone(), val_smt);
+                }
+            }
+            Ok(out)
+        }
+        Expr::Ident(var_name) => {
+            if let Some(local_fields) = ctx.local_records.get(var_name) {
+                return Ok(local_fields.clone());
+            }
+            if let Some(Type::Custom(rec_name)) = ctx.infer_type(expr) {
+                if ctx.records.contains_key(&rec_name) {
+                    let mut flat = Vec::new();
+                    flatten_type_to_smt(
+                        var_name,
+                        &Type::Custom(rec_name),
+                        &ctx.records,
+                        &mut flat,
+                        0,
+                    )?;
+                    let prefix = format!("{}_", var_name.replace('.', "_"));
+                    let fields = flat
+                        .into_iter()
+                        .map(|(full_name, _)| {
+                            let key = full_name
+                                .strip_prefix(&prefix)
+                                .unwrap_or(&full_name)
+                                .to_string();
+                            (key, full_name)
+                        })
+                        .collect();
+                    return Ok(fields);
+                }
+            }
+            Err(format!(
+                "record function body identifier `{var_name}` is not a known record"
+            ))
+        }
+        Expr::FieldAccess { .. } => {
+            let mut path_parts = Vec::new();
+            let mut cur = expr;
+            while let Expr::FieldAccess { target, field } = cur {
+                path_parts.push(field.as_str());
+                cur = target.as_ref();
+            }
+            path_parts.reverse();
+            let base_fields = record_expr_to_field_smts(cur, var_types, ctx)?;
+            let prefix = format!("{}_", path_parts.join("_"));
+            let sub_fields: Vec<(String, String)> = base_fields
+                .into_iter()
+                .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|rest| (rest.to_string(), v)))
+                .collect();
+            if sub_fields.is_empty() {
+                return Err(format!(
+                    "field path `.{}` does not resolve to a record",
+                    path_parts.join(".")
+                ));
+            }
+            Ok(sub_fields)
+        }
+        Expr::RecordUpdate { base, updates } => {
+            let mut fields = record_expr_to_field_smts(base, var_types, ctx)?;
+            for (upd_name, upd_expr) in updates {
+                if is_record_expr(upd_expr, ctx) {
+                    let sub_fields = record_expr_to_field_smts(upd_expr, var_types, ctx)?;
+                    for (sub_k, sub_smt) in sub_fields {
+                        upsert_field(&mut fields, format!("{upd_name}_{sub_k}"), sub_smt);
+                    }
+                } else {
+                    let val_smt = expr_to_smt(upd_expr, var_types, ctx)?;
+                    upsert_field(&mut fields, upd_name.clone(), val_smt);
+                }
+            }
+            Ok(fields)
+        }
+        Expr::Block { statements, tail } => {
+            let mut let_groups: Vec<Vec<(String, String)>> = Vec::new();
+            let mut child_ctx = ctx.clone();
+            let mut child_var_types = var_types.clone();
+            if let Some(ref mut env) = child_ctx.type_env {
+                env.push_scope();
+            }
+            for s in statements {
+                if let Expr::Let { name, value } = s {
+                    let inferred_ty = child_ctx.infer_type(value);
+                    if is_record_expr(value, &child_ctx) {
+                        let rec_fields =
+                            record_expr_to_field_smts(value, &child_var_types, &child_ctx)?;
+                        let group = bind_local_record(
+                            name,
+                            inferred_ty.as_ref(),
+                            rec_fields,
+                            &mut child_ctx,
+                            &mut child_var_types,
+                        );
+                        let_groups.push(group);
+                    } else {
+                        let val_smt = expr_to_smt(value, &child_var_types, &child_ctx)?;
+                        let empty_subs = HashMap::new();
+                        let smt_ty = infer_expr_type(value, &child_var_types, &empty_subs);
+                        let is_dec = child_ctx.is_decimal(value);
+                        child_ctx.local_decimals.insert(name.clone(), is_dec);
+                        child_ctx.local_records.remove(name);
+                        child_var_types.insert(name.clone(), smt_ty);
+                        if let Some(ref mut env) = child_ctx.type_env {
+                            if let Some(v_ty) = inferred_ty {
+                                env.insert(name.clone(), v_ty);
+                            }
+                        }
+                        let_groups.push(vec![(name.clone(), val_smt)]);
                     }
                 }
-                let_bindings.push((name.clone(), val_smt));
             }
-        }
-        if let Some(tail_expr) = tail {
-            current = tail_expr.as_ref();
-        } else {
-            return Err("record block body missing tail expression".into());
-        }
-    }
-
-    if let Expr::RecordInit { fields, .. } = current {
-        for (f_name, f_expr) in fields {
-            let inner_val = expr_to_smt(f_expr, var_types, &child_ctx)?;
-            let mut full_val = inner_val;
-            for (let_name, let_val) in let_bindings.iter().rev() {
-                full_val = format!("(let (({} {})) {})", let_name, let_val, full_val);
+            let Some(tail_expr) = tail else {
+                return Err("record block body missing tail expression".into());
+            };
+            let mut fields = record_expr_to_field_smts(tail_expr, &child_var_types, &child_ctx)?;
+            for (_, val_smt) in &mut fields {
+                wrap_with_let_groups(val_smt, &let_groups);
             }
-            smt.push_str(&format!("(assert (= result_{} {}))\n", f_name, full_val));
+            Ok(fields)
         }
-        smt.push('\n');
-        return Ok(());
-    }
+        Expr::Match { target, arms } => {
+            if arms.is_empty() {
+                return Err("empty match expression in SMT translation".into());
+            }
+            let mut reachable_arms = Vec::new();
+            for arm in arms {
+                reachable_arms.push(arm);
+                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Ident(_)) {
+                    break;
+                }
+            }
 
-    Err("record function body must evaluate to a record".into())
+            if reachable_arms.len() == 1
+                && matches!(
+                    reachable_arms[0].pattern,
+                    Pattern::Wildcard | Pattern::Ident(_)
+                )
+            {
+                return eval_record_match_arm(reachable_arms[0], target, None, var_types, ctx);
+            }
+
+            let cond_str = expr_to_smt(target, var_types, ctx)?;
+            let last_idx = reachable_arms.len() - 1;
+            if matches!(
+                reachable_arms[last_idx].pattern,
+                Pattern::Wildcard | Pattern::Ident(_)
+            ) {
+                let mut current_else = eval_record_match_arm(
+                    reachable_arms[last_idx],
+                    target,
+                    Some(&cond_str),
+                    var_types,
+                    ctx,
+                )?;
+                for arm in reachable_arms[..last_idx].iter().rev() {
+                    let (pat_cond_opt, _) = pattern_condition_smt(&arm.pattern, &cond_str)?;
+                    let pat_cond = pat_cond_opt.ok_or_else(|| {
+                        "unexpected catch-all before last reachable arm".to_string()
+                    })?;
+                    let arm_fields =
+                        eval_record_match_arm(arm, target, Some(&cond_str), var_types, ctx)?;
+                    current_else = merge_record_ite_fields(&pat_cond, arm_fields, current_else)?;
+                }
+                return Ok(current_else);
+            }
+
+            if reachable_arms.len() == 2 {
+                match (&reachable_arms[0].pattern, &reachable_arms[1].pattern) {
+                    (
+                        Pattern::Literal(Literal::Bool(true)),
+                        Pattern::Literal(Literal::Bool(false)),
+                    ) => {
+                        let true_fields = eval_record_match_arm(
+                            reachable_arms[0],
+                            target,
+                            Some(&cond_str),
+                            var_types,
+                            ctx,
+                        )?;
+                        let false_fields = eval_record_match_arm(
+                            reachable_arms[1],
+                            target,
+                            Some(&cond_str),
+                            var_types,
+                            ctx,
+                        )?;
+                        return merge_record_ite_fields(&cond_str, true_fields, false_fields);
+                    }
+                    (
+                        Pattern::Literal(Literal::Bool(false)),
+                        Pattern::Literal(Literal::Bool(true)),
+                    ) => {
+                        let false_fields = eval_record_match_arm(
+                            reachable_arms[0],
+                            target,
+                            Some(&cond_str),
+                            var_types,
+                            ctx,
+                        )?;
+                        let true_fields = eval_record_match_arm(
+                            reachable_arms[1],
+                            target,
+                            Some(&cond_str),
+                            var_types,
+                            ctx,
+                        )?;
+                        return merge_record_ite_fields(&cond_str, true_fields, false_fields);
+                    }
+                    _ => {}
+                }
+            }
+
+            Err("complex match pattern translation requires full ADT solver encoding or catch-all default".into())
+        }
+        _ => Err("record function body must evaluate to a record".into()),
+    }
 }
 
 fn flatten_block(statements: Vec<Expr>, tail: Option<Box<Expr>>) -> Expr {
@@ -1324,9 +1700,33 @@ fn expr_to_smt(
         Expr::Ident(name) => Ok(name.replace('.', "_")),
         Expr::FieldAccess { .. } => {
             if let Some(path) = expr_to_field_path(expr) {
+                if let Some((root, rest)) = path.split_once('.') {
+                    if let Some(local_fields) = ctx.local_records.get(root) {
+                        let rel_key = rest.replace('.', "_");
+                        if let Some((_, f_smt)) = local_fields.iter().find(|(k, _)| k == &rel_key) {
+                            return Ok(f_smt.clone());
+                        }
+                    }
+                }
                 Ok(path.replace('.', "_"))
             } else {
-                Err("unresolvable field access in SMT translation".into())
+                let mut path_parts = Vec::new();
+                let mut cur = expr;
+                while let Expr::FieldAccess { target, field } = cur {
+                    path_parts.push(field.as_str());
+                    cur = target.as_ref();
+                }
+                path_parts.reverse();
+                let rel_key = path_parts.join("_");
+                let target_fields = record_expr_to_field_smts(cur, var_types, ctx)?;
+                if let Some((_, f_smt)) = target_fields.iter().find(|(k, _)| k == &rel_key) {
+                    Ok(f_smt.clone())
+                } else {
+                    Err(format!(
+                        "unresolvable field access `.{}` in SMT translation",
+                        path_parts.join(".")
+                    ))
+                }
             }
         }
         Expr::UnaryOp { op, operand } => {
@@ -1514,6 +1914,7 @@ fn expr_to_smt(
                     let mut arm_ctx = ctx.clone();
                     let target_is_dec = ctx.is_decimal(target);
                     arm_ctx.local_decimals.insert(id.clone(), target_is_dec);
+                    arm_ctx.local_records.remove(id);
                     let inferred_target_ty = ctx.infer_type(target);
                     if let Some(ref mut env) = arm_ctx.type_env {
                         if let Some(ref ty) = inferred_target_ty {
@@ -1542,6 +1943,7 @@ fn expr_to_smt(
                     let mut arm_ctx = ctx.clone();
                     let target_is_dec = ctx.is_decimal(target);
                     arm_ctx.local_decimals.insert(id.clone(), target_is_dec);
+                    arm_ctx.local_records.remove(id);
                     let inferred_target_ty = ctx.infer_type(target);
                     if let Some(ref mut env) = arm_ctx.type_env {
                         if let Some(ref ty) = inferred_target_ty {
@@ -1670,6 +2072,25 @@ fn build_block_smt(
     let rest = &statements[1..];
 
     if let Expr::Let { name, value } = first {
+        if is_record_expr(value, ctx) {
+            let rec_fields = record_expr_to_field_smts(value, var_types, ctx)?;
+            let mut child_ctx = ctx.clone();
+            let mut child_var_types = var_types.clone();
+            let inferred_ty = ctx.infer_type(value);
+            if let Some(ref mut env) = child_ctx.type_env {
+                env.push_scope();
+            }
+            let bindings = bind_local_record(
+                name,
+                inferred_ty.as_ref(),
+                rec_fields,
+                &mut child_ctx,
+                &mut child_var_types,
+            );
+            let mut rest_smt = build_block_smt(rest, tail, &child_var_types, &child_ctx)?;
+            wrap_with_let_group(&mut rest_smt, &bindings);
+            return Ok(rest_smt);
+        }
         let val_smt = expr_to_smt(value, var_types, ctx)?;
         let empty_subs = HashMap::new();
         let val_ty = infer_expr_type(value, var_types, &empty_subs);
@@ -1678,6 +2099,7 @@ fn build_block_smt(
         let mut child_ctx = ctx.clone();
         let is_dec = ctx.is_decimal(value);
         child_ctx.local_decimals.insert(name.clone(), is_dec);
+        child_ctx.local_records.remove(name);
         if let Some(ref mut env) = child_ctx.type_env {
             if let Some(v_ty) = env.infer_type(value) {
                 env.insert(name.clone(), v_ty);
@@ -1871,19 +2293,31 @@ fn infer_expr_type(
     var_types: &HashMap<String, &'static str>,
     subs: &HashMap<String, Expr>,
 ) -> &'static str {
+    let mut visiting = Vec::new();
+    infer_expr_type_inner(expr, var_types, subs, &mut visiting)
+}
+
+fn infer_expr_type_inner<'a>(
+    expr: &'a Expr,
+    var_types: &HashMap<String, &'static str>,
+    subs: &'a HashMap<String, Expr>,
+    visiting: &mut Vec<&'a str>,
+) -> &'static str {
     match expr {
         Expr::Literal(Literal::Float(_)) => "Real",
         Expr::Literal(Literal::Int(_)) | Expr::Literal(Literal::Decimal(_)) => "Int",
         Expr::Literal(Literal::Bool(_)) => "Bool",
         Expr::Literal(Literal::String(_)) => "String",
         Expr::Ident(name) => {
-            if let Some(sub) = subs.get(name) {
-                infer_expr_type(sub, var_types, subs)
-            } else if let Some(ty) = var_types.get(name) {
-                ty
-            } else {
-                "Int"
+            if !visiting.contains(&name.as_str()) {
+                if let Some(sub) = subs.get(name) {
+                    visiting.push(name.as_str());
+                    let ty = infer_expr_type_inner(sub, var_types, subs, visiting);
+                    visiting.pop();
+                    return ty;
+                }
             }
+            var_types.get(name).copied().unwrap_or("Int")
         }
         Expr::FieldAccess { .. } => {
             if let Some(path) = expr_to_field_path(expr) {
@@ -1910,8 +2344,8 @@ fn infer_expr_type(
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
             | BinaryOperator::Modulo => {
-                let lt = infer_expr_type(left, var_types, subs);
-                let rt = infer_expr_type(right, var_types, subs);
+                let lt = infer_expr_type_inner(left, var_types, subs, visiting);
+                let rt = infer_expr_type_inner(right, var_types, subs, visiting);
                 if lt == "Real" || rt == "Real" {
                     "Real"
                 } else {
@@ -1921,25 +2355,25 @@ fn infer_expr_type(
         },
         Expr::UnaryOp { op, operand } => match op {
             UnaryOperator::Not => "Bool",
-            UnaryOperator::Negate => infer_expr_type(operand, var_types, subs),
+            UnaryOperator::Negate => infer_expr_type_inner(operand, var_types, subs, visiting),
         },
         Expr::Block { statements, tail } => {
             let mut local_var_types = var_types.clone();
             for stmt in statements {
                 if let Expr::Let { name, value } = stmt {
-                    let ty = infer_expr_type(value, &local_var_types, subs);
+                    let ty = infer_expr_type_inner(value, &local_var_types, subs, visiting);
                     local_var_types.insert(name.clone(), ty);
                 }
             }
             if let Some(t) = tail {
-                infer_expr_type(t, &local_var_types, subs)
+                infer_expr_type_inner(t, &local_var_types, subs, visiting)
             } else {
                 "Int"
             }
         }
         Expr::Match { arms, .. } => {
             if let Some(first_arm) = arms.first() {
-                infer_expr_type(&first_arm.body, var_types, subs)
+                infer_expr_type_inner(&first_arm.body, var_types, subs, visiting)
             } else {
                 "Int"
             }
@@ -2592,7 +3026,11 @@ fn collect_safety_obligations_recursive(
                     let mut arm_subs = subs.clone();
                     let mut arm_ctx = ctx.clone();
                     if let Pattern::Ident(ref id) = arm.pattern {
-                        arm_subs.remove(id);
+                        if is_record_expr(target, ctx) {
+                            arm_subs.insert(id.clone(), target_expanded.clone());
+                        } else {
+                            arm_subs.remove(id);
+                        }
                         let is_dec = ctx.is_decimal(target);
                         arm_ctx.local_decimals.insert(id.clone(), is_dec);
                         if let Some(ref mut env) = arm_ctx.type_env {
