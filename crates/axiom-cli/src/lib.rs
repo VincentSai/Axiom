@@ -783,18 +783,9 @@ fn verify(
     //    - Skipped -> HARD FAIL (contract declared but skipped = unverified false positive risk!)
     // 3. If function has NO contracts:
     //    - Skipped -> PASS (no contracts to prove)
-    let all_ok = reports.iter().all(|r| match r.status {
-        DiagnosticStatus::Proved | DiagnosticStatus::Tested => true,
-        DiagnosticStatus::Sampled => !strict,
-        DiagnosticStatus::Skipped => !r.has_contracts,
-        DiagnosticStatus::VacuousContract
-        | DiagnosticStatus::ContractViolation
-        | DiagnosticStatus::Unknown
-        | DiagnosticStatus::TypeError
-        | DiagnosticStatus::EffectViolation
-        | DiagnosticStatus::ParseError
-        | DiagnosticStatus::UnresolvedHole => false,
-    });
+    let all_ok = reports
+        .iter()
+        .all(|r| axiom_diagnostics::evaluate_verify_gate(strict, r.status, r.has_contracts));
 
     if json {
         let json_text = serde_json::to_string_pretty(&reports).map_err(CliError::Serialize)?;
@@ -1017,40 +1008,39 @@ fn verify_and_transpile_source(
 
     let has_contracted = module.functions.iter().any(has_effective_contracts);
 
-    if !unsafe_unverified && has_contracted {
+    if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, has_contracted, false) {
         let smt_results = axiom_smt::verify_module(&module);
         for f in &module.functions {
-            if has_effective_contracts(f) {
-                match smt_results.get(&f.name) {
-                    Some(axiom_smt::SmtResult::Proved { .. }) => {}
-                    other => {
-                        let reason = match other {
-                            Some(axiom_smt::SmtResult::CounterExample(ce)) => {
-                                format!("counter-example found: {ce:?}")
-                            }
-                            Some(axiom_smt::SmtResult::VacuousContract { reason }) => {
-                                format!("vacuous contract: {reason}")
-                            }
-                            Some(axiom_smt::SmtResult::Skipped(reason)) => {
-                                format!("verification skipped: {reason}")
-                            }
-                            Some(axiom_smt::SmtResult::Unknown(reason)) => {
-                                format!("solver unknown: {reason}")
-                            }
-                            Some(axiom_smt::SmtResult::Sampled { .. }) => {
-                                "only discretely sampled, not mathematically proved".into()
-                            }
-                            None => "no verification result".into(),
-                            _ => unreachable!(),
-                        };
-                        return Err(CliError::UnverifiedContracts {
-                            message: format!(
-                                "function `{}` has formal contracts that are NOT proved ({reason}). Pass `--unsafe-unverified` to override.",
-                                f.name
-                            ),
-                        });
+            let f_has_contracts = has_effective_contracts(f);
+            let smt_result = smt_results.get(&f.name);
+            let is_proved = matches!(smt_result, Some(axiom_smt::SmtResult::Proved { .. }));
+            if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, f_has_contracts, is_proved)
+            {
+                let reason = match smt_result {
+                    Some(axiom_smt::SmtResult::CounterExample(ce)) => {
+                        format!("counter-example found: {ce:?}")
                     }
-                }
+                    Some(axiom_smt::SmtResult::VacuousContract { reason }) => {
+                        format!("vacuous contract: {reason}")
+                    }
+                    Some(axiom_smt::SmtResult::Skipped(reason)) => {
+                        format!("verification skipped: {reason}")
+                    }
+                    Some(axiom_smt::SmtResult::Unknown(reason)) => {
+                        format!("solver unknown: {reason}")
+                    }
+                    Some(axiom_smt::SmtResult::Sampled { .. }) => {
+                        "only discretely sampled, not mathematically proved".into()
+                    }
+                    None => "no verification result".into(),
+                    _ => unreachable!(),
+                };
+                return Err(CliError::UnverifiedContracts {
+                    message: format!(
+                        "function `{}` has formal contracts that are NOT proved ({reason}). Pass `--unsafe-unverified` to override.",
+                        f.name
+                    ),
+                });
             }
         }
     }
