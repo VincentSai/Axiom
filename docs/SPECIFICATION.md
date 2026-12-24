@@ -146,7 +146,7 @@ fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
 
 ### 4.2 逐条证明义务反馈 (`ObligationReport`)
 验证器对每条独立形式化义务输出结构化 `ObligationReport`：
-- `id: String` — 义务标识（如 `"obl_0"`）
+- `id: String` — 义务标识，采用 `<fn>::<kind>` 格式（如 `"transfer::requires_wf"`、`"transfer::requires_sat"`、`"transfer::ensures_0"`、`"transfer::inv_Account_0"`、`"transfer::overflow_result"`）
 - `kind: ObligationKind` — `RequiresWellFormedness` | `PreconditionSatisfiability` | `DivByZero` | `Overflow` | `DecimalScale` | `EnsuresClause(usize)` | `TypeInvariant(String)`
 - `description: String` — 人类可读的义务说明
 - `outcome: ObligationOutcome` — `Proved` | `Failed { counter_example }` | `Unknown(String)` | `Skipped(String)`
@@ -184,25 +184,28 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
 ```
 
 ### 编译器生成的打洞任务描述协议 (JSON Schema)
+以第 4.1 节中引用 Record `invariant` 与 `ghost fn` 的 `transfer` 打洞任务为例：
+
 ```json
 {
   "$schema": "https://axiom-lang.org/schemas/hole-task.json",
-  "hole_id": "tax_calculator_logic",
-  "target_function": "calculate_tax",
+  "hole_id": "transfer_logic",
+  "target_function": "transfer",
   "parameters": [
-    { "name": "income", "type": "Decimal" },
-    { "name": "rate", "type": "Decimal" }
+    { "name": "from", "type": "Account" },
+    { "name": "to", "type": "Account" },
+    { "name": "amount", "type": "Decimal" }
   ],
-  "return_type": "Decimal",
+  "return_type": "TransferResult",
   "allowed_effects": [],
   "contracts": {
-    "requires": ["income >= 0.0", "rate >= 0.0 && rate <= 1.0"],
-    "ensures": ["result >= 0.0"]
+    "requires": ["amount > 0.0", "from.balance >= amount"],
+    "ensures": ["total_balance(result.from, result.to) == total_balance(from, to)"]
   },
   "type_invariants": [
     {
       "type_name": "Account",
-      "invariants": ["balance >= 0.0"]
+      "invariants": ["balance >= 0.0", "self.id >= 0"]
     }
   ],
   "ghost_helpers": [
@@ -214,7 +217,7 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
   ]
 }
 ```
-> 注：`type_invariants` 与 `ghost_helpers` 为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。当目标函数涉及带 `invariant` 的 Record 类型或契约引用了 `ghost fn` 时，提取器会自动将其内联至任务 JSON 供 Worker 参考。
+> 注：`type_invariants` 与 `ghost_helpers` 为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。当目标函数不涉及带 `invariant` 的 Record 或未在契约中引用 `ghost fn`（如上文 `calculate_tax`）时，这两个字段不会出现在序列化 JSON 中。
 
 ---
 
