@@ -628,9 +628,21 @@ fn record_field_sorts(
     sorts
 }
 
-fn wrap_with_let_bindings(smt: &mut String, let_bindings: &[(String, String)]) {
-    for (let_name, let_val) in let_bindings.iter().rev() {
-        *smt = format!("(let (({let_name} {let_val})) {smt})");
+fn wrap_with_let_group(smt: &mut String, bindings: &[(String, String)]) {
+    if bindings.is_empty() {
+        return;
+    }
+    let pairs = bindings
+        .iter()
+        .map(|(k, v)| format!("({k} {v})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    *smt = format!("(let ({pairs}) {smt})");
+}
+
+fn wrap_with_let_groups(smt: &mut String, groups: &[Vec<(String, String)>]) {
+    for group in groups.iter().rev() {
+        wrap_with_let_group(smt, group);
     }
 }
 
@@ -646,21 +658,20 @@ fn bind_local_record(
     name: &str,
     inferred_ty: Option<&Type>,
     rec_fields: Vec<(String, String)>,
-    id_ctx: &SmtContext,
     child_ctx: &mut SmtContext,
     child_var_types: &mut HashMap<String, &'static str>,
-    let_bindings: &mut Vec<(String, String)>,
-) {
-    let field_sorts = record_field_sorts(inferred_ty, &id_ctx.records);
-    let call_id = id_ctx.next_call_id();
+) -> Vec<(String, String)> {
+    let field_sorts = record_field_sorts(inferred_ty, &child_ctx.records);
+    let call_id = child_ctx.next_call_id();
     let mut seq = 0usize;
+    let mut bindings = Vec::with_capacity(rec_fields.len());
     let mut local_map = Vec::with_capacity(rec_fields.len());
     for (f_key, f_smt) in rec_fields {
         seq += 1;
-        let fresh = id_ctx.alloc_fresh_id(&format!("{name}_{f_key}"), call_id, seq);
+        let fresh = child_ctx.alloc_fresh_id(&format!("{name}_{f_key}"), call_id, seq);
         let sort = field_sorts.get(&f_key).copied().unwrap_or("Int");
         child_var_types.insert(fresh.clone(), sort);
-        let_bindings.push((fresh.clone(), f_smt));
+        bindings.push((fresh.clone(), f_smt));
         local_map.push((f_key, fresh));
     }
     child_ctx.local_records.insert(name.to_string(), local_map);
@@ -670,6 +681,7 @@ fn bind_local_record(
             env.insert(name.to_string(), v_ty.clone());
         }
     }
+    bindings
 }
 
 fn merge_record_ite_fields(
@@ -707,19 +719,16 @@ fn eval_record_match_arm(
             if let Some(ref mut env) = arm_ctx.type_env {
                 env.push_scope();
             }
-            let mut bindings = Vec::with_capacity(target_fields.len());
-            bind_local_record(
+            let bindings = bind_local_record(
                 id,
                 inferred_target_ty.as_ref(),
                 target_fields,
-                ctx,
                 &mut arm_ctx,
                 &mut arm_var_types,
-                &mut bindings,
             );
             let mut arm_fields = record_expr_to_field_smts(&arm.body, &arm_var_types, &arm_ctx)?;
             for (_, val_smt) in &mut arm_fields {
-                wrap_with_let_bindings(val_smt, &bindings);
+                wrap_with_let_group(val_smt, &bindings);
             }
             return Ok(arm_fields);
         }
@@ -843,7 +852,7 @@ fn record_expr_to_field_smts(
             Ok(fields)
         }
         Expr::Block { statements, tail } => {
-            let mut let_bindings: Vec<(String, String)> = Vec::new();
+            let mut let_groups: Vec<Vec<(String, String)>> = Vec::new();
             let mut child_ctx = ctx.clone();
             let mut child_var_types = var_types.clone();
             if let Some(ref mut env) = child_ctx.type_env {
@@ -855,15 +864,14 @@ fn record_expr_to_field_smts(
                     if is_record_expr(value, &child_ctx) {
                         let rec_fields =
                             record_expr_to_field_smts(value, &child_var_types, &child_ctx)?;
-                        bind_local_record(
+                        let group = bind_local_record(
                             name,
                             inferred_ty.as_ref(),
                             rec_fields,
-                            ctx,
                             &mut child_ctx,
                             &mut child_var_types,
-                            &mut let_bindings,
                         );
+                        let_groups.push(group);
                     } else {
                         let val_smt = expr_to_smt(value, &child_var_types, &child_ctx)?;
                         let empty_subs = HashMap::new();
@@ -877,7 +885,7 @@ fn record_expr_to_field_smts(
                                 env.insert(name.clone(), v_ty);
                             }
                         }
-                        let_bindings.push((name.clone(), val_smt));
+                        let_groups.push(vec![(name.clone(), val_smt)]);
                     }
                 }
             }
@@ -886,7 +894,7 @@ fn record_expr_to_field_smts(
             };
             let mut fields = record_expr_to_field_smts(tail_expr, &child_var_types, &child_ctx)?;
             for (_, val_smt) in &mut fields {
-                wrap_with_let_bindings(val_smt, &let_bindings);
+                wrap_with_let_groups(val_smt, &let_groups);
             }
             Ok(fields)
         }
@@ -2072,18 +2080,15 @@ fn build_block_smt(
             if let Some(ref mut env) = child_ctx.type_env {
                 env.push_scope();
             }
-            let mut bindings = Vec::with_capacity(rec_fields.len());
-            bind_local_record(
+            let bindings = bind_local_record(
                 name,
                 inferred_ty.as_ref(),
                 rec_fields,
-                ctx,
                 &mut child_ctx,
                 &mut child_var_types,
-                &mut bindings,
             );
             let mut rest_smt = build_block_smt(rest, tail, &child_var_types, &child_ctx)?;
-            wrap_with_let_bindings(&mut rest_smt, &bindings);
+            wrap_with_let_group(&mut rest_smt, &bindings);
             return Ok(rest_smt);
         }
         let val_smt = expr_to_smt(value, var_types, ctx)?;

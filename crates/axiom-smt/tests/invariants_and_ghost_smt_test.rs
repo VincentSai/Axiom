@@ -596,3 +596,82 @@ fn nested_match_and_local_record_in_arms_and_ident_pattern_prove_under_z3() {
         }
     }
 }
+
+#[test]
+fn record_let_shadowing_swap_avoids_symbol_collision_and_field_capture() {
+    let source = r#"
+        type Pair = {
+            a: Int,
+            b: Int,
+        }
+
+        fn swap_check_b(p: Pair) -> Int
+            ensures { result == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r.b
+        }
+
+        fn swap_check_a_and_b_record(p: Pair) -> Pair
+            ensures { result.a == p.b, result.b == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r
+        }
+
+        fn swap_nested_record(p: Pair) -> Pair
+            ensures { result.a == p.b, result.b == p.a }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            {
+                let r = Pair { a: r.b, b: r.a };
+                r
+            }
+        }
+
+        fn swap_check_b_wrong(p: Pair) -> Int
+            ensures { result == p.b }
+        {
+            let r = Pair { a: p.a, b: p.b };
+            let r = Pair { a: r.b, b: r.a };
+            r.b
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    if find_z3_executable().is_some() {
+        for name in [
+            "swap_check_b",
+            "swap_check_a_and_b_record",
+            "swap_nested_record",
+        ] {
+            let func = module
+                .functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("missing function `{name}`"));
+            let (res, obs) = verify_function_with_obligations(func, &module);
+            assert!(
+                matches!(res, SmtResult::Proved { .. }),
+                "expected `{name}` to be Proved under Z3, got: {res:?} (obs: {obs:?})"
+            );
+            assert!(
+                obs.iter().all(|ob| ob.outcome == ObligationOutcome::Proved),
+                "expected all obligations for `{name}` to be Proved: {obs:?}"
+            );
+        }
+
+        let wrong_fn = module
+            .functions
+            .iter()
+            .find(|f| f.name == "swap_check_b_wrong")
+            .unwrap();
+        let (wrong_res, _) = verify_function_with_obligations(wrong_fn, &module);
+        assert!(
+            matches!(wrong_res, SmtResult::CounterExample(_)),
+            "expected swap_check_b_wrong to fail with CounterExample, got: {wrong_res:?}"
+        );
+    }
+}
