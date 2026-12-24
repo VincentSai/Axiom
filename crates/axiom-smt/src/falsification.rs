@@ -163,7 +163,7 @@ fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
 fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
     let original_rendered = format_expr_compact(&func.body);
     let mut seen = HashSet::new();
-    seen.insert(original_rendered);
+    seen.insert(original_rendered.clone());
 
     let mut out = Vec::new();
     let mut push = |mutation: String, body: Expr| -> bool {
@@ -177,8 +177,8 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
         out.len() < MAX_MUTANTS
     };
 
-    // 1. Top-level constant zero / false replacement
-    match func.return_type {
+    // 1. Top-level constant zero / false / unit-enum replacement
+    match &func.return_type {
         Type::Int => {
             push(
                 "constant zero replacement".into(),
@@ -196,6 +196,38 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
                 "constant false replacement".into(),
                 Expr::Literal(Literal::Bool(false)),
             );
+        }
+        Type::Custom(enum_name) => {
+            if let Some(variants) = module.types.iter().find_map(|def| match def {
+                TypeDef::Enum { name, variants } if name == enum_name => Some(variants),
+                _ => None,
+            }) {
+                // Seed up to 2 top-level unit-variant replacements so weak whole-body contracts are caught
+                // while leaving mutant budget for per-arm structural mutations.
+                let mut added = 0usize;
+                for v in variants {
+                    if !v.fields.is_empty() {
+                        continue;
+                    }
+                    let candidate = Expr::FieldAccess {
+                        target: Box::new(Expr::Ident(enum_name.clone())),
+                        field: v.name.clone(),
+                    };
+                    if format_expr_compact(&candidate) == original_rendered {
+                        continue;
+                    }
+                    if !push(
+                        format!("constant enum replacement -> {enum_name}.{}", v.name),
+                        candidate,
+                    ) {
+                        break;
+                    }
+                    added += 1;
+                    if added >= 2 {
+                        break;
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -572,6 +604,36 @@ fn collect_structural_mutants(
                 });
             }
         }
+        Expr::FieldAccess { target, field } => {
+            if let Expr::Ident(enum_name) = target.as_ref() {
+                if env.lookup(enum_name).is_none() {
+                    if let Some(variants) = env.module().types.iter().find_map(|def| match def {
+                        TypeDef::Enum { name, variants } if name == enum_name => Some(variants),
+                        _ => None,
+                    }) {
+                        let is_unit_variant = variants
+                            .iter()
+                            .any(|v| v.name == *field && v.fields.is_empty());
+                        if is_unit_variant {
+                            for alt in variants {
+                                if alt.name != *field && alt.fields.is_empty() {
+                                    emit(
+                                        format!(
+                                            "enum variant {enum_name}.{field} -> {enum_name}.{}",
+                                            alt.name
+                                        ),
+                                        Expr::FieldAccess {
+                                            target: Box::new(Expr::Ident(enum_name.clone())),
+                                            field: alt.name.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -667,6 +729,31 @@ fn emit_value_mutants(
                     operand: Box::new(expr.clone()),
                 },
             );
+        }
+        Some(Type::Custom(enum_name)) if is_ident_or_field => {
+            let is_unit_enum_literal = matches!(
+                expr,
+                Expr::FieldAccess { target, .. }
+                    if matches!(target.as_ref(), Expr::Ident(id) if id == &enum_name && env.lookup(id).is_none())
+            );
+            if !is_unit_enum_literal {
+                if let Some(variants) = env.module().types.iter().find_map(|def| match def {
+                    TypeDef::Enum { name, variants } if name == &enum_name => Some(variants),
+                    _ => None,
+                }) {
+                    for alt in variants {
+                        if alt.fields.is_empty() {
+                            emit(
+                                format!("{label_prefix} -> {enum_name}.{}", alt.name),
+                                Expr::FieldAccess {
+                                    target: Box::new(Expr::Ident(enum_name.clone())),
+                                    field: alt.name.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -784,10 +871,59 @@ fn format_expr_compact(expr: &Expr) -> String {
                 .join(", ")
         ),
         Expr::Match { target, arms } => format!(
-            "match {} {{ {} arm(s) }}",
+            "match {} {{ {} }}",
             format_expr_compact(target),
-            arms.len()
+            arms.iter()
+                .map(|arm| format!(
+                    "{} => {}",
+                    format_pattern_compact(&arm.pattern),
+                    format_expr_compact(&arm.body)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Expr::Raw(src) => src.clone(),
+    }
+}
+
+fn format_pattern_compact(pattern: &axiom_ast::Pattern) -> String {
+    match pattern {
+        axiom_ast::Pattern::Wildcard => "_".into(),
+        axiom_ast::Pattern::Ident(name) => name.clone(),
+        axiom_ast::Pattern::Literal(lit) => match lit {
+            Literal::Int(n) => n.to_string(),
+            Literal::Float(f) if f.fract() == 0.0 => format!("{f:.1}"),
+            Literal::Float(f) => f.to_string(),
+            Literal::Decimal(micros) => {
+                let whole = micros / DECIMAL_SCALE;
+                let frac = (micros % DECIMAL_SCALE).abs();
+                format!("{whole}.{frac:06}d")
+            }
+            Literal::Bool(b) => b.to_string(),
+            Literal::String(s) => format!("{s:?}"),
+            Literal::Unit => "()".into(),
+        },
+        axiom_ast::Pattern::Variant {
+            enum_name,
+            variant_name,
+            fields,
+        } => {
+            let head = match enum_name {
+                Some(en) => format!("{en}.{variant_name}"),
+                None => variant_name.clone(),
+            };
+            if fields.is_empty() {
+                head
+            } else {
+                format!(
+                    "{head}({})",
+                    fields
+                        .iter()
+                        .map(format_pattern_compact)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
     }
 }

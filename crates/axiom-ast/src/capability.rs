@@ -59,6 +59,14 @@ impl ModuleCapabilityMap {
     pub fn from_module(module: &Module) -> Self {
         let known_functions: HashSet<String> =
             module.functions.iter().map(|f| f.name.clone()).collect();
+        let known_enums: HashMap<&str, &Vec<crate::VariantDef>> = module
+            .types
+            .iter()
+            .filter_map(|ty_def| match ty_def {
+                crate::TypeDef::Enum { name, variants } => Some((name.as_str(), variants)),
+                _ => None,
+            })
+            .collect();
 
         // 1. 本地特征扫描
         let mut local_summaries = HashMap::new();
@@ -69,11 +77,27 @@ impl ModuleCapabilityMap {
             // 检查直接调用
             let mut extract_calls = |expr: &Expr| {
                 crate::visit_expr(expr, &mut |e| {
-                    if let Expr::Call { callee, .. } = e {
+                    if let Expr::Call { callee, args } = e {
                         if let Expr::Ident(ref name) = **callee {
                             if known_functions.contains(name) {
                                 direct_callees.insert(name.clone());
                             } else {
+                                has_unknown_callees = true;
+                            }
+                        } else if let Expr::FieldAccess { target, field } = callee.as_ref() {
+                            let is_enum_ctor = matches!(
+                                target.as_ref(),
+                                Expr::Ident(ref enum_name)
+                                    if !func.params.iter().any(|p| p.name == *enum_name)
+                                        && known_enums.get(enum_name.as_str()).is_some_and(
+                                            |variants| {
+                                                variants.iter().any(|v| {
+                                                    &v.name == field && v.fields.len() == args.len()
+                                                })
+                                            }
+                                        )
+                            );
+                            if !is_enum_ctor {
                                 has_unknown_callees = true;
                             }
                         } else {
