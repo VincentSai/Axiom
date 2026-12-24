@@ -1,4 +1,7 @@
-use axiom_hole_extractor::{extract_holes_from_source, Contracts, HoleParameter, HoleTask};
+use axiom_hole_extractor::{
+    extract_holes_from_source, Contracts, GhostHelperContext, HoleParameter, HoleTask,
+    TypeInvariantContext,
+};
 
 #[test]
 fn extracts_single_hole_as_structured_task_and_json() {
@@ -21,6 +24,8 @@ fn extracts_single_hole_as_structured_task_and_json() {
             requires: vec![],
             ensures: vec![],
         },
+        type_invariants: vec![],
+        ghost_helpers: vec![],
     };
 
     assert_eq!(tasks, vec![expected.clone()]);
@@ -107,5 +112,141 @@ fn extracts_parameters_contracts_and_allowed_effects() {
             requires: vec!["income >= 0.0".into(), "rate >= 0.0 && rate <= 1.0".into(),],
             ensures: vec!["result >= 0.0".into()],
         }
+    );
+    let json: serde_json::Value = serde_json::from_str(&task.to_json()).expect("valid json");
+    assert!(json.get("type_invariants").is_none());
+    assert!(json.get("ghost_helpers").is_none());
+}
+
+#[test]
+fn extracts_record_invariants_including_generic_containers_and_deduplicates() {
+    let tasks = extract_holes_from_source(
+        r#"
+            type Account = {
+                id: Int,
+                balance: Decimal,
+            } invariant {
+                balance >= 0.0,
+            }
+
+            type Limit = {
+                max_amount: Decimal,
+            } invariant {
+                self.max_amount > 0.0,
+            }
+
+            type Unconstrained = {
+                tag: String,
+            }
+
+            fn transfer(from: Account, to: Account, note: Unconstrained) -> Result<Account, Limit> {
+                ?transfer_impl
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        task.type_invariants,
+        vec![
+            TypeInvariantContext {
+                type_name: "Account".into(),
+                invariants: vec!["balance >= 0.0".into()],
+            },
+            TypeInvariantContext {
+                type_name: "Limit".into(),
+                invariants: vec!["self.max_amount > 0.0".into()],
+            },
+        ]
+    );
+    assert!(task.ghost_helpers.is_empty());
+
+    let json: serde_json::Value = serde_json::from_str(&task.to_json()).expect("valid json");
+    assert!(json.get("type_invariants").is_some());
+    assert!(json.get("ghost_helpers").is_none());
+}
+
+#[test]
+fn extracts_transitive_ghost_helpers_from_contracts_and_invariants() {
+    let tasks = extract_holes_from_source(
+        r#"
+            ghost fn leaf_ok(x: Int) -> Bool {
+                x >= 0
+            }
+
+            ghost fn inv_ok(v: Int) -> Bool {
+                leaf_ok(v)
+            }
+
+            ghost fn unused_ghost(z: Int) -> Bool {
+                z == 0
+            }
+
+            ghost fn req_base(a: Int) -> Int {
+                a + 1
+            }
+
+            ghost fn ens_helper(a: Int, b: Int) -> Int {
+                req_base(a) + b
+            }
+
+            type Wallet = {
+                funds: Int,
+            } invariant {
+                inv_ok(funds),
+            }
+
+            fn adjust(w: Wallet, delta: Int) -> Wallet
+                requires { req_base(delta) > 0 }
+                ensures { result.funds == ens_helper(w.funds, delta) - 1 }
+            {
+                ?adjust_impl
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        task.type_invariants,
+        vec![TypeInvariantContext {
+            type_name: "Wallet".into(),
+            invariants: vec!["inv_ok(funds)".into()],
+        }]
+    );
+    assert_eq!(
+        task.ghost_helpers,
+        vec![
+            GhostHelperContext {
+                name: "req_base".into(),
+                signature: "ghost fn req_base(a: Int) -> Int".into(),
+                body: "a + 1".into(),
+            },
+            GhostHelperContext {
+                name: "ens_helper".into(),
+                signature: "ghost fn ens_helper(a: Int, b: Int) -> Int".into(),
+                body: "req_base(a) + b".into(),
+            },
+            GhostHelperContext {
+                name: "inv_ok".into(),
+                signature: "ghost fn inv_ok(v: Int) -> Bool".into(),
+                body: "leaf_ok(v)".into(),
+            },
+            GhostHelperContext {
+                name: "leaf_ok".into(),
+                signature: "ghost fn leaf_ok(x: Int) -> Bool".into(),
+                body: "x >= 0".into(),
+            },
+        ]
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&task.to_json()).expect("valid json");
+    assert_eq!(
+        json["ghost_helpers"].as_array().map(Vec::len),
+        Some(4),
+        "unused_ghost must not be included and req_base must be deduplicated"
     );
 }

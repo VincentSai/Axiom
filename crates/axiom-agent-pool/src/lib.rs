@@ -12,8 +12,8 @@ use axiom_db::{
 use axiom_hole_extractor::extract_holes;
 pub use axiom_hole_extractor::HoleTask;
 use axiom_parser::{parse_expr, parse_module, ParseError};
-use axiom_smt::verify_function_in_module;
-pub use axiom_smt::SmtResult;
+use axiom_smt::verify_function_with_obligations;
+pub use axiom_smt::{ObligationOutcome, ObligationReport, SmtResult};
 use serde::{Deserialize, Serialize};
 
 use axiom_ast::merge::{merge_modules_3way, AstConflictReport};
@@ -51,6 +51,7 @@ pub struct SubmitOutcome {
     pub cas_events: Vec<CasEvent>,
     pub upgraded_to_verified: bool,
     pub conflict_report: Option<AstConflictReport>,
+    pub failed_obligations: Vec<ObligationReport>,
 }
 
 /// Serializable Data Transfer Object for SubmitOutcome, decoupling clients/CLI from internal domain types.
@@ -67,6 +68,8 @@ pub struct SubmitOutcomeDto {
     pub counter_example: Option<String>,
     pub reason: Option<String>,
     pub conflict_report: Option<AstConflictReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_obligations: Vec<ObligationReport>,
 }
 
 impl SubmitOutcome {
@@ -146,6 +149,7 @@ impl SubmitOutcome {
             counter_example,
             reason,
             conflict_report: self.conflict_report.clone(),
+            failed_obligations: self.failed_obligations.clone(),
         }
     }
 }
@@ -809,8 +813,10 @@ impl AgentTaskPool {
             timestamp: now,
         };
 
-        // 1. 预先单点验证，支持向 Worker 报告反例以进行自愈
-        let precheck_result = verify_candidate_precheck(&candidate_module, &affected_functions);
+        // 1. 预先单点验证，支持向 Worker 报告反例与失败义务以进行自愈
+        let (precheck_result, precheck_obligations) =
+            verify_candidate_precheck_with_obligations(&candidate_module, &affected_functions);
+        let precheck_failed_obligations = extract_failed_obligations(&precheck_obligations);
         match &precheck_result {
             SmtResult::CounterExample(_)
             | SmtResult::VacuousContract { .. }
@@ -820,17 +826,21 @@ impl AgentTaskPool {
                     cas_events: Vec::new(),
                     upgraded_to_verified: false,
                     conflict_report: None,
+                    failed_obligations: precheck_failed_obligations,
                 });
             }
             SmtResult::Skipped(_) => {
                 let func = &candidate_module.functions[affected_functions[0]];
-                if func.ensures.is_empty() && self.policy == PoolVerificationPolicy::Permissive {
+                if !has_effective_postconditions(func, &candidate_module)
+                    && self.policy == PoolVerificationPolicy::Permissive
+                {
                     self.persist_and_apply_draft(hole_id, solution, solution_source, agent_id)?;
                     return Ok(SubmitOutcome {
                         smt_result: precheck_result,
                         cas_events: Vec::new(),
                         upgraded_to_verified: false,
                         conflict_report: None,
+                        failed_obligations: precheck_failed_obligations,
                     });
                 }
                 return Ok(SubmitOutcome {
@@ -838,6 +848,7 @@ impl AgentTaskPool {
                     cas_events: Vec::new(),
                     upgraded_to_verified: false,
                     conflict_report: None,
+                    failed_obligations: precheck_failed_obligations,
                 });
             }
             SmtResult::Sampled { points_checked: _ } => {
@@ -848,6 +859,7 @@ impl AgentTaskPool {
                         cas_events: Vec::new(),
                         upgraded_to_verified: false,
                         conflict_report: None,
+                        failed_obligations: precheck_failed_obligations,
                     });
                 } else {
                     return Ok(SubmitOutcome {
@@ -855,6 +867,7 @@ impl AgentTaskPool {
                         cas_events: Vec::new(),
                         upgraded_to_verified: false,
                         conflict_report: None,
+                        failed_obligations: precheck_failed_obligations,
                     });
                 }
             }
@@ -877,6 +890,8 @@ impl AgentTaskPool {
                 .iter()
                 .map(|f| format!("{}: {}", f.function_name, f.reason))
                 .collect();
+            let cascade_failed_obligations =
+                collect_cascade_failed_obligations(&candidate_module, &failed_funcs);
             cas_events.push(CasEvent::CascadeVerificationFailed {
                 failed_functions: failed_funcs,
                 reasons: failure_reasons,
@@ -901,6 +916,7 @@ impl AgentTaskPool {
                 cas_events,
                 upgraded_to_verified: false,
                 conflict_report: None,
+                failed_obligations: cascade_failed_obligations,
             });
         }
 
@@ -922,6 +938,7 @@ impl AgentTaskPool {
                     cas_events,
                     upgraded_to_verified: was_provisional,
                     conflict_report: None,
+                    failed_obligations: Vec::new(),
                 })
             }
             Err(CasError::StaleRoot { current, expected }) => {
@@ -975,6 +992,7 @@ impl AgentTaskPool {
                             cas_events,
                             upgraded_to_verified: false,
                             conflict_report: Some(conflict_report),
+                            failed_obligations: Vec::new(),
                         });
                     }
                 };
@@ -1003,6 +1021,8 @@ impl AgentTaskPool {
                         .iter()
                         .map(|f| format!("{}: {}", f.function_name, f.reason))
                         .collect();
+                    let cascade_failed_obligations =
+                        collect_cascade_failed_obligations(&rebased_module, &failed_funcs);
                     cas_events.push(CasEvent::CascadeVerificationFailed {
                         failed_functions: failed_funcs,
                         reasons: failure_reasons,
@@ -1027,6 +1047,7 @@ impl AgentTaskPool {
                         cas_events,
                         upgraded_to_verified: false,
                         conflict_report: None,
+                        failed_obligations: cascade_failed_obligations,
                     });
                 }
 
@@ -1074,6 +1095,7 @@ impl AgentTaskPool {
                     cas_events,
                     upgraded_to_verified: was_provisional,
                     conflict_report: None,
+                    failed_obligations: Vec::new(),
                 })
             }
             Err(other) => Err(PoolError::CasFailure(other.to_string())),
@@ -1107,13 +1129,13 @@ impl AgentTaskPool {
             .verified_module
             .functions
             .iter()
-            .filter(|f| f.has_contracts())
+            .filter(|f| has_effective_contracts(f, &self.verified_module))
             .collect();
         if contracted_functions.is_empty() {
             return true;
         }
         contracted_functions.into_iter().all(|func| {
-            let res = verify_function_in_module(func, &self.verified_module);
+            let (res, _) = verify_function_with_obligations(func, &self.verified_module);
             res.is_proved()
         })
     }
@@ -1161,12 +1183,24 @@ impl AgentTaskPool {
 
         // [Ticket 17 / Review Spec 2]: 唯一发布强门禁：全模块契约覆盖校验
         for func in &self.verified_module.functions {
-            if func.has_contracts() {
-                let res = verify_function_in_module(func, &self.verified_module);
+            if has_effective_contracts(func, &self.verified_module) {
+                let (res, obligations) =
+                    verify_function_with_obligations(func, &self.verified_module);
                 if !res.is_proved() {
+                    let failed = extract_failed_obligations(&obligations);
+                    let reason = if failed.is_empty() {
+                        format!("{res:?}")
+                    } else {
+                        let details = failed
+                            .iter()
+                            .map(|ob| format!("{} ({:?})", ob.id, ob.kind))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("{res:?}; failed obligations: {details}")
+                    };
                     return Err(PoolError::ModuleVerificationFailed {
                         function_name: func.name.clone(),
-                        reason: format!("{res:?}"),
+                        reason,
                     });
                 }
             }
@@ -1182,33 +1216,97 @@ impl AgentTaskPool {
     }
 }
 
-/// 预检给定模块中被填洞替换影响的所有函数的 SMT 证明结果
-pub fn verify_candidate_precheck(module: &Module, affected_functions: &[usize]) -> SmtResult {
+fn is_uncontracted_ghost_helper(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
+    func.is_ghost
+        && func.ensures.is_empty()
+        && module
+            .expand_record_invariants_for_var("result", &func.return_type)
+            .is_empty()
+}
+
+fn has_effective_postconditions(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
+    !func.ensures.is_empty()
+        || !module
+            .expand_record_invariants_for_var("result", &func.return_type)
+            .is_empty()
+}
+
+fn has_effective_contracts(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
+    if is_uncontracted_ghost_helper(func, module) {
+        return false;
+    }
+    func.has_contracts()
+        || !module
+            .expand_record_invariants_for_var("result", &func.return_type)
+            .is_empty()
+}
+
+fn extract_failed_obligations(obligations: &[ObligationReport]) -> Vec<ObligationReport> {
+    obligations
+        .iter()
+        .filter(|ob| {
+            matches!(
+                ob.outcome,
+                ObligationOutcome::Failed { .. } | ObligationOutcome::Unknown(_)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn collect_cascade_failed_obligations(
+    module: &Module,
+    failed_functions: &[String],
+) -> Vec<ObligationReport> {
+    let mut failed_obligations = Vec::new();
+    for func_name in failed_functions {
+        if let Some(func) = module.functions.iter().find(|f| &f.name == func_name) {
+            let (_, obligations) = verify_function_with_obligations(func, module);
+            failed_obligations.extend(extract_failed_obligations(&obligations));
+        }
+    }
+    failed_obligations
+}
+
+/// 预检给定模块中被填洞替换影响的所有函数的 SMT 证明结果及义务明细
+pub fn verify_candidate_precheck_with_obligations(
+    module: &Module,
+    affected_functions: &[usize],
+) -> (SmtResult, Vec<ObligationReport>) {
     let mut final_result = SmtResult::Sampled { points_checked: 0 };
+    let mut final_obligations = Vec::new();
     for &function_index in affected_functions {
         let func = &module.functions[function_index];
-        let result = verify_function_in_module(func, module);
+        let (result, obligations) = verify_function_with_obligations(func, module);
         match &result {
             SmtResult::CounterExample { .. }
             | SmtResult::VacuousContract { .. }
             | SmtResult::Unknown(_) => {
-                return result;
+                return (result, obligations);
             }
             SmtResult::Skipped(_) => {
-                if !func.ensures.is_empty() {
-                    return result;
+                if has_effective_postconditions(func, module) {
+                    return (result, obligations);
                 }
                 final_result = result;
+                final_obligations = obligations;
             }
             SmtResult::Sampled { .. } => {
                 final_result = result;
+                final_obligations = obligations;
             }
             SmtResult::Proved { .. } => {
                 final_result = result;
+                final_obligations = obligations;
             }
         }
     }
-    final_result
+    (final_result, final_obligations)
+}
+
+/// 预检给定模块中被填洞替换影响的所有函数的 SMT 证明结果
+pub fn verify_candidate_precheck(module: &Module, affected_functions: &[usize]) -> SmtResult {
+    verify_candidate_precheck_with_obligations(module, affected_functions).0
 }
 
 /// Errors that prevent a worker submission or final module assembly.

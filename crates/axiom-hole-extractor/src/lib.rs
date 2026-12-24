@@ -1,7 +1,9 @@
 //! Extraction of structured implementation tasks from Axiom holes.
 
+use std::collections::{HashSet, VecDeque};
+
 use axiom_ast::{
-    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, UnaryOperator,
+    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
 };
 use axiom_parser::{parse_module, ParseError};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,19 @@ pub struct Contracts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeInvariantContext {
+    pub type_name: String,
+    pub invariants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GhostHelperContext {
+    pub name: String,
+    pub signature: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoleTask {
     #[serde(rename = "$schema")]
     pub schema: String,
@@ -30,6 +45,10 @@ pub struct HoleTask {
     pub return_type: String,
     pub allowed_effects: Vec<String>,
     pub contracts: Contracts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_invariants: Vec<TypeInvariantContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ghost_helpers: Vec<GhostHelperContext>,
 }
 
 impl HoleTask {
@@ -51,7 +70,7 @@ pub fn extract_holes(module: &Module) -> Vec<HoleTask> {
             collect_hole_ids(&function.body, &mut hole_ids);
             hole_ids
                 .into_iter()
-                .map(|hole_id| build_task(function, hole_id))
+                .map(|hole_id| build_task(module, function, hole_id))
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -61,7 +80,9 @@ pub fn extract_holes_from_source(source: &str) -> Result<Vec<HoleTask>, ParseErr
     parse_module(source).map(|module| extract_holes(&module))
 }
 
-fn build_task(function: &FunctionDecl, hole_id: &str) -> HoleTask {
+fn build_task(module: &Module, function: &FunctionDecl, hole_id: &str) -> HoleTask {
+    let (type_invariants, invariant_exprs) = collect_type_invariants(module, function);
+    let ghost_helpers = collect_ghost_helpers(module, function, &invariant_exprs);
     HoleTask {
         schema: HOLE_TASK_SCHEMA.into(),
         hole_id: hole_id.into(),
@@ -80,7 +101,153 @@ fn build_task(function: &FunctionDecl, hole_id: &str) -> HoleTask {
             requires: function.requires.iter().map(format_expr).collect(),
             ensures: function.ensures.iter().map(format_expr).collect(),
         },
+        type_invariants,
+        ghost_helpers,
     }
+}
+
+fn collect_referenced_type_names(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let Type::Custom(raw) = ty else {
+        return;
+    };
+    let mut chars = raw.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if next_ch.is_ascii_alphanumeric() || next_ch == '_' {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let ident = &raw[start..end];
+            if seen.insert(ident.to_string()) {
+                out.push(ident.to_string());
+            }
+        }
+    }
+}
+
+fn collect_type_invariants<'a>(
+    module: &'a Module,
+    function: &FunctionDecl,
+) -> (Vec<TypeInvariantContext>, Vec<&'a Expr>) {
+    let mut seen = HashSet::new();
+    let mut referenced_names = Vec::new();
+    for param in &function.params {
+        collect_referenced_type_names(&param.ty, &mut seen, &mut referenced_names);
+    }
+    collect_referenced_type_names(&function.return_type, &mut seen, &mut referenced_names);
+
+    let mut contexts = Vec::new();
+    let mut invariant_exprs = Vec::new();
+    for type_name in referenced_names {
+        if let Some((name, invariants)) = module.types.iter().find_map(|def| match def {
+            TypeDef::Record {
+                name, invariants, ..
+            } if name == &type_name && !invariants.is_empty() => Some((name, invariants)),
+            _ => None,
+        }) {
+            contexts.push(TypeInvariantContext {
+                type_name: name.clone(),
+                invariants: invariants.iter().map(format_expr).collect(),
+            });
+            invariant_exprs.extend(invariants.iter());
+        }
+    }
+    (contexts, invariant_exprs)
+}
+
+fn collect_called_ident_names(expr: &Expr, out: &mut Vec<String>) {
+    axiom_ast::visit_expr(expr, &mut |e| {
+        if let Expr::Call { callee, .. } = e {
+            if let Expr::Ident(name) = callee.as_ref() {
+                out.push(name.clone());
+            }
+        }
+    });
+}
+
+fn format_ghost_signature(function: &FunctionDecl) -> String {
+    let params = function
+        .params
+        .iter()
+        .map(|parameter| format!("{}: {}", parameter.name, format_type(&parameter.ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "ghost fn {}({}) -> {}",
+        function.name,
+        params,
+        format_type(&function.return_type)
+    )
+}
+
+fn enqueue_ghost_helpers<'a>(
+    module: &'a Module,
+    expr: &Expr,
+    visited: &mut HashSet<String>,
+    queue: &mut VecDeque<&'a FunctionDecl>,
+    helpers: &mut Vec<GhostHelperContext>,
+) {
+    let mut called_names = Vec::new();
+    collect_called_ident_names(expr, &mut called_names);
+    for callee_name in called_names {
+        if let Some(ghost_fn) = module
+            .functions
+            .iter()
+            .find(|f| f.is_ghost && f.name == callee_name)
+        {
+            if visited.insert(ghost_fn.name.clone()) {
+                helpers.push(GhostHelperContext {
+                    name: ghost_fn.name.clone(),
+                    signature: format_ghost_signature(ghost_fn),
+                    body: format_expr(&ghost_fn.body),
+                });
+                queue.push_back(ghost_fn);
+            }
+        }
+    }
+}
+
+fn collect_ghost_helpers(
+    module: &Module,
+    function: &FunctionDecl,
+    invariant_exprs: &[&Expr],
+) -> Vec<GhostHelperContext> {
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<&FunctionDecl> = VecDeque::new();
+    let mut helpers = Vec::new();
+
+    for req in &function.requires {
+        enqueue_ghost_helpers(module, req, &mut visited, &mut queue, &mut helpers);
+    }
+    for ens in &function.ensures {
+        enqueue_ghost_helpers(module, ens, &mut visited, &mut queue, &mut helpers);
+    }
+    for inv in invariant_exprs {
+        enqueue_ghost_helpers(module, inv, &mut visited, &mut queue, &mut helpers);
+    }
+
+    while let Some(ghost_fn) = queue.pop_front() {
+        for req in &ghost_fn.requires {
+            enqueue_ghost_helpers(module, req, &mut visited, &mut queue, &mut helpers);
+        }
+        for ens in &ghost_fn.ensures {
+            enqueue_ghost_helpers(module, ens, &mut visited, &mut queue, &mut helpers);
+        }
+        enqueue_ghost_helpers(
+            module,
+            &ghost_fn.body,
+            &mut visited,
+            &mut queue,
+            &mut helpers,
+        );
+    }
+
+    helpers
 }
 
 fn collect_hole_ids<'a>(expression: &'a Expr, hole_ids: &mut Vec<&'a str>) {
