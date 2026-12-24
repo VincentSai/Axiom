@@ -17,7 +17,7 @@ fn transpiles_primitive_function_signatures_and_expressions() {
     assert!(rust.contains(
         "pub fn compute(count: i64, ratio: f64, amount: Decimal, enabled: bool, label: String) -> ()"
     ));
-    assert!(rust.contains("let total = (count + 1);"));
+    assert!(rust.contains("let total = count + 1;"));
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn transpiles_record_construction_update_and_match() {
     assert!(rust.contains("Point { x: p.x, y: p.y }"));
     assert!(rust.contains("Point { x: 3.0, ..copy }"));
     assert!(rust.contains("match shape"));
-    assert!(rust.contains("Shape::Circle(radius) => (radius * radius),"));
+    assert!(rust.contains("Shape::Circle(radius) => radius * radius,"));
     assert!(rust.contains("Shape::Origin => 0.0,"));
 }
 
@@ -201,9 +201,9 @@ fn transpiles_decimal_fixed_point_exact_arithmetic() {
 
     assert!(rust.contains("pub type Decimal = i64;"));
     assert!(rust.contains("pub fn add_exact(a: Decimal, b: Decimal) -> Decimal"));
-    assert!(rust.contains("(a > 0_i64)"));
-    assert!(rust.contains("(b > 0_i64)"));
-    assert!(rust.contains("(a + b)"));
+    assert!(rust.contains("a > 0_i64"));
+    assert!(rust.contains("b > 0_i64"));
+    assert!(rust.contains("a + b"));
 }
 
 #[test]
@@ -221,11 +221,7 @@ fn transpiles_implication_contract_to_rust_disjunction() {
     )
     .expect("Implication contract should transpile");
 
-    assert!(
-        rust.contains("(!((discount_pct == 0)) || ((result == price)))")
-            || rust.contains("(!((discount_pct == 0)) || (result == price))")
-            || rust.contains("||")
-    );
+    assert!(rust.contains("!(discount_pct == 0) || result == price"));
     assert!(!rust.contains("=>"));
 }
 
@@ -335,5 +331,132 @@ fn transpiler_erases_ghost_functions_and_preserves_runtime_code() {
     assert!(
         !rust.contains("total_balance"),
         "ghost fn must be completely erased from transpiled Rust:\n{rust}"
+    );
+}
+
+#[test]
+fn transpiled_rust_preserves_precedence_uses_shorthand_and_compiles_warning_free() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        type Action = | Deposit(amount: Decimal) | Reset
+
+        fn make_account(id: Int, balance: Decimal) -> Account
+            requires { id > 0, balance >= 0.0d }
+        {
+            Account { id: id, balance: balance }
+        }
+
+        fn apply_action(acc: Account, action: Action, fee: Decimal) -> Decimal
+            requires { fee >= 0.0d }
+            ensures { result >= 0.0d || fee > 0.0d }
+        {
+            match action {
+                Action.Deposit(amount) => {
+                    let net = amount - fee;
+                    let scaled = (net + 1.0d) * 2.0d;
+                    scaled
+                },
+                Action.Reset => acc.balance,
+            }
+        }
+
+        fn precedence_and_unary(a: Int, b: Int, c: Int, flag: Bool) -> Int
+            requires { a >= -100, a <= 100, b >= -100, b <= 100, c >= -100, c <= 100 }
+        {
+            let diff_right = a - (b - c);
+            let grouped = (a + b) * c;
+            let neg_sum = -(a + b);
+            let logic = flag && (a > 0 || b > 0);
+            let not_both = !(a > 0 && b > 0);
+            let cmp = match logic {
+                true => match not_both {
+                    true => diff_right + grouped,
+                    false => neg_sum,
+                },
+                false => -a,
+            };
+            cmp
+        }
+    "#;
+
+    let rust = transpile_source_to_rust(source).expect("module should transpile");
+
+    // Shorthand field init avoids clippy::redundant_field_names
+    assert!(
+        rust.contains("Account { id, balance }"),
+        "expected shorthand RecordInit `Account {{ id, balance }}`, got:\n{rust}"
+    );
+    // Clean precedence without redundant outer parens
+    assert!(
+        rust.contains("let net = amount - fee;"),
+        "expected no redundant outer parens in let:\n{rust}"
+    );
+    assert!(
+        rust.contains("let diff_right = a - (b - c);"),
+        "expected right-assoc subtraction parens preserved:\n{rust}"
+    );
+    assert!(
+        rust.contains("let grouped = (a + b) * c;"),
+        "expected additive-under-multiplicative parens preserved:\n{rust}"
+    );
+    assert!(
+        rust.contains("let neg_sum = -(a + b);"),
+        "expected negated-sum parens preserved:\n{rust}"
+    );
+    assert!(
+        rust.contains("let logic = flag && (a > 0 || b > 0);"),
+        "expected or-under-and parens preserved:\n{rust}"
+    );
+    assert!(
+        rust.contains("let not_both = !(a > 0 && b > 0);"),
+        "expected negated-conjunction parens preserved:\n{rust}"
+    );
+    assert!(
+        rust.contains("false => -a,"),
+        "expected unary negate without redundant parens:\n{rust}"
+    );
+    assert!(
+        rust.contains("debug_assert!(id > 0,"),
+        "expected debug_assert without redundant outer parens:\n{rust}"
+    );
+
+    // Must compile with zero warnings (including unused_parens) and debug assertions enabled.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "axiom_transpiler_warning_free_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let rust_path = temp_dir.join("warning_free.rs");
+    let lib_source = format!("#![allow(dead_code)]\n{rust}");
+    std::fs::write(&rust_path, &lib_source).unwrap();
+
+    let compiled = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-D",
+            "warnings",
+            "-C",
+            "debug-assertions=yes",
+            "--crate-type=lib",
+        ])
+        .arg(&rust_path)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .output()
+        .expect("failed to execute rustc");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        compiled.status.success(),
+        "rustc -D warnings failed (must have zero unused_parens):\n--- source ---\n{lib_source}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
     );
 }

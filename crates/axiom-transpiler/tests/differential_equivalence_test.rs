@@ -24,9 +24,8 @@ fn compile_and_run_probe(name: &str, module_rust: &str, main_body: &str) -> Outp
     } else {
         name.to_string()
     });
-    let full_source = format!(
-        "#![allow(dead_code, unused_parens)]\n{module_rust}\nfn main() {{\n{main_body}\n}}\n"
-    );
+    let full_source =
+        format!("#![allow(dead_code)]\n{module_rust}\nfn main() {{\n{main_body}\n}}\n");
     fs::write(&rust_path, &full_source).expect("write probe source");
 
     let compiled = Command::new("rustc")
