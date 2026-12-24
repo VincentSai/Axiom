@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 use axiom_hole_extractor::HoleTask;
+use axiom_smt::{ObligationOutcome, ObligationReport};
 
 /// Record of a single attempt and verification outcome during an auto-heal loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,6 +21,8 @@ pub struct HealStepRecord {
     pub counter_example: Option<String>,
     pub reason: Option<String>,
     pub proved: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_obligations: Vec<ObligationReport>,
 }
 
 /// Aggregated outcome of an auto-heal workflow execution.
@@ -71,6 +74,7 @@ where
                     counter_example: dto.counter_example.clone(),
                     reason: dto.reason.clone(),
                     proved: dto.proved,
+                    failed_obligations: dto.failed_obligations,
                 };
                 history.push(record);
 
@@ -90,6 +94,7 @@ where
                     counter_example: Some(format!("Syntax parse error: {parse_err}")),
                     reason: Some("Expression syntax parse error".to_string()),
                     proved: false,
+                    failed_obligations: Vec::new(),
                 };
                 last_counter_example = record.counter_example.clone();
                 history.push(record);
@@ -148,6 +153,17 @@ pub fn build_hole_prompt(
     last_candidate: Option<&str>,
     counter_example: Option<&str>,
 ) -> String {
+    build_hole_prompt_with_obligations(task, last_candidate, counter_example, &[])
+}
+
+/// Build a prompt instructing an agent to solve a hole task, including type invariants,
+/// ghost helpers, counter-examples, and structured failed obligation diagnostics.
+pub fn build_hole_prompt_with_obligations(
+    task: &HoleTask,
+    last_candidate: Option<&str>,
+    counter_example: Option<&str>,
+    failed_obligations: &[ObligationReport],
+) -> String {
     let mut prompt = String::new();
     prompt.push_str("You are an expert formal verification coding agent writing pure expressions in the Axiom language.\n\n");
     prompt.push_str(&format!(
@@ -158,6 +174,23 @@ pub fn build_hole_prompt(
     prompt.push_str("Parameters:\n");
     for param in &task.parameters {
         prompt.push_str(&format!("  - {}: {}\n", param.name, param.r#type));
+    }
+
+    if !task.type_invariants.is_empty() {
+        prompt.push_str("\nType Invariants:\n");
+        for inv_ctx in &task.type_invariants {
+            prompt.push_str(&format!("  {}:\n", inv_ctx.type_name));
+            for inv in &inv_ctx.invariants {
+                prompt.push_str(&format!("    - {}\n", inv));
+            }
+        }
+    }
+
+    if !task.ghost_helpers.is_empty() {
+        prompt.push_str("\nGhost Helpers (spec-only; do NOT call from runtime body):\n");
+        for helper in &task.ghost_helpers {
+            prompt.push_str(&format!("  {} {{ {} }}\n", helper.signature, helper.body));
+        }
     }
 
     prompt.push_str("\nFormal Contracts:\n");
@@ -174,13 +207,36 @@ pub fn build_hole_prompt(
         prompt.push_str(&format!("    - {}\n", ens));
     }
 
-    if let Some(ce) = counter_example {
+    if counter_example.is_some() || !failed_obligations.is_empty() {
         prompt.push_str("\n==================================================\n");
         prompt.push_str("CRITICAL SMT VERIFICATION FAILURE FEEDBACK:\n");
         if let Some(cand) = last_candidate {
             prompt.push_str(&format!("Previous Candidate Expression: {}\n", cand));
         }
-        prompt.push_str(&format!("Counter-Example Violating Contract: {}\n", ce));
+        if let Some(ce) = counter_example {
+            prompt.push_str(&format!("Counter-Example Violating Contract: {}\n", ce));
+        }
+        if !failed_obligations.is_empty() {
+            prompt.push_str("Failed Proof Obligations:\n");
+            for ob in failed_obligations {
+                prompt.push_str(&format!(
+                    "  - [{}] {:?}: {}\n",
+                    ob.id, ob.kind, ob.description
+                ));
+                match &ob.outcome {
+                    ObligationOutcome::Failed { counter_example } => {
+                        prompt.push_str(&format!("      Counter-Example: {:?}\n", counter_example));
+                    }
+                    ObligationOutcome::Unknown(reason) => {
+                        prompt.push_str(&format!("      Unknown Reason: {}\n", reason));
+                    }
+                    ObligationOutcome::Skipped(reason) => {
+                        prompt.push_str(&format!("      Skipped Reason: {}\n", reason));
+                    }
+                    ObligationOutcome::Proved => {}
+                }
+            }
+        }
         prompt.push_str(
             "The SMT solver mathematically proved your previous expression violates the ensures contract on this input!\n",
         );
@@ -293,10 +349,27 @@ pub fn solve_and_heal_with_engine(
                 )
             })?;
 
+            if pool.hole_status(hole_id).is_none() {
+                return Err(PoolError::UnknownHole(hole_id.to_string()));
+            }
+
+            let mut history = Vec::new();
+            let mut last_counter_example: Option<String> = None;
+            let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
             let mut last_cand: Option<String> = None;
-            solve_and_heal_with_strategy(pool, hole_id, max_steps, move |_step, ce| {
-                let prompt = build_hole_prompt(&task, last_cand.as_deref(), ce);
-                match call_codex_cli(&prompt, &codex_bin) {
+            let mut final_solution = None;
+            let mut success = false;
+            let mut total_steps = 0;
+
+            for step in 0..max_steps {
+                total_steps += 1;
+                let prompt = build_hole_prompt_with_obligations(
+                    &task,
+                    last_cand.as_deref(),
+                    last_counter_example.as_deref(),
+                    &last_failed_obligations,
+                );
+                let candidate = match call_codex_cli(&prompt, &codex_bin) {
                     Ok(solution) => {
                         last_cand = Some(solution.clone());
                         solution
@@ -305,7 +378,59 @@ pub fn solve_and_heal_with_engine(
                         eprintln!("[Codex Engine Error] {err}");
                         "0".to_string()
                     }
+                };
+
+                match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
+                    Ok(outcome) => {
+                        let dto = outcome.to_dto(hole_id);
+                        let is_verified =
+                            dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
+                        let record = HealStepRecord {
+                            step,
+                            candidate_solution: candidate.clone(),
+                            status: dto.status,
+                            counter_example: dto.counter_example.clone(),
+                            reason: dto.reason.clone(),
+                            proved: dto.proved,
+                            failed_obligations: dto.failed_obligations.clone(),
+                        };
+                        history.push(record);
+
+                        if is_verified {
+                            final_solution = Some(candidate);
+                            success = true;
+                            break;
+                        }
+
+                        last_counter_example = dto.counter_example;
+                        last_failed_obligations = dto.failed_obligations;
+                    }
+                    Err(PoolError::Parse(parse_err)) => {
+                        let record = HealStepRecord {
+                            step,
+                            candidate_solution: candidate.clone(),
+                            status: SubmitStatus::Rejected,
+                            counter_example: Some(format!("Syntax parse error: {parse_err}")),
+                            reason: Some("Expression syntax parse error".to_string()),
+                            proved: false,
+                            failed_obligations: Vec::new(),
+                        };
+                        last_counter_example = record.counter_example.clone();
+                        last_failed_obligations.clear();
+                        history.push(record);
+                    }
+                    Err(other_err) => {
+                        return Err(other_err);
+                    }
                 }
+            }
+
+            Ok(AutoHealOutcome {
+                hole_id: hole_id.to_string(),
+                success,
+                final_solution,
+                total_steps,
+                history,
             })
         }
         other => Err(PoolError::CasFailure(format!(
