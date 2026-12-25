@@ -32,6 +32,12 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 
 僅用 17 行，Axiom 就表達了不可變 Record、精確微元定點 `Decimal`（`0.0d`，`i64` 微元）、自動注入的輸入/輸出 `invariant` 義務、純表達式 `if / else`（語法糖脫糖為 `Bool` 上的 `match`），以及覆蓋雙分支的 Z3 證明後置條件。
 
+### 實機演示（真實 `axiom` + `z3 5.5.0` 執行錄製）
+
+![Axiom v1.0.0 實機演示](docs/demo/axiom_demo.gif)
+
+*由 [VHS 腳本](docs/demo/axiom_demo.tape) 驅動真實 `axiom 1.0.0` Release 二進位與 Z3 `5.5.0` 自動錄製（零模擬輸出）：`doctor` → `?abs_hole` 反例自癒 → `gate_policy.ax` + `escrow_ledger.ax`（`7/7 [PROVED]`、`58/58` 變異體全殺）→ `audit-cert PASS` → 竄改證書 Fail-Closed 拒簽。*
+
 ---
 
 ## 為什麼選擇 Axiom

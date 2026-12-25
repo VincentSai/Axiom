@@ -32,6 +32,12 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 
 In 17 lines, Axiom enforces immutable records, exact fixed-point `Decimal` (`0.0d`, `i64` micros), automatic input/output `invariant` obligations, pure `if / else` expressions (desugared to `match` on `Bool`), and Z3-verified postconditions covering both branches.
 
+### Live Demo (real `axiom` + `z3 5.5.0` execution)
+
+![Axiom v1.0.0 live demo](docs/demo/axiom_demo.gif)
+
+*Recorded with [VHS](docs/demo/axiom_demo.tape) against the real `axiom 1.0.0` release binary and Z3 `5.5.0` (zero mocked output): `doctor` → `?abs_hole` counterexample self-healing → `gate_policy.ax` + `escrow_ledger.ax` (`7/7 [PROVED]`, `58/58` mutants killed) → `audit-cert PASS` → tampered certificate rejected fail-closed.*
+
 ---
 
 ## Why Axiom
