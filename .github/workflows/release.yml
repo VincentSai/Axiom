@@ -51,7 +51,17 @@ jobs:
         run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax examples/escrow_ledger.ax examples/rbac_policy.ax examples/rate_limiter.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json
 
       - name: Audit release gate certificate
-        run: cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
+        run: |
+          cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
+          sha256sum release_gate.cert.json > release_gate.cert.json.sha256
+
+      - name: Create GitHub Release and upload proof certificate
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_gate.cert.json
+            release_gate.cert.json.sha256
+          generate_release_notes: true
 
   build-and-release:
     name: Build on ${{ matrix.target }}
@@ -79,8 +89,8 @@ jobs:
             binary_name: axiom
             asset_name: axiom-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
 
-          # macOS Intel x64
-          - os: macos-15-intel
+          # macOS Intel x64 (cross-compiled on Apple Silicon runner to avoid retired Intel pools)
+          - os: macos-latest
             target: x86_64-apple-darwin
             binary_name: axiom
             asset_name: axiom-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz
@@ -133,7 +143,6 @@ jobs:
           files: |
             ${{ matrix.asset_name }}
             ${{ matrix.asset_name }}.sha256
-          generate_release_notes: true
 
   package-skills:
     name: Package Standalone Agent Skills

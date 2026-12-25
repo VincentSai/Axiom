@@ -174,18 +174,28 @@ fn main() {
 "#;
 
     let harness_path = temp_dir.join("harness.rs");
-    let exe_path = temp_dir.join("harness.exe");
+    let exe_path = temp_dir.join(if cfg!(windows) {
+        "harness.exe"
+    } else {
+        "harness"
+    });
     fs::write(&harness_path, harness_source).expect("harness source should be written");
 
     // 4. 编译 harness 并链接生成的动态库
-    let compile_harness = Command::new("rustc")
+    let mut harness_cmd = Command::new("rustc");
+    harness_cmd
         .arg("--edition=2021")
         .arg("-A")
         .arg("warnings")
         .arg("-L")
         .arg(&temp_dir)
         .arg("-l")
-        .arg("axiom_decimal")
+        .arg("axiom_decimal");
+    #[cfg(target_os = "linux")]
+    harness_cmd.args(["-C", "link-arg=-Wl,-rpath,$ORIGIN"]);
+    #[cfg(target_os = "macos")]
+    harness_cmd.args(["-C", "link-arg=-Wl,-rpath,@executable_path"]);
+    let compile_harness = harness_cmd
         .arg(&harness_path)
         .arg("-o")
         .arg(&exe_path)
@@ -198,12 +208,23 @@ fn main() {
         String::from_utf8_lossy(&compile_harness.stderr)
     );
 
-    // 5. 实际运行可执行二进制并验证跨 ABI 调用结果 (将 temp_dir 加入 PATH 以加载 dll)
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let new_path = format!("{};{}", temp_dir.display(), current_path);
+    // 5. 实际运行可执行二进制并验证跨 ABI 调用结果 (按平台将 temp_dir 加入动态库搜索路径)
+    let lib_env_var = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut search_paths = vec![temp_dir.clone()];
+    if let Some(existing) = std::env::var_os(lib_env_var) {
+        search_paths.extend(std::env::split_paths(&existing));
+    }
+    let joined_search_paths =
+        std::env::join_paths(search_paths).expect("join dynamic library search paths");
 
     let run_output = Command::new(&exe_path)
-        .env("PATH", new_path)
+        .env(lib_env_var, joined_search_paths)
         .output()
         .expect("compiled harness binary should run");
 
