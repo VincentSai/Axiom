@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_agent_pool::{AgentTaskPool, PoolError, PoolVerificationPolicy, SmtResult};
-use axiom_db::{AstDatabase, DbError, NodeHash};
+use axiom_db::{AstDatabase, DbError, NodeHash, CURRENT_VERIFICATION_PROFILE};
 use axiom_diagnostics::{
     diagnose_module, diagnose_source_with_options, DiagnosticStatus, FalsificationStatus,
     ObligationOutcome,
@@ -45,7 +45,9 @@ pub enum Commands {
 
     /// Verify contracts and effects with SMT solver and counter-example generator.
     Verify {
-        file: PathBuf,
+        /// One or more Axiom source files or directories (recursively discovers `.ax` files).
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
 
         /// Output results as JSON for machine consumption / multi-agent self-healing.
         #[arg(long)]
@@ -58,6 +60,30 @@ pub enum Commands {
         /// Run mutation-based contract falsification to detect overly weak ensures clauses.
         #[arg(long)]
         check_contract_strength: bool,
+
+        /// Exit non-zero if any function has a weak contract detected by falsification.
+        #[arg(long)]
+        fail_on_weak: bool,
+    },
+
+    /// Format Axiom source files canonically from their AST.
+    ///
+    /// Note: Canonical AST formatting does not preserve source comments.
+    Fmt {
+        /// One or more Axiom source files or directories (recursively discovers `.ax` files).
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<PathBuf>,
+
+        /// Check if files are canonically formatted without modifying them.
+        #[arg(long)]
+        check: bool,
+    },
+
+    /// Diagnose Axiom toolchain health (Z3 solver, Rust toolchain, verification profile).
+    Doctor {
+        /// Output diagnostics as structured JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Export Axiom functions and mathematical contracts to standard SMT-LIB2 (.smt2) format.
@@ -454,11 +480,14 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Commands::Check { file } => check(&file),
         Commands::Verify {
-            file,
+            paths,
             json,
             strict,
             check_contract_strength,
-        } => verify(&file, json, strict, check_contract_strength),
+            fail_on_weak,
+        } => verify(&paths, json, strict, check_contract_strength, fail_on_weak),
+        Commands::Fmt { paths, check } => fmt_sources(&paths, check),
+        Commands::Doctor { json } => doctor(json),
         Commands::ExportSmt2 { file, output } => export_smt2(&file, output.as_deref()),
         Commands::ExtractHoles { file, out_dir } => extract(&file, out_dir.as_deref()),
         Commands::EmitRust {
@@ -518,6 +547,250 @@ fn solver_info(json: bool) -> Result<(), CliError> {
         if let Some(sha256) = &identity.sha256 {
             println!("SHA-256:   {}", sha256);
         }
+    }
+    Ok(())
+}
+
+fn probe_tool_version(program: &str) -> Option<String> {
+    let output = Command::new(program).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_owned())
+    }
+}
+
+fn doctor(json: bool) -> Result<(), CliError> {
+    let solver = resolve_solver_identity();
+    let rustc_version = probe_tool_version("rustc");
+    let cargo_version = probe_tool_version("cargo");
+    let axiom_version = env!("CARGO_PKG_VERSION");
+    let healthy = solver.available;
+
+    if json {
+        let report = serde_json::json!({
+            "healthy": healthy,
+            "axiom_version": axiom_version,
+            "verification_profile": CURRENT_VERIFICATION_PROFILE,
+            "solver": solver,
+            "rustc": {
+                "available": rustc_version.is_some(),
+                "version": rustc_version,
+            },
+            "cargo": {
+                "available": cargo_version.is_some(),
+                "version": cargo_version,
+            },
+        });
+        let serialized = serde_json::to_string_pretty(&report).map_err(CliError::Serialize)?;
+        println!("{serialized}");
+    } else {
+        println!("Axiom Toolchain Doctor");
+        println!("  [OK]      axiom                v{axiom_version}");
+        println!("  [OK]      verification profile {CURRENT_VERIFICATION_PROFILE}");
+        if solver.available {
+            println!("  [OK]      Z3 solver            {}", solver.version);
+            if let Some(path) = &solver.path {
+                println!("            path:                {path}");
+            }
+            if let Some(sha256) = &solver.sha256 {
+                println!("            sha256:              {sha256}");
+            }
+        } else {
+            println!("  [MISSING] Z3 solver            not found");
+            println!(
+                "            hint: Install Z3 (e.g. `winget install Microsoft.Z3`, `brew install z3`, or `apt install z3`) or set AXIOM_Z3_PATH."
+            );
+        }
+        match &rustc_version {
+            Some(version) => println!("  [OK]      rustc                {version}"),
+            None => {
+                println!("  [MISSING] rustc                not found");
+                println!(
+                    "            hint: Install Rust via https://rustup.rs (required for `axiom run`)."
+                );
+            }
+        }
+        match &cargo_version {
+            Some(version) => println!("  [OK]      cargo                {version}"),
+            None => {
+                println!("  [MISSING] cargo                not found");
+                println!("            hint: Install Rust/Cargo via https://rustup.rs.");
+            }
+        }
+        println!(
+            "Status: {}",
+            if healthy {
+                "healthy"
+            } else {
+                "unhealthy (required Z3 solver is missing)"
+            }
+        );
+    }
+
+    if healthy {
+        Ok(())
+    } else {
+        Err(CliError::VerificationFailed)
+    }
+}
+
+fn discover_ax_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, CliError> {
+    let mut discovered = Vec::new();
+    for path in paths {
+        if !path.exists() {
+            return Err(CliError::ReadSource {
+                path: path.to_owned(),
+                source: io::Error::new(io::ErrorKind::NotFound, "path does not exist"),
+            });
+        }
+        if path.is_file() {
+            discovered.push(path.to_owned());
+        } else if path.is_dir() {
+            collect_ax_files_recursive(path, &mut discovered)?;
+        }
+    }
+    discovered.sort();
+    discovered.dedup();
+    Ok(discovered)
+}
+
+fn collect_ax_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> {
+    let entries = fs::read_dir(dir).map_err(|source| CliError::ReadSource {
+        path: dir.to_owned(),
+        source,
+    })?;
+    let mut entry_paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| CliError::ReadSource {
+            path: dir.to_owned(),
+            source,
+        })?;
+        entry_paths.push(entry.path());
+    }
+    entry_paths.sort();
+
+    for path in entry_paths {
+        if path.is_dir() {
+            let skip = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name == ".git" || name == "target");
+            if !skip {
+                collect_ax_files_recursive(&path, out)?;
+            }
+        } else if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("ax") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn format_parse_error_snippet(path: &Path, source: &str, err: &ParseError) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let line_idx = err.line.saturating_sub(1);
+    let gutter_width = err.line.to_string().len().max(1);
+    let mut out = format!("  --> {}:{}:{}\n", path.display(), err.line, err.column);
+    let line_text = lines
+        .get(line_idx)
+        .copied()
+        .or_else(|| (line_idx == lines.len()).then_some(""));
+    if let Some(line_text) = line_text {
+        let pad = " ".repeat(gutter_width);
+        let col_offset = err.column.saturating_sub(1).min(line_text.chars().count());
+        let caret_pad = " ".repeat(col_offset);
+        out.push_str(&format!("  {pad} |\n"));
+        out.push_str(&format!("  {} | {}\n", err.line, line_text));
+        out.push_str(&format!("  {pad} | {caret_pad}^ {}", err.message));
+    } else {
+        out.push_str(&format!("  {}", err.message));
+    }
+    out
+}
+
+fn write_file_atomic(path: &Path, contents: &str) -> Result<(), CliError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_path = parent.join(format!(".axiom-fmt-{}-{nonce}.tmp", std::process::id()));
+    if let Err(source) = fs::write(&temp_path, contents) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CliError::WriteFile {
+            path: temp_path,
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(CliError::WriteFile {
+            path: path.to_owned(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Formats Axiom source files canonically from their parsed AST.
+///
+/// Note: Canonical AST formatting does not preserve source comments.
+fn fmt_sources(paths: &[PathBuf], check: bool) -> Result<(), CliError> {
+    let files = discover_ax_files(paths)?;
+    let mut unformatted = Vec::new();
+    let mut parse_errors = 0usize;
+    let mut formatted_count = 0usize;
+
+    for file in &files {
+        let source = read_source(file)?;
+        let module = match parse_module(&source) {
+            Ok(module) => module,
+            Err(err) => {
+                eprintln!(
+                    "error: could not parse `{}`:\n{}",
+                    file.display(),
+                    format_parse_error_snippet(file, &source, &err)
+                );
+                parse_errors += 1;
+                continue;
+            }
+        };
+
+        let mut canonical = export_module_to_source(&module);
+        if !canonical.is_empty() && !canonical.ends_with('\n') {
+            canonical.push('\n');
+        }
+
+        if source != canonical {
+            if check {
+                eprintln!("would reformat `{}`", file.display());
+                unformatted.push(file.clone());
+            } else {
+                write_file_atomic(file, &canonical)?;
+                formatted_count += 1;
+            }
+        }
+    }
+
+    if parse_errors > 0 || (check && !unformatted.is_empty()) {
+        return Err(CliError::VerificationFailed);
+    }
+
+    if check {
+        println!("All {} file(s) are canonically formatted.", files.len());
+    } else {
+        println!(
+            "Formatted {formatted_count} of {} file(s) (canonical AST format; comments are not preserved).",
+            files.len()
+        );
     }
     Ok(())
 }
@@ -641,20 +914,30 @@ fn scaffold(name: &str, target: &str, out_dir: Option<&Path>) -> Result<(), CliE
 
     let main_ax = format!(
         r#"// {name} - Axiom Core Logic
-type State = {{ count: Int }}
+type State = {{
+    count: Int,
+}} invariant {{
+    count >= 0,
+    count <= 1000000,
+}}
 
-fn init() -> State {{
+fn init() -> State
+    ensures {{ result.count == 0 }}
+{{
     State {{ count: 0 }}
 }}
 
 fn calculate_next_count(current: Int) -> Int
     requires {{ current >= 0, current < 1000000 }}
-    ensures {{ result > current }}
+    ensures {{ result == current + 1 }}
 {{
     current + 1
 }}
 
-fn increment(s: State) -> State {{
+fn increment(s: State) -> State
+    requires {{ s.count < 1000000 }}
+    ensures {{ result.count == s.count + 1 }}
+{{
     State {{ count: calculate_next_count(s.count) }}
 }}
 "#
@@ -767,123 +1050,194 @@ fn check(file: &Path) -> Result<(), CliError> {
 }
 
 fn verify(
-    file: &Path,
+    paths: &[PathBuf],
     json: bool,
     strict: bool,
     check_contract_strength: bool,
+    fail_on_weak: bool,
 ) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let reports = diagnose_source_with_options(&source, check_contract_strength);
+    let files = discover_ax_files(paths)?;
+    let single_file_mode = paths.len() == 1 && paths[0].is_file();
+    let run_falsification = check_contract_strength || fail_on_weak;
 
-    // Fail-Closed verification evaluation:
-    // 1. Any ParseError, TypeError, EffectViolation, UnresolvedHole, ContractViolation, Unknown -> HARD FAIL.
-    // 2. If function has contracts:
-    //    - Proved -> PASS
-    //    - Sampled -> PASS in default mode (with notice), FAIL in --strict mode
-    //    - Skipped -> HARD FAIL (contract declared but skipped = unverified false positive risk!)
-    // 3. If function has NO contracts:
-    //    - Skipped -> PASS (no contracts to prove)
-    let all_ok = reports
-        .iter()
-        .all(|r| axiom_diagnostics::evaluate_verify_gate(strict, r.status, r.has_contracts));
+    let mut all_ok = true;
+    let mut proved_count = 0usize;
+    let mut violation_count = 0usize;
+    let mut weak_count = 0usize;
+    let mut error_count = 0usize;
+    let mut json_entries = Vec::new();
 
-    if json {
-        let json_text = serde_json::to_string_pretty(&reports).map_err(CliError::Serialize)?;
-        println!("{json_text}");
+    let solver_name = if find_z3_executable().is_some() {
+        "Microsoft Z3 SMT-LIB2 Engine"
     } else {
-        let solver_name = if find_z3_executable().is_some() {
-            "Microsoft Z3 SMT-LIB2 Engine"
-        } else {
-            "Axiom Symbolic Interval Engine (Discrete Grid Sampling)"
-        };
-        println!("Verifying `{}` using {}...", file.display(), solver_name);
+        "Axiom Symbolic Interval Engine (Discrete Grid Sampling)"
+    };
+
+    for file in &files {
+        let source = read_source(file)?;
+        let reports = diagnose_source_with_options(&source, run_falsification);
+
+        // Fail-Closed verification evaluation:
+        // 1. Any ParseError, TypeError, EffectViolation, UnresolvedHole, ContractViolation, Unknown -> HARD FAIL.
+        // 2. If function has contracts:
+        //    - Proved -> PASS
+        //    - Sampled -> PASS in default mode (with notice), FAIL in --strict mode
+        //    - Skipped -> HARD FAIL (contract declared but skipped = unverified false positive risk!)
+        // 3. If function has NO contracts:
+        //    - Skipped -> PASS (no contracts to prove)
+        // 4. With --fail-on-weak, any WeakContract falsification status -> HARD FAIL.
         for r in &reports {
-            let func_name = r.function_name.as_deref().unwrap_or("module");
-            match r.status {
-                DiagnosticStatus::Proved => {
-                    println!("  [PROVED] {func_name} (formally proved by SMT solver)");
-                }
-                DiagnosticStatus::Tested => {
-                    println!("  [TESTED] {func_name} (verified on deterministic test vectors)");
-                }
-                DiagnosticStatus::VacuousContract => {
-                    println!(
-                        "  [VACUOUS_FAIL] {func_name} - Contract is vacuously true: {}",
-                        r.diagnosis
-                    );
-                }
-                DiagnosticStatus::Sampled => {
-                    if strict {
-                        println!("  [SAMPLED_FAIL] {func_name} (only sampled; --strict requires formal Z3 proof)");
-                    } else {
-                        println!("  [SAMPLED] {func_name} (passed grid test, install Z3 for formal proof)");
-                    }
-                }
-                DiagnosticStatus::Skipped => {
-                    if r.has_contracts {
-                        println!("  [SKIPPED_FAIL] {func_name} - Has formal contracts but was skipped (Fail-Closed)");
-                    } else {
-                        println!("  [SKIPPED] {func_name} - {}", r.diagnosis);
-                    }
-                }
-                DiagnosticStatus::Unknown => {
-                    println!("  [UNKNOWN] {func_name} - {}", r.diagnosis);
-                }
-                DiagnosticStatus::ContractViolation => {
-                    println!("  [VIOLATION] {func_name} - {}", r.diagnosis);
-                    if let Some(ce) = &r.counter_example {
-                        println!("    Counter-Example: {ce:?}");
-                    }
-                    for ob in &r.obligations {
-                        if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
-                            println!(
-                                "    Failed obligation [{:?}]: {} ({})",
-                                ob.kind, ob.description, ob.id
-                            );
-                        }
-                    }
-                }
-                DiagnosticStatus::TypeError => {
-                    println!("  [TYPE_ERROR] {func_name} - {}", r.diagnosis);
-                }
-                DiagnosticStatus::EffectViolation => {
-                    println!("  [EFFECT_ERROR] {func_name} - {}", r.diagnosis);
-                }
-                DiagnosticStatus::ParseError => {
-                    println!("  [PARSE_ERROR] {}", r.diagnosis);
-                }
-                DiagnosticStatus::UnresolvedHole => {
-                    println!("  [UNRESOLVED_HOLE] {func_name} - {}", r.diagnosis);
-                }
+            let is_weak = r
+                .falsification
+                .as_ref()
+                .is_some_and(|f| f.status == FalsificationStatus::WeakContract);
+            let gate_ok =
+                axiom_diagnostics::evaluate_verify_gate(strict, r.status, r.has_contracts);
+            if !gate_ok || (fail_on_weak && is_weak) {
+                all_ok = false;
             }
-            if let Some(f) = &r.falsification {
-                match f.status {
-                    FalsificationStatus::WeakContract => {
+            if is_weak {
+                weak_count += 1;
+            }
+            match r.status {
+                DiagnosticStatus::Proved => proved_count += 1,
+                DiagnosticStatus::ContractViolation | DiagnosticStatus::VacuousContract => {
+                    violation_count += 1;
+                }
+                DiagnosticStatus::ParseError
+                | DiagnosticStatus::TypeError
+                | DiagnosticStatus::EffectViolation
+                | DiagnosticStatus::UnresolvedHole
+                | DiagnosticStatus::Unknown => {
+                    error_count += 1;
+                }
+                DiagnosticStatus::Skipped if r.has_contracts => {
+                    error_count += 1;
+                }
+                DiagnosticStatus::Sampled if strict => {
+                    error_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if json {
+            if single_file_mode {
+                let json_text =
+                    serde_json::to_string_pretty(&reports).map_err(CliError::Serialize)?;
+                println!("{json_text}");
+            } else {
+                json_entries.push(serde_json::json!({
+                    "file": file.display().to_string(),
+                    "reports": reports,
+                }));
+            }
+        } else {
+            println!("Verifying `{}` using {}...", file.display(), solver_name);
+            for r in &reports {
+                let func_name = r.function_name.as_deref().unwrap_or("module");
+                match r.status {
+                    DiagnosticStatus::Proved => {
+                        println!("  [PROVED] {func_name} (formally proved by SMT solver)");
+                    }
+                    DiagnosticStatus::Tested => {
+                        println!("  [TESTED] {func_name} (verified on deterministic test vectors)");
+                    }
+                    DiagnosticStatus::VacuousContract => {
                         println!(
-                            "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
-                            f.surviving_mutants.len(),
-                            f.mutants_tested,
-                            f.mutants_killed
+                            "  [VACUOUS_FAIL] {func_name} - Contract is vacuously true: {}",
+                            r.diagnosis
                         );
-                        for m in &f.surviving_mutants {
-                            println!(
-                                "      - [{}] {} => `{}`",
-                                m.proof_level, m.mutation, m.mutated_expr
-                            );
+                    }
+                    DiagnosticStatus::Sampled => {
+                        if strict {
+                            println!("  [SAMPLED_FAIL] {func_name} (only sampled; --strict requires formal Z3 proof)");
+                        } else {
+                            println!("  [SAMPLED] {func_name} (passed grid test, install Z3 for formal proof)");
                         }
                     }
-                    FalsificationStatus::Strong => {
-                        println!(
-                            "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
-                            f.mutants_killed, f.mutants_tested
-                        );
+                    DiagnosticStatus::Skipped => {
+                        if r.has_contracts {
+                            println!("  [SKIPPED_FAIL] {func_name} - Has formal contracts but was skipped (Fail-Closed)");
+                        } else {
+                            println!("  [SKIPPED] {func_name} - {}", r.diagnosis);
+                        }
                     }
-                    FalsificationStatus::Skipped => {
-                        println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                    DiagnosticStatus::Unknown => {
+                        println!("  [UNKNOWN] {func_name} - {}", r.diagnosis);
+                    }
+                    DiagnosticStatus::ContractViolation => {
+                        println!("  [VIOLATION] {func_name} - {}", r.diagnosis);
+                        if let Some(ce) = &r.counter_example {
+                            println!("    Counter-Example: {ce:?}");
+                        }
+                        for ob in &r.obligations {
+                            if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
+                                println!(
+                                    "    Failed obligation [{:?}]: {} ({})",
+                                    ob.kind, ob.description, ob.id
+                                );
+                            }
+                        }
+                    }
+                    DiagnosticStatus::TypeError => {
+                        println!("  [TYPE_ERROR] {func_name} - {}", r.diagnosis);
+                    }
+                    DiagnosticStatus::EffectViolation => {
+                        println!("  [EFFECT_ERROR] {func_name} - {}", r.diagnosis);
+                    }
+                    DiagnosticStatus::ParseError => {
+                        println!("  [PARSE_ERROR] {}", r.diagnosis);
+                        if let Err(err) = parse_module(&source) {
+                            println!("{}", format_parse_error_snippet(file, &source, &err));
+                        }
+                    }
+                    DiagnosticStatus::UnresolvedHole => {
+                        println!("  [UNRESOLVED_HOLE] {func_name} - {}", r.diagnosis);
+                    }
+                }
+                if let Some(f) = &r.falsification {
+                    match f.status {
+                        FalsificationStatus::WeakContract => {
+                            println!(
+                                "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
+                                f.surviving_mutants.len(),
+                                f.mutants_tested,
+                                f.mutants_killed
+                            );
+                            for m in &f.surviving_mutants {
+                                println!(
+                                    "      - [{}] {} => `{}`",
+                                    m.proof_level, m.mutation, m.mutated_expr
+                                );
+                            }
+                        }
+                        FalsificationStatus::Strong => {
+                            println!(
+                                "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
+                                f.mutants_killed, f.mutants_tested
+                            );
+                        }
+                        FalsificationStatus::Skipped => {
+                            println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                        }
                     }
                 }
             }
         }
+    }
+
+    if json {
+        if !single_file_mode {
+            let json_text =
+                serde_json::to_string_pretty(&json_entries).map_err(CliError::Serialize)?;
+            println!("{json_text}");
+        }
+    } else {
+        println!(
+            "Summary: {} file(s), {proved_count} proved, {violation_count} violation(s), {weak_count} weak, {error_count} error(s)",
+            files.len()
+        );
     }
 
     if all_ok {
