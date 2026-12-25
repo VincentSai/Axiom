@@ -6,8 +6,8 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the full reposito
 
 ## Prerequisites
 
-- **Rust (stable)** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
-- **Z3 SMT solver** available on `PATH` (required for full verification tests)
+- **Rust (stable, MSRV `1.82`)** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
+- **Z3 SMT solver (`5.x`)** available on `PATH` (required for full verification tests)
 
 ### Installing Z3
 
@@ -30,11 +30,11 @@ Verify your toolchain once installed:
 cargo run -p axiom-cli -- doctor
 ```
 
-(See `axiom solver-info --json` as well for sealed solver SHA-256 provenance.)
+(See `axiom solver-info --json` for sealed solver SHA-256 provenance, and pass `--pin-solver-sha256 <hex>` to `axiom doctor`, `axiom verify`, or `axiom audit-cert` in CI/release environments to pin a specific Z3 binary digest.)
 
 ## Running Checks Locally
 
-CI runs formatting, clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`).
+CI runs formatting, clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the 3-function self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`: `verify_status_passes`, `emit_gate_allows`, `cert_audit_allows`). Release tags additionally run the `verify-before-release` gate, emit a proof certificate, and audit it with `axiom audit-cert --require-strong`.
 
 ### POSIX Shell (Linux / macOS)
 
@@ -43,7 +43,8 @@ cargo fmt --all -- --check && \
 cargo clippy --workspace --all-targets -- -D warnings && \
 cargo test --workspace && \
 cargo run -p axiom-cli -- doctor && \
-cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak
+cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json && \
+cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 ```
 
 ### Windows PowerShell 5.1
@@ -55,8 +56,11 @@ cargo fmt --all -- --check
 if ($LASTEXITCODE -eq 0) { cargo clippy --workspace --all-targets -- -D warnings }
 if ($LASTEXITCODE -eq 0) { cargo test --workspace }
 if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- doctor }
-if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak }
+if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json }
+if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong }
 ```
+
+*(Append `--pin-solver-sha256 <hex>` to `doctor`, `verify`, and `audit-cert` when verifying against a pinned Z3 build.)*
 
 ## Key Engineering Rules
 

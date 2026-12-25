@@ -2,7 +2,7 @@
 
 ---
 
-# Axiom 语言语法与语义规范草案 (Language Specification v0.1)
+# Axiom 语言语法与语义规范 (Language Specification v1.0.0)
 
 ---
 
@@ -70,6 +70,14 @@ type Result<T, E> =
     | Ok(data: T)
     | Err(error: E)
 ```
+
+### 2.3 重复声明检查 (Duplicate-Declaration Rules)
+静态类型检查器（`crates/axiom-diagnostics/src/typecheck.rs`）在验证前强制拒绝模块内的重复声明（返回 `TypeError`）：
+- **类型命名空间**：`Record` 与 `Enum` 共享同一类型命名空间，不允许重名。
+- **Record 字段**：同一 `Record` 内不允许重复字段名。
+- **Enum 变体**：同一 `Enum` 内不允许重复变体名。
+- **Effect 与操作**：模块内不允许重复 `effect` 名称，同一 `effect` 内不允许重复操作名。
+- **函数与参数**：模块内不允许重复函数名，同一函数或 `effect` 操作内不允许重复参数名。
 
 ---
 
@@ -159,7 +167,7 @@ fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
 
 ### 4.3 契约强度检查 (`--check-contract-strength`)
 运行 `axiom verify <file> --check-contract-strength`（可与 `--json`、`--strict` 组合）会对函数体执行确定性 AST 变异检验（Contract Falsification），防止过于宽松的契约（如 `ensures { true }`）伪装成有效证明：
-- **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零，以及 `RecordInit`、`RecordUpdate` 和 `Call` 参数表达式变异。
+- **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零、`RecordInit`、`RecordUpdate` 与 `Call` 参数表达式变异，并优先调度 `"swap if/else branches"`（脱糖后的 `Bool` `match` 分支互换）与 `"drop logical negation (!)"` 高信号变异（排在 `MAX_MUTANTS` 截断之前）。
 - **报告结构 (`FalsificationReport`)**：包含 `status`（`Strong` | `WeakContract` | `Skipped`）、`mutants_tested`、`mutants_killed`、`surviving_mutants`（`{ mutation, mutated_expr, proof_level }`）与 `summary`。
 - 若存在存活变异体，输出 `FalsificationStatus::WeakContract` 并在人类可读日志中打印 `WEAK CONTRACT WARNING`。
 
@@ -260,6 +268,7 @@ if acc.balance >= amount {
   ```
 - **必需 `else` 分支**：纯表达式必须有返回值，省略 `else` 会报 `ParseError`（`expected \`else\` for pure \`if\` expression`）。
 - **`else` 续接约束**：`else` 之后必须紧跟 `if`（链式 `else if`）或 `{`（分支代码块）；条件表达式中禁用裸 Record 字面量初始化（避免与分支 `{` 歧义），分支代码块内恢复允许。
+- **VFS 规范化投影**：`axiom fmt`（经由 `crates/axiom-vfs/src/lib.rs`）会将双分支 `Bool` `Expr::Match` 节点反向投影回惯用的 `if / else if / else` 语法，同时保持 AST 往返完全等价（**注意**：仍不保留源码注释）。
 
 ---
 
@@ -267,6 +276,8 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json]`：检查 `axiom` 版本、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 求解器可用性与 SHA-256、`rustc` 及 `cargo` 状态；Z3 不可用时以非零状态退出。
-- `axiom fmt <paths>... [--check]`：递归发现目标文件或目录下的 `.ax` 文件，从 AST 规范化重排源码；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。**注意**：基于 AST 的规范化格式化**不保留源码注释**。
-- `axiom verify <paths>... [--json] [--strict] [--check-contract-strength] [--fail-on-weak]`：支持多文件或目录递归发现 `.ax` 文件。`--fail-on-weak` 会隐式开启变异式契约强度检验（`--check-contract-strength`），一旦检测到任意 `FalsificationStatus::WeakContract` 即以非零状态退出。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.0.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom fmt <paths>... [--check]`：递归发现目标文件或目录下的 `.ax` 文件，从 AST 规范化重排源码（双分支 `Bool` `match` 投影为惯用的 `if / else if / else`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。**注意**：基于 AST 的规范化格式化**不保留源码注释**。
+- `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
+- `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。
+- `axiom lsp`：内置零依赖 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）与规范化格式化。

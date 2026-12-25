@@ -1,8 +1,8 @@
-# Axiom VS Code Extension
+# Axiom VS Code Extension (`v1.0.0`)
 
-Syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files.
+Syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for the built-in **`axiom lsp`** language server.
 
-> **Scope note**: This extension currently provides declarative language support only (TextMate grammar, editor configuration, and snippets). It does **not** bundle a Language Server Protocol (LSP) server yet — use the `axiom` CLI for type checking, SMT verification, and formatting.
+> **Scope note**: This VS Code extension (`v1.0.0`) provides declarative language support only (TextMate grammar, editor configuration, and snippets). It does **not** ship a bundled TypeScript LSP client wrapper yet — however, the `axiom` CLI (`v1.0.0`) now includes a zero-dependency stdio Language Server (`axiom lsp`) that you can wire directly into Neovim, Helix, Zed, or a generic VS Code LSP client.
 
 ## Features
 
@@ -37,13 +37,13 @@ Syntax highlighting, editing configuration, and code snippets for **Axiom** (`.a
 **macOS / Linux:**
 
 ```bash
-cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-0.1.0
+cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.0.0
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-0.1.0"
+Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.0.0"
 ```
 
 Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
@@ -53,13 +53,13 @@ Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
 **macOS / Linux:**
 
 ```bash
-ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-0.1.0
+ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.0.0
 ```
 
 **Windows (PowerShell, Administrator or Developer Mode):**
 
 ```powershell
-New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-0.1.0" -Target "$PWD\editors\vscode-axiom"
+New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.0.0" -Target "$PWD\editors\vscode-axiom"
 ```
 
 ### Option 3: Package as a `.vsix` with `vsce`
@@ -67,8 +67,72 @@ New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom
 ```bash
 cd editors/vscode-axiom
 npx @vscode/vsce package
-code --install-extension axiom-lang-0.1.0.vsix
+code --install-extension axiom-lang-1.0.0.vsix
 ```
+
+## Built-in Language Server (`axiom lsp`)
+
+Axiom `v1.0.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
+
+- **Fast static diagnostics** on `didOpen` / `didChange` (parse, duplicate declarations, type, and effect errors)
+- **Full Z3 verification** on `didSave` (contract violations, vacuity, arithmetic safety, and type invariants)
+- **Hover info** displaying function signatures, `requires`/`ensures` contracts, record `invariant` clauses, and declared `effect`s
+- **Canonical formatting** (`textDocument/formatting`, projecting 2-arm `Bool` matches back as `if / else if / else`; note that formatting still strips comments)
+
+Ensure `axiom` (and `z3` `5.x`) are on your `PATH`, then add the config for your editor:
+
+### Neovim (`init.lua`, Neovim 0.11+)
+
+```lua
+vim.filetype.add({ extension = { ax = "axiom" } })
+
+vim.lsp.config("axiom_lsp", {
+  cmd = { "axiom", "lsp" },
+  filetypes = { "axiom" },
+  root_markers = { ".axiom", "Cargo.toml", ".git" },
+})
+vim.lsp.enable("axiom_lsp")
+```
+
+### Helix (`~/.config/helix/languages.toml`)
+
+```toml
+[[language]]
+name = "axiom"
+scope = "source.axiom"
+injection-regex = "axiom"
+file-types = ["ax"]
+comment-token = "//"
+language-servers = ["axiom-lsp"]
+
+[language-server.axiom-lsp]
+command = "axiom"
+args = ["lsp"]
+```
+
+### Zed (`~/.config/zed/settings.json`)
+
+```json
+{
+  "lsp": {
+    "axiom-lsp": {
+      "binary": {
+        "path": "axiom",
+        "arguments": ["lsp"]
+      }
+    }
+  },
+  "languages": {
+    "Axiom": {
+      "language_servers": ["axiom-lsp"]
+    }
+  }
+}
+```
+
+### VS Code
+
+This bundled extension provides TextMate highlighting, editor config, and snippets **without** a bundled TypeScript LSP client wrapper yet. To use live `axiom lsp` diagnostics inside VS Code today, point a generic stdio LSP client extension at `axiom lsp` for language ID `axiom`, or wire `axiom verify` into `.vscode/tasks.json` as shown below.
 
 ## CLI Verification Workflow
 
@@ -81,11 +145,13 @@ axiom check path/to/file.ax
 # Full formal verification with strict SMT proof check and contract strength analysis
 axiom verify path/to/file.ax --strict --check-contract-strength --fail-on-weak
 
-# Machine-readable JSON output for agents or CI scripts
-axiom verify path/to/file.ax --json --strict
+# Emit SARIF 2.1.0 (rules AX001–AX009) or an offline-auditable proof certificate
+axiom verify path/to/file.ax --strict --format sarif
+axiom verify path/to/file.ax --strict --check-contract-strength --emit-cert release.cert.json
+axiom audit-cert release.cert.json --require-strong
 ```
 
-> **Tip**: `--fail-on-weak` causes `axiom verify` to exit non-zero when mutation-based falsification flags a `WeakContract`. If you are on an older CLI build that does not include `--fail-on-weak`, omit that flag and run `axiom verify path/to/file.ax --strict --check-contract-strength`.
+> **Tip**: `--fail-on-weak` causes `axiom verify` to exit non-zero when mutation-based falsification flags a `WeakContract`. Pass `--pin-solver-sha256 <hex>` to pin an expected Z3 digest.
 
 You can also wire `axiom verify` into `.vscode/tasks.json` as a build task so `Ctrl+Shift+B` verifies the active file:
 
@@ -96,7 +162,7 @@ You can also wire `axiom verify` into `.vscode/tasks.json` as a build task so `C
     {
       "label": "Axiom: Verify current file",
       "type": "shell",
-      "command": "axiom verify \"${file}\" --strict --check-contract-strength",
+      "command": "axiom verify \"${file}\" --strict --check-contract-strength --fail-on-weak",
       "group": { "kind": "build", "isDefault": true },
       "problemMatcher": []
     }
@@ -106,9 +172,9 @@ You can also wire `axiom verify` into `.vscode/tasks.json` as a build task so `C
 
 ## Roadmap
 
-- Language Server Protocol (LSP) server powered by `axiom-diagnostics` (inline parse, type, effect, and SMT counterexample diagnostics)
-- Go-to-definition and hover info for types, contracts, and ghost functions
-- Code actions for extracting or filling `?hole` expressions
+- Bundle a TypeScript LSP client wrapper inside the VS Code extension to auto-launch `axiom lsp`
+- Go-to-definition and code actions for extracting or filling `?hole` expressions
+- Comment-preserving canonical formatting
 
 ## Related Documentation
 

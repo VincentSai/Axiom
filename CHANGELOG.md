@@ -2,16 +2,33 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; crate version is currently `0.1.0`.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.0.0` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
 
-Planned / in-progress work not yet merged to `master` (marked unreleased):
+No unreleased changes yet.
+
+## [1.0.0] - 2026-12-25
 
 ### Added
-- *(Unreleased)* CLI developer experience polish: `axiom doctor [--json]`, `axiom fmt <paths>... [--check]`, multi-path `axiom verify` with `--fail-on-weak` and source-annotated `ParseError` carets, and upgraded `axiom scaffold` starters.
-- *(Unreleased)* Pure `if / else if / else` expression parsing desugared to `Expr::Match` on `Bool`.
-- *(Unreleased)* VS Code extension, showcase examples, and open-source community hygiene (`CONTRIBUTING.md`, `CHANGELOG.md`, GitHub issue/PR templates, and CI dogfood gates).
+- **Offline-auditable Proof Certificates**: `ProofCertificate` schema `1.0.0` (`crates/axiom-db/src/certificate.rs`), `axiom verify ... --emit-cert <path>`, and `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`, gated by the self-hosted `cert_audit_allows` kernel (`[PROVED]`, `4/4` mutants killed, 128-case exhaustive truth table).
+- **Solver SHA-256 Pinning**: `--pin-solver-sha256 <hex>` on `axiom doctor`, `axiom verify`, and `axiom audit-cert`, mitigating unverified `AXIOM_Z3_PATH` residual risk documented in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+- **SARIF 2.1.0 CI Output**: `axiom verify ... --format <text|json|sarif>` emitting rules `AX001`–`AX009` for GitHub Code Scanning and IDE pipelines.
+- **Built-in Language Server**: `axiom lsp` (zero-dependency JSON-RPC 2.0 over stdio) providing fast static diagnostics on open/change, full Z3 verification on save, hover with contracts/invariants/effects, and canonical formatting.
+- **Sharpened Contract Falsification**: Added `"swap if/else branches"` (desugared `Bool` `match`) and `"drop logical negation (!)"` mutants in `crates/axiom-smt/src/falsification.rs`, prioritized ahead of `MAX_MUTANTS`.
+- **Strict Duplicate-Declaration Typechecking**: `crates/axiom-diagnostics/src/typecheck.rs` rejects duplicate types (shared records + enums namespace), record fields, enum variants, effects, effect operations, functions, and parameters (functions + effect operations).
+- CLI developer experience: `axiom doctor [--json]`, `axiom fmt <paths>... [--check]`, multi-path `axiom verify` with `--fail-on-weak` and source-annotated `ParseError` carets, and upgraded `axiom scaffold` starters.
+- Pure `if / else if / else` expression parsing desugared to `Expr::Match` on `Bool`.
+- VS Code extension (`editors/vscode-axiom/` `v1.0.0`), showcase examples (`escrow_ledger.ax`, `rbac_policy.ax`, `rate_limiter.ax`, `hole_quickstart.ax`), and open-source community hygiene (`CONTRIBUTING.md`, `CHANGELOG.md`, GitHub issue/PR templates, and CI dogfood gates).
+
+### Changed
+- Promoted workspace crate version and VS Code extension manifest to `1.0.0` with explicit Rust MSRV `1.82` (verification profile `axiom-smt-v11-functional-records-and-enum-datatypes`, Z3 `5.x`).
+- Expanded the self-hosted gate policy kernel (`crates/axiom-diagnostics/ax/gate_policy.ax` → `crates/axiom-diagnostics/src/generated_gate_policy.rs`) to **3** Z3-proved, mutation-strong functions: `verify_status_passes` (`10/10` mutants killed), `emit_gate_allows` (`2/2` mutants killed), and `cert_audit_allows` (`4/4` mutants killed).
+- Updated `axiom fmt` (via `axiom-vfs`) to project 2-arm `Bool` matches back as idiomatic `if / else if / else` while preserving exact AST round-trip (comments are still stripped).
+- Hardened `.github/workflows/release.yml` with a `verify-before-release` gate (`fmt`, `clippy -D warnings`, `cargo test --workspace`, tag-vs-`--version` check, `gate_policy.ax` + showcase certificate generation + `audit-cert --require-strong`), `macos-15-intel` runner, `.sha256` checksums, and bundled `skills/`, `editors/vscode-axiom/`, `LICENSE`, and `README.md`.
+
+### Fixed
+- Escaped contract `debug_assert!` messages and derived `Copy` recursively in `axiom-transpiler` (`625807b`).
 
 ## [Milestone P5] - 2026-12-25
 
