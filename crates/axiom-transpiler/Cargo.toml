@@ -1,7 +1,15 @@
 [package]
 name = "axiom-transpiler"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Transpiles verified, hole-free Axiom AST modules into safe Rust code"
+keywords = ["axiom", "transpiler", "codegen", "rust", "verification"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
 axiom-ast = { path = "../axiom-ast" }

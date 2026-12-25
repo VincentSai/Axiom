@@ -1,7 +1,15 @@
 [package]
 name = "axiom-hole-extractor"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Extracts typed ?hole definitions into isolated JSON contexts for multi-agent synthesis"
+keywords = ["axiom", "synthesis", "holes", "ai-agents", "compiler"]
+categories = ["compilers", "development-tools"]
 
 [dependencies]
 axiom-ast = { path = "../axiom-ast" }

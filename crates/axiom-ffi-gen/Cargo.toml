@@ -1,7 +1,15 @@
 [package]
 name = "axiom-ffi-gen"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Generates TypeScript declarations, C headers, and Rust C-ABI glue from Axiom modules"
+keywords = ["axiom", "ffi", "typescript", "c-abi", "codegen"]
+categories = ["development-tools", "ffi"]
 
 [dependencies]
 axiom-ast = { path = "../axiom-ast" }
