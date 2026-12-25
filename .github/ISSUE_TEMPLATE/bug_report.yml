@@ -1,0 +1,81 @@
+name: Bug report
+description: Report a bug, false proof, unsoundness issue, or crash in Axiom
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For suspected verification soundness issues or false proofs, please include the minimal `.ax` snippet and your solver provenance output.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear and concise description of the bug.
+      placeholder: What went wrong?
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction .ax snippet
+      description: Minimal Axiom source file that reproduces the issue (and the exact `axiom` command you ran).
+      placeholder: |
+        fn example(x: Int) -> Int
+            requires { x >= 0 }
+            ensures { result >= 0 }
+        {
+            x
+        }
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen (e.g., `Proved`, `ContractViolation`, `TypeError`, or specific output)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened? Paste any error messages, counterexamples, or obligation reports.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: solver_info
+    attributes:
+      label: axiom solver-info --json / axiom doctor --json output
+      description: Paste the output of `axiom doctor --json` (or `axiom solver-info --json` on older builds).
+      render: json
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: OS, Rust, and Z3 versions
+      description: Specify your operating system, `rustc --version`, `z3 --version`, and Axiom commit SHA or release tag.
+      placeholder: |
+        - OS: Ubuntu 24.04 / Windows 11 / macOS 15
+        - Rust: rustc 1.xx.x
+        - Z3: Z3 version 4.xx.x
+        - Axiom: commit or tag
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: soundness
+    attributes:
+      label: Impact
+      options:
+        - label: This may be a verification soundness issue (e.g., false proof or fail-open behavior on `Float`, `Expr::Raw`, or `Unknown`).
+          required: false

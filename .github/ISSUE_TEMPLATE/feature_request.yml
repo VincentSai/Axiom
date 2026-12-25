@@ -1,0 +1,54 @@
+name: Feature request
+description: Propose a new feature, language capability, CLI improvement, or verification enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Axiom does this feature primarily affect?
+      options:
+        - Parser/Language
+        - SMT/Verification
+        - CLI/DX
+        - Codegen/FFI/WIT
+        - VS Code/Docs
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem or limitation are you running into today?
+      placeholder: Describe the use case or pain point...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Describe the syntax, CLI flags, API, or behavior you envision (include example `.ax` snippets if relevant).
+    validations:
+      required: true
+
+  - type: textarea
+    id: soundness_impact
+    attributes:
+      label: Contract / soundness impact
+      description: |
+        How does this affect fail-closed verification, the Trusted Computing Base, Z3 SMT encoding,
+        `Float`/`Decimal` isolation, or `CURRENT_VERIFICATION_PROFILE`? Write "None" if purely tooling/docs.
+      placeholder: e.g., Requires updating CURRENT_VERIFICATION_PROFILE and adding differential SMT-vs-Rust tests.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any alternative designs or workarounds you considered.
+    validations:
+      required: false
