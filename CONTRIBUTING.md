@@ -34,7 +34,7 @@ cargo run -p axiom-cli -- doctor
 
 ## Running Checks Locally
 
-CI runs formatting, clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the 3-function self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`: `verify_status_passes`, `emit_gate_allows`, `cert_audit_allows`). Release tags additionally run the `verify-before-release` gate, emit a proof certificate, and audit it with `axiom audit-cert --require-strong`.
+CI runs formatting (`cargo fmt`), clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the 3-function self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`: `verify_status_passes`, `emit_gate_allows`, `cert_audit_allows`). As of `v1.1.0`, `axiom fmt <paths>... [--check]` preserves `//` and `/* ... */` comments, declaration order, blank lines, and idiomatic `if / else if / else` syntax (failing closed on parse errors; pass `--canonical-ast` only if comment-free AST projection is desired). Release tags additionally run the `verify-before-release` gate, emit a proof certificate, and audit it with `axiom audit-cert --require-strong`.
 
 ### POSIX Shell (Linux / macOS)
 

@@ -72,6 +72,11 @@ Any bug in the components below can compromise soundness or integrity even when 
 - Any tampered digest, stale profile, unpinned/mismatched solver SHA-256, modified source file, non-`Proved` function, or missing/weak contract-strength result under `--require-strong` fails closed with a non-zero exit code.
 - **Note**: Offline auditing proves artifact integrity and consistency with the recorded Z3 run against the current source files; it does **not** independently re-check the SMT proof without Z3 or eliminate trust in the original solver binary (use `--pin-solver-sha256` to bind it).
 
+#### 2.8 Untrusted LLM Synthesis & Secret-Safe Transport (`v1.1.0`)
+- **Strict TCB Separation**: Universal LLM synthesis engines (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`) in `crates/axiom-agent-pool/src/llm.rs` sit strictly **outside** the Trusted Computing Base. Every candidate expression returned by an LLM is treated as completely untrusted input and must pass the exact same parser, static type/effect checker, Z3 formal proof, and fail-closed CAS commit gate (`--strict`). A hallucinating, prompt-injected, or compromised model can cause synthesis retries or failure, but cannot forge a `Proved` receipt or weaken a contract.
+- **Zero-Dependency Secret-Safe Transport**: Plain `http://` endpoints (such as local Ollama) use pure Rust `std::net::TcpStream` HTTP/1.1; `https://` endpoints use a supervised OS `curl --config -` subprocess fed exclusively over `stdin` with hard timeouts.
+- **No Secret Leakage**: API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, `AXIOM_LLM_API_KEY`, or custom `--api-key-env`) are **never** passed in process `argv` (avoiding process-table exposure) and **never** placed in URL query strings (`gemini` authenticates exclusively via the `x-goog-api-key` HTTP header). Configured secret values are redacted from all error messages and diagnostic output before display.
+
 ---
 
 ## 3. What IS Covered by Axiom Proofs
@@ -97,4 +102,5 @@ For a pure, hole-free, `Float`-free, `Expr::Raw`-free function with status `Prov
 - **Non-Linear / Timeout-Bound Formulas**: Queries returning `Unknown` fail closed and carry no proof guarantee.
 - **Unverified Overrides**: Artifacts emitted with `--unsafe-unverified` bypass the verification gate entirely.
 - **Runtime Resource & Side-Channel Properties**: Memory usage, latency, timing side channels, OS scheduling, power loss, and hardware faults.
+- **External LLM Provider Trust & Privacy**: When invoking remote providers via `axiom pool solve`, model availability, endpoint telemetry, and prompt/code confidentiality follow the chosen provider's terms; Axiom verifies only that the returned candidate satisfies the written contract.
 - **Compiler / Solver Bugs**: Soundness defects in `axiom-parser`, `axiom-smt`, `axiom-transpiler`, Z3 itself, or `rustc`.

@@ -2,11 +2,24 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.0.0` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.1.0` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
 
 No unreleased changes yet.
+
+## [1.1.0] - 2026-12-25
+
+### Added
+- **Lossless Comment-Preserving Formatter (`axiom fmt` & `axiom lsp`)**: Added `axiom_vfs::format_source` (`crates/axiom-vfs/src/fmt.rs`), preserving 100% of `//` line comments and `/* ... */` block comments, declaration order, intentional blank lines, and idiomatic `if / else if / else` syntax by default. Fails closed on parse errors and is verified idempotent and AST-preserving across all 8 repository `.ax` files.
+- **Opt-In Canonical AST Projection**: Added `axiom fmt <paths>... --canonical-ast` for explicit comment-free canonical AST projection (`axiom_vfs::export_module_to_source`).
+- **Universal Zero-Dependency LLM Engine (`axiom pool solve`)**: Added `crates/axiom-agent-pool/src/llm.rs` supporting `--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>` (with `http` / `custom` aliases for `openai-compat`), plus `--model <id>`, `--base-url <url>`, `--api-key-env <var>`, `--temperature <f32>`, and `--timeout-secs <u64>`.
+  - Default models & env vars: `openai` (`gpt-4o-mini`, `OPENAI_API_KEY`), `anthropic` (`claude-sonnet-4-20250514`, `ANTHROPIC_API_KEY`), `gemini` (`gemini-2.5-flash`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, sent strictly via `x-goog-api-key` header), `ollama` (`qwen2.5-coder:7b` at `http://127.0.0.1:11434/v1/chat/completions`, no key required), and `openai-compat` (`--base-url` / `AXIOM_LLM_BASE_URL`, optional `--api-key-env` / `AXIOM_LLM_API_KEY`), with `AXIOM_LLM_API_KEY` fallback where applicable.
+  - Zero new Rust dependencies: pure `std::net::TcpStream` HTTP/1.1 for `http://` and supervised OS `curl --config -` over `stdin` for `https://`. API keys are never passed in `argv` or URL query parameters and are redacted from all error outputs. Every generated candidate remains completely untrusted and must pass Z3 formal verification and the fail-closed CAS gate (`--strict`).
+
+### Changed
+- Promoted workspace crate version and VS Code extension manifest (`editors/vscode-axiom/`) to `1.1.0` (MSRV Rust `1.82`, Z3 `5.x`; verification profile unchanged: `axiom-smt-v11-functional-records-and-enum-datatypes`; `ProofCertificate` schema unchanged: `1.0.0`).
+- Switched `axiom fmt` default mode and `axiom lsp` `textDocument/formatting` (including VS Code `Format Document`) to lossless comment-preserving formatting (`axiom_vfs::format_source`).
 
 ## [1.0.0] - 2026-12-25
 
