@@ -2,9 +2,13 @@
   "name": "axiom-lang",
   "displayName": "Axiom",
   "description": "Syntax highlighting, editing configuration, and snippets for the Axiom (.ax) verified logic language.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "axiom-lang",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/VincentSai/Axiom.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

@@ -78,3 +78,47 @@ jobs:
 
       - name: Verify self-hosted gate policy
         run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak
+
+      - name: Dogfood certificate emit & audit (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          CERT="${RUNNER_TEMP}/gate_policy.cert.json"
+          trap 'rm -f "${CERT}"' EXIT
+          cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert "${CERT}"
+          cargo run -p axiom-cli -- audit-cert "${CERT}" --require-strong
+
+      - name: Dogfood certificate emit & audit (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $cert = Join-Path $env:RUNNER_TEMP "gate_policy.cert.json"
+          try {
+            cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert $cert
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo run -p axiom-cli -- audit-cert $cert --require-strong
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $cert -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Dogfood SARIF output smoke check (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          SARIF="${RUNNER_TEMP}/gate_policy.sarif.json"
+          trap 'rm -f "${SARIF}"' EXIT
+          cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --format sarif > "${SARIF}"
+          python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d.get("runs"), "missing SARIF runs"' "${SARIF}"
+
+      - name: Dogfood SARIF output smoke check (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $sarif = Join-Path $env:RUNNER_TEMP "gate_policy.sarif.json"
+          try {
+            cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --format sarif | Out-File -FilePath $sarif -Encoding utf8
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -c "import json, sys; d = json.load(open(sys.argv[1], encoding='utf-8-sig')); assert d.get('runs'), 'missing SARIF runs'" $sarif
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $sarif -Force -ErrorAction SilentlyContinue
+          }

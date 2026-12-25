@@ -9,8 +9,53 @@ permissions:
   contents: write
 
 jobs:
+  verify-before-release:
+    name: Verify Release Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Z3 SMT Solver (Ubuntu)
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Run cargo fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run all workspace tests
+        run: cargo test --workspace -- --test-threads=2
+
+      - name: Verify CLI version matches release tag
+        run: |
+          EXPECTED="${GITHUB_REF_NAME#v}"
+          ACTUAL="$(cargo run --quiet -p axiom-cli -- --version)"
+          echo "Expected: axiom ${EXPECTED}"
+          echo "Actual:   ${ACTUAL}"
+          if [ "${ACTUAL}" != "axiom ${EXPECTED}" ]; then
+            echo "Version mismatch: tag ${GITHUB_REF_NAME} expects 'axiom ${EXPECTED}', got '${ACTUAL}'" >&2
+            exit 1
+          fi
+
+      - name: Verify release gate modules and emit certificate
+        run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax examples/escrow_ledger.ax examples/rbac_policy.ax examples/rate_limiter.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json
+
+      - name: Audit release gate certificate
+        run: cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
+
   build-and-release:
     name: Build on ${{ matrix.target }}
+    needs: verify-before-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -35,7 +80,7 @@ jobs:
             asset_name: axiom-${{ github.ref_name }}-aarch64-apple-darwin.tar.gz
 
           # macOS Intel x64
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary_name: axiom
             asset_name: axiom-${{ github.ref_name }}-x86_64-apple-darwin.tar.gz
@@ -52,31 +97,47 @@ jobs:
       - name: Build Release Binary
         run: cargo build --release --target ${{ matrix.target }} -p axiom-cli
 
-      - name: Package Binary & Skills (Windows)
+      - name: Package Binary, Skills & Extension (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          mkdir staging
-          cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} staging/
-          cp -r skills staging/skills
-          Compress-Archive -Path staging/* -DestinationPath ${{ matrix.asset_name }}
+          New-Item -ItemType Directory -Path staging/editors -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" "staging/"
+          Copy-Item -Recurse "skills" "staging/skills"
+          Copy-Item -Recurse "editors/vscode-axiom" "staging/editors/vscode-axiom"
+          Copy-Item "LICENSE" "staging/LICENSE"
+          Copy-Item "README.md" "staging/README.md"
+          Compress-Archive -Path staging/* -DestinationPath "${{ matrix.asset_name }}"
+          $hash = (Get-FileHash -Path "${{ matrix.asset_name }}" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.asset_name }}" | Set-Content -Path "${{ matrix.asset_name }}.sha256" -Encoding ascii
 
-      - name: Package Binary & Skills (Unix)
+      - name: Package Binary, Skills & Extension (Unix)
         if: matrix.os != 'windows-latest'
         run: |
-          mkdir staging
-          cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} staging/
+          mkdir -p staging/editors
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary_name }}" staging/
           cp -r skills staging/skills
-          tar -czvf ${{ matrix.asset_name }} -C staging .
+          cp -r editors/vscode-axiom staging/editors/vscode-axiom
+          cp LICENSE staging/LICENSE
+          cp README.md staging/README.md
+          tar -czvf "${{ matrix.asset_name }}" -C staging .
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.asset_name }}" > "${{ matrix.asset_name }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.asset_name }}" > "${{ matrix.asset_name }}.sha256"
+          fi
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset_name }}
+          files: |
+            ${{ matrix.asset_name }}
+            ${{ matrix.asset_name }}.sha256
           generate_release_notes: true
 
   package-skills:
     name: Package Standalone Agent Skills
+    needs: verify-before-release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -84,9 +145,12 @@ jobs:
 
       - name: Package Skills Archive
         run: |
-          zip -r axiom-skills-${{ github.ref_name }}.zip skills/
+          zip -r "axiom-skills-${{ github.ref_name }}.zip" skills/
+          sha256sum "axiom-skills-${{ github.ref_name }}.zip" > "axiom-skills-${{ github.ref_name }}.zip.sha256"
 
       - name: Upload Standalone Skills to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: axiom-skills-${{ github.ref_name }}.zip
+          files: |
+            axiom-skills-${{ github.ref_name }}.zip
+            axiom-skills-${{ github.ref_name }}.zip.sha256

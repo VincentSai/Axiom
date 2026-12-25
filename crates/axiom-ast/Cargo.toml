@@ -1,7 +1,15 @@
 [package]
 name = "axiom-ast"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "Core AST types, type environment, capability taint map, call graph, and 3-way merge for the Axiom verified language"
+keywords = ["axiom", "ast", "verification", "contracts", "compiler"]
+categories = ["compilers", "data-structures"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
