@@ -460,3 +460,212 @@ fn transpiled_rust_preserves_precedence_uses_shorthand_and_compiles_warning_free
         String::from_utf8_lossy(&compiled.stderr)
     );
 }
+
+#[test]
+fn transpiles_requires_and_ensures_with_braces_and_quotes_in_debug_assert() {
+    let source = r#"
+        type Role = | Admin | Guest
+
+        fn authorize(role: Role, code: Int, tag: String) -> Int
+            requires {
+                match role {
+                    Role.Admin => code >= 0,
+                    Role.Guest => code > 0,
+                },
+                tag != "forbidden",
+                code < 1000,
+            }
+            ensures {
+                match role {
+                    Role.Admin => result >= code,
+                    Role.Guest => result > 0,
+                },
+                tag != "revoked",
+            }
+        {
+            match role {
+                Role.Admin => code,
+                Role.Guest => code + 1,
+            }
+        }
+    "#;
+
+    let rust = transpile_source_to_rust(source).expect("match in contracts should transpile");
+
+    assert!(
+        rust.contains("requires clause failed: match role {{"),
+        "expected escaped braces in requires debug_assert message, got:\n{rust}"
+    );
+    assert!(
+        rust.contains("ensures clause failed: match role {{"),
+        "expected escaped braces in ensures debug_assert message, got:\n{rust}"
+    );
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "axiom_transpiler_assert_escape_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let rust_path = temp_dir.join("assert_escape.rs");
+    let lib_source = format!("#![allow(dead_code)]\n{rust}");
+    std::fs::write(&rust_path, &lib_source).unwrap();
+
+    let compiled = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-D",
+            "warnings",
+            "-C",
+            "debug-assertions=yes",
+            "--crate-type=lib",
+        ])
+        .arg(&rust_path)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .output()
+        .expect("failed to execute rustc");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        compiled.status.success(),
+        "rustc -D warnings -C debug-assertions=yes failed:\n--- source ---\n{lib_source}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}
+
+#[test]
+fn derives_copy_recursively_for_copy_records_and_enums_and_excludes_non_copy() {
+    let source = r#"
+        type Color = | Red | Green | Blue
+        type Pixel = { x: Int, y: Int, color: Color }
+        type Pair = { left: Pixel, right: Pixel }
+        type MaybeColor = { opt: Option<Color>, res: Result<Color, Int> }
+        type Named = { color: Color, label: String }
+        type Wrapper = { inner: Named }
+        type WithList = { items: List<Int> }
+        type WithOptString = { opt: Option<String> }
+
+        fn reuse_pair(p: Pair) -> Int {
+            p.left.x + p.right.y
+        }
+    "#;
+
+    let rust = transpile_source_to_rust(source).expect("types should transpile");
+
+    assert!(
+        rust.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub enum Color"),
+        "expected Copy on all-unit enum Color:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Pixel"),
+        "expected Copy on record Pixel containing unit enum:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct Pair"),
+        "expected Copy on diamond record Pair:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, Copy, PartialEq)]\npub struct MaybeColor"),
+        "expected Copy on MaybeColor with Option<Color> and Result<Color, Int>:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct Named"),
+        "Named containing String must NOT derive Copy:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct Wrapper"),
+        "Wrapper containing non-Copy Named must NOT derive Copy:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct WithList"),
+        "WithList containing List<Int> must NOT derive Copy:\n{rust}"
+    );
+    assert!(
+        rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct WithOptString"),
+        "WithOptString containing Option<String> must NOT derive Copy:\n{rust}"
+    );
+
+    // Verify recursive/cyclic custom types do not stack-overflow and do not derive Copy.
+    {
+        use axiom_ast::{FieldDef, Module, Type, TypeDef};
+        use axiom_transpiler::transpile_to_rust;
+
+        let cyclic_module = Module {
+            types: vec![
+                TypeDef::Record {
+                    name: "CycleA".into(),
+                    fields: vec![FieldDef {
+                        name: "b".into(),
+                        ty: Type::Custom("CycleB".into()),
+                    }],
+                    invariants: vec![],
+                },
+                TypeDef::Record {
+                    name: "CycleB".into(),
+                    fields: vec![FieldDef {
+                        name: "a".into(),
+                        ty: Type::Custom("CycleA".into()),
+                    }],
+                    invariants: vec![],
+                },
+            ],
+            functions: vec![],
+            effects: vec![],
+        };
+        let cyclic_rust =
+            transpile_to_rust(&cyclic_module).expect("cyclic module should transpile");
+        assert!(
+            cyclic_rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct CycleA"),
+            "CycleA must NOT derive Copy:\n{cyclic_rust}"
+        );
+        assert!(
+            cyclic_rust.contains("#[derive(Debug, Clone, PartialEq)]\npub struct CycleB"),
+            "CycleB must NOT derive Copy:\n{cyclic_rust}"
+        );
+    }
+
+    let copy_check = r#"
+pub fn check_copy_semantics(p: Pair, m: MaybeColor) -> i64 {
+    let a = p;
+    let b = p;
+    let _ = m;
+    let _ = m;
+    reuse_pair(a) + reuse_pair(b)
+}
+"#;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "axiom_transpiler_recursive_copy_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let rust_path = temp_dir.join("recursive_copy.rs");
+    let lib_source = format!("#![allow(dead_code)]\n{rust}\n{copy_check}");
+    std::fs::write(&rust_path, &lib_source).unwrap();
+
+    let compiled = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "-D",
+            "warnings",
+            "-C",
+            "debug-assertions=yes",
+            "--crate-type=lib",
+        ])
+        .arg(&rust_path)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .output()
+        .expect("failed to execute rustc");
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        compiled.status.success(),
+        "rustc -D warnings -C debug-assertions=yes failed on Copy check:\n--- source ---\n{lib_source}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+}

@@ -1,6 +1,6 @@
 //! Transpilation from the Axiom AST to standalone Rust source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use axiom_ast::capability::ModuleCapabilityMap;
@@ -55,7 +55,7 @@ pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
     }
 
     for definition in &module.types {
-        output.push_str(&transpile_type_definition(definition));
+        output.push_str(&transpile_type_definition(definition, module));
         output.push('\n');
     }
     for effect in &module.effects {
@@ -90,18 +90,66 @@ pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
     Ok(output)
 }
 
-fn is_scalar_type(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Int | Type::Float | Type::Decimal | Type::Bool | Type::Unit
-    )
+fn is_copy_type(ty: &Type, module: &Module, visiting: &mut HashSet<String>) -> bool {
+    match ty {
+        Type::Int | Type::Float | Type::Decimal | Type::Bool | Type::Unit => true,
+        Type::String => false,
+        Type::Custom(name) => is_copy_type_str(name, module, visiting),
+    }
 }
 
-fn transpile_type_definition(definition: &TypeDef) -> String {
+fn is_copy_type_str(s: &str, module: &Module, visiting: &mut HashSet<String>) -> bool {
+    let s = s.trim();
+    match s {
+        "Int" | "Float" | "Decimal" | "Bool" | "()" | "Unit" => true,
+        "String" => false,
+        _ if s.starts_with("List<") && s.ends_with('>') => false,
+        _ if s.starts_with("Option<") && s.ends_with('>') => {
+            let inner = &s[7..s.len() - 1];
+            is_copy_type_str(inner, module, visiting)
+        }
+        _ if s.starts_with("Result<") && s.ends_with('>') => {
+            let inner = &s[7..s.len() - 1];
+            if let Some(idx) = find_top_level_comma(inner) {
+                let left = &inner[..idx];
+                let right = &inner[idx + 1..];
+                is_copy_type_str(left, module, visiting)
+                    && is_copy_type_str(right, module, visiting)
+            } else {
+                false
+            }
+        }
+        _ => {
+            if !visiting.insert(s.to_string()) {
+                return false;
+            }
+            let is_copy = match module.types.iter().find(|t| match t {
+                TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name == s,
+            }) {
+                Some(TypeDef::Record { fields, .. }) => {
+                    fields.iter().all(|f| is_copy_type(&f.ty, module, visiting))
+                }
+                Some(TypeDef::Enum { variants, .. }) => variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| is_copy_type(&f.ty, module, visiting))
+                }),
+                None => false,
+            };
+            visiting.remove(s);
+            is_copy
+        }
+    }
+}
+
+fn transpile_type_definition(definition: &TypeDef, module: &Module) -> String {
     match definition {
         TypeDef::Record { name, fields, .. } => {
-            let all_scalar = fields.iter().all(|f| is_scalar_type(&f.ty));
-            let derives = if all_scalar {
+            let mut visiting = HashSet::from([name.clone()]);
+            let all_copy = fields
+                .iter()
+                .all(|f| is_copy_type(&f.ty, module, &mut visiting));
+            let derives = if all_copy {
                 "#[derive(Debug, Clone, Copy, PartialEq)]"
             } else {
                 "#[derive(Debug, Clone, PartialEq)]"
@@ -114,10 +162,13 @@ fn transpile_type_definition(definition: &TypeDef) -> String {
             format!("{derives}\npub struct {name} {{\n{fields}\n}}\n")
         }
         TypeDef::Enum { name, variants } => {
-            let all_scalar = variants
-                .iter()
-                .all(|v| v.fields.iter().all(|f| is_scalar_type(&f.ty)));
-            let derives = if all_scalar {
+            let mut visiting = HashSet::from([name.clone()]);
+            let all_copy = variants.iter().all(|v| {
+                v.fields
+                    .iter()
+                    .all(|f| is_copy_type(&f.ty, module, &mut visiting))
+            });
+            let derives = if all_copy {
                 "#[derive(Debug, Clone, Copy, PartialEq)]"
             } else {
                 "#[derive(Debug, Clone, PartialEq)]"
@@ -283,9 +334,8 @@ fn transpile_function(
         .collect();
     for req in &runtime_requires {
         let req_str = transpile_expr(req, &ctx)?;
-        body_code.push_str(&format!(
-            "    debug_assert!({req_str}, \"requires clause failed: {req_str}\");\n"
-        ));
+        let msg = format_assert_message(&format!("requires clause failed: {req_str}"));
+        body_code.push_str(&format!("    debug_assert!({req_str}, {msg});\n"));
         has_entry_checks = true;
     }
 
@@ -323,9 +373,8 @@ fn transpile_function(
         ));
         for ens in &runtime_ensures {
             let ens_str = transpile_expr(ens, &ctx)?;
-            body_code.push_str(&format!(
-                "    debug_assert!({ens_str}, \"ensures clause failed: {ens_str}\");\n"
-            ));
+            let msg = format_assert_message(&format!("ensures clause failed: {ens_str}"));
+            body_code.push_str(&format!("    debug_assert!({ens_str}, {msg});\n"));
         }
         for (rec_name, inv) in &runtime_return_invariants {
             let inv_str = transpile_expr(inv, &ctx)?;
