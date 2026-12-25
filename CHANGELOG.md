@@ -19,7 +19,7 @@ No unreleased changes yet.
 - **Strict Duplicate-Declaration Typechecking**: `crates/axiom-diagnostics/src/typecheck.rs` rejects duplicate types (shared records + enums namespace), record fields, enum variants, effects, effect operations, functions, and parameters (functions + effect operations).
 - CLI developer experience: `axiom doctor [--json]`, `axiom fmt <paths>... [--check]`, multi-path `axiom verify` with `--fail-on-weak` and source-annotated `ParseError` carets, and upgraded `axiom scaffold` starters.
 - Pure `if / else if / else` expression parsing desugared to `Expr::Match` on `Bool`.
-- VS Code extension (`editors/vscode-axiom/` `v1.0.0`), showcase examples (`escrow_ledger.ax`, `rbac_policy.ax`, `rate_limiter.ax`, `hole_quickstart.ax`), and open-source community hygiene (`CONTRIBUTING.md`, `CHANGELOG.md`, GitHub issue/PR templates, and CI dogfood gates).
+- VS Code extension (`editors/vscode-axiom/` `v1.0.0`) with zero-dependency built-in LSP client (`extension.js` + `lsp_client.js`), `.vsix` packaging (`vsce package --no-dependencies`), showcase examples (`escrow_ledger.ax`, `rbac_policy.ax`, `rate_limiter.ax`, `hole_quickstart.ax`), and open-source community hygiene (`CONTRIBUTING.md`, `CHANGELOG.md`, GitHub issue/PR templates, and CI dogfood gates).
 
 ### Changed
 - Promoted workspace crate version and VS Code extension manifest to `1.0.0` with explicit Rust MSRV `1.82` (verification profile `axiom-smt-v11-functional-records-and-enum-datatypes`, Z3 `5.x`).

@@ -1,7 +1,7 @@
 {
   "name": "axiom-lang",
   "displayName": "Axiom",
-  "description": "Syntax highlighting, editing configuration, and snippets for the Axiom (.ax) verified logic language.",
+  "description": "Language support for Axiom (.ax): built-in LSP client (diagnostics, hover contracts, canonical formatting), TextMate highlighting, and snippets.",
   "version": "1.0.0",
   "publisher": "axiom-lang",
   "license": "MIT",
@@ -22,6 +22,10 @@
     "contracts",
     "dsl"
   ],
+  "activationEvents": [
+    "onLanguage:axiom"
+  ],
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
@@ -48,6 +52,27 @@
         "language": "axiom",
         "path": "./snippets/axiom.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "axiom.restartLsp",
+        "title": "Axiom: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Axiom",
+      "properties": {
+        "axiom.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in zero-dependency Axiom LSP client (`axiom lsp`)."
+        },
+        "axiom.lsp.path": {
+          "type": "string",
+          "default": "axiom",
+          "description": "Path to the `axiom` executable used to launch `axiom lsp`."
+        }
+      }
+    }
   }
 }

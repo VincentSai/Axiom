@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 rust-version.workspace = true
 description = "Extracts typed ?hole definitions into isolated JSON contexts for multi-agent synthesis"
 keywords = ["axiom", "synthesis", "holes", "ai-agents", "compiler"]

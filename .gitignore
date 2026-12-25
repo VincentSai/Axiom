@@ -62,6 +62,7 @@ Thumbs.db
 *.aab
 *.unitypackage
 *.app
+*.vsix
 
 # Python cache
 __pycache__/

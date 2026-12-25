@@ -23,6 +23,5 @@ edition = "2021"
 license = "MIT"
 authors = ["Axiom Contributors"]
 repository = "https://github.com/VincentSai/Axiom"
-homepage = "https://github.com/VincentSai/Axiom"
 rust-version = "1.82"
 

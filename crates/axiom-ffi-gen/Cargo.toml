@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 rust-version.workspace = true
 description = "Generates TypeScript declarations, C headers, and Rust C-ABI glue from Axiom modules"
 keywords = ["axiom", "ffi", "typescript", "c-abi", "codegen"]

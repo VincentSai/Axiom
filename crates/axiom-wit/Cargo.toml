@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 rust-version.workspace = true
 description = "Generates WebAssembly Component Model (.wit) interface definitions from Axiom modules"
 keywords = ["axiom", "wasm", "wit", "component-model", "codegen"]

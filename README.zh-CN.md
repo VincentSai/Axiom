@@ -152,7 +152,7 @@ Agent 闭环: Architect (?hole 骨架) -> Worker (表达式填洞) -> Verify -> 
 ## IDE 扩展与 Agent 技能
 
 - **内置语言服务器 (`axiom lsp`)**：基于 stdio 的零依赖 JSON-RPC 2.0 服务，支持打开/编辑时快速静态诊断、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示与规范化格式化。Neovim、Helix、Zed 与 VS Code 的即用配置见 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
-- **VS Code 扩展**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安装（`v1.0.0`），提供 `.ax` TextMate 语法高亮、括号/注释配置以及 **8 个代码片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。说明：该扩展当前仅包含声明式语法/配置/代码片段，尚未打包 TypeScript LSP 客户端封装。
+- **VS Code 扩展**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安装或打包为 `.vsix`（`v1.0.0`，`vsce package --no-dependencies`），内置**零依赖 LSP 客户端**（`extension.js` + `lsp_client.js`，自动拉起 `axiom lsp` 提供诊断、悬停契约与格式化），并提供 `.ax` TextMate 语法高亮、括号/注释配置以及 **8 个代码片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
 - **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向编码 Agent 的开箱即用工作流：
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水线
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 两阶段人机协同契约评审与填洞
@@ -169,7 +169,7 @@ Axiom `v1.0.0` 明确披露其可信边界。在依赖证明结果前请清楚�
 - **Fail-Closed 跳过 `Float`**：IEEE-754 浮点不能由 Z3 的 `Real` 理论健全建模。凡带契约且传递受 `Float` 污染的函数返回 `Skipped`（在 `axiom verify` 中失败）。请对精确计算使用定点 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 与 `Float` 会报 `TypeError`。
 - **仅支持非递归 `Enum` 载荷**：包含递归环、`Float`、`String` 或其他暂不支持载荷类型的 `Enum` 会以 Fail-Closed 方式跳过，绝不发出不健全的 SMT 编码。
 - **`axiom fmt` 不保留注释**：格式化会从解析后的 AST 规范化重新生成源码（并将双分支 `Bool` `match` 还原为惯用的 `if / else if / else`）；原地格式化前请先使用 `--check`。
-- **VS Code 扩展 LSP 客户端**：CLI 已内置 stdio 语言服务器（`axiom lsp`），但随仓分发的 VS Code 扩展目前仅包含语法高亮、编辑器配置与代码片段，尚未内置 TypeScript LSP 客户端封装。
+- **VS Code 扩展尚未上架 Marketplace**：随仓分发的扩展（`editors/vscode-axiom/`）已内置零依赖 LSP 客户端并可通过 `vsce package --no-dependencies` 本地打包 `.vsix`，但尚未发布到 VS Code Marketplace。
 - **规约与意图差距**：Z3 只证明代码符合已写明的契约，不证明契约本身正确表达了业务意图；请配合 `--check-contract-strength --fail-on-weak`（现已优先注入 `"swap if/else branches"` 与 `"drop logical negation (!)"` 变异）与人工评审。
 - **宿主 / FFI 边界**：已声明 `effect` 的宿主实现以及 FFI/WIT/Unity 边界之外的外部代码不在 SMT 证明范围内。`ghost fn` 及引用 `ghost fn` 的契约子句会在所有代码生成目标中被完全擦除。
 - **求解器封存与摘要锁定**：`SealedSolverBinary` 可防范 TOCTOU 替换并记录 SHA-256 溯源摘要，但不会校验通过 `AXIOM_Z3_PATH` 传入的任意二进制的上游厂商签名；在 CI/发布流水线中可通过 `--pin-solver-sha256 <hex>` 在 `axiom doctor`、`axiom verify` 与 `axiom audit-cert` 中锁定预期 Z3 摘要。

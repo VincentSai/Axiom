@@ -1,11 +1,16 @@
 # Axiom VS Code Extension (`v1.0.0`)
 
-Syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for the built-in **`axiom lsp`** language server.
+Built-in LSP client (diagnostics, hover contracts, canonical formatting), syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for Neovim, Helix, and Zed.
 
-> **Scope note**: This VS Code extension (`v1.0.0`) provides declarative language support only (TextMate grammar, editor configuration, and snippets). It does **not** ship a bundled TypeScript LSP client wrapper yet — however, the `axiom` CLI (`v1.0.0`) now includes a zero-dependency stdio Language Server (`axiom lsp`) that you can wire directly into Neovim, Helix, Zed, or a generic VS Code LSP client.
+> **Built-in zero-dependency LSP client**: As of `v1.0.0`, this extension automatically launches `axiom lsp` over stdio (`extension.js` + `lsp_client.js`, zero `node_modules` required) to provide real-time diagnostics, hover contracts, and canonical formatting — and gracefully keeps highlighting/snippets active if `axiom` is not on `PATH`.
 
 ## Features
 
+- **Zero-dependency built-in LSP client** ([extension.js](./extension.js), [lsp_client.js](./lsp_client.js)):
+  - Automatically starts `axiom lsp` when an `.ax` file opens (`axiom.lsp.enabled`, `axiom.lsp.path`, `Axiom: Restart Language Server`)
+  - Fast static diagnostics on open/change (parse, holes, duplicate declarations, type errors) and full effect + Z3 verification on save
+  - Hover contracts/invariants/effects and canonical document formatting
+  - Gracefully falls back to syntax highlighting and snippets if `axiom` is not on `PATH`
 - **Language registration**: Associates `.ax` files with the `axiom` language ID ([package.json](./package.json)).
 - **TextMate syntax highlighting** ([syntaxes/axiom.tmLanguage.json](./syntaxes/axiom.tmLanguage.json)):
   - Line (`//`) and block (`/* ... */`) comments (with `TODO`/`FIXME`/`NOTE`/`SAFETY` highlights)
@@ -66,7 +71,7 @@ New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom
 
 ```bash
 cd editors/vscode-axiom
-npx @vscode/vsce package
+npx @vscode/vsce package --no-dependencies
 code --install-extension axiom-lang-1.0.0.vsix
 ```
 
