@@ -441,3 +441,178 @@ fn falsification_classifies_helper_call_contracts() {
     assert!(strong_rep.mutants_tested > 0);
     assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
 }
+
+#[test]
+fn falsification_classifies_if_else_branch_swap_contracts() {
+    let weak_src = r#"
+        fn pick_nonneg(flag: Bool, a: Int, b: Int) -> Int
+            requires { a >= 0, b >= 0, a < 100, b < 100 }
+            ensures { result >= 0 }
+        {
+            if flag { a } else { b }
+        }
+    "#;
+    let weak_mod = parse_module(weak_src).expect("weak if/else should parse");
+    let weak_rep = check_contract_strength(&weak_mod.functions[0], &weak_mod);
+    assert_eq!(
+        weak_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract for weak if/else contract, got {weak_rep:?}"
+    );
+    assert!(
+        weak_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "swap if/else branches"),
+        "expected swap if/else branches mutant to survive: {:?}",
+        weak_rep.surviving_mutants
+    );
+
+    let reversed_arms_src = r#"
+        fn pick_nonneg_rev(flag: Bool, a: Int, b: Int) -> Int
+            requires { a >= 0, b >= 0, a < 100, b < 100 }
+            ensures { result >= 0 }
+        {
+            match flag {
+                false => b,
+                true => a,
+            }
+        }
+    "#;
+    let rev_mod = parse_module(reversed_arms_src).expect("reversed bool match should parse");
+    let rev_rep = check_contract_strength(&rev_mod.functions[0], &rev_mod);
+    assert_eq!(rev_rep.status, FalsificationStatus::WeakContract);
+    assert!(
+        rev_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "swap if/else branches"),
+        "expected swap if/else branches mutant to survive on reversed arm order: {:?}",
+        rev_rep.surviving_mutants
+    );
+
+    let identical_arms_src = r#"
+        fn pick_same(flag: Bool, a: Int) -> Int
+            requires { a >= 0, a < 100 }
+            ensures { result >= 0 }
+        {
+            if flag { a } else { a }
+        }
+    "#;
+    let same_mod = parse_module(identical_arms_src).expect("identical if/else should parse");
+    let same_rep = check_contract_strength(&same_mod.functions[0], &same_mod);
+    assert!(
+        !same_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "swap if/else branches"),
+        "identical branch bodies should not emit swap if/else branches: {:?}",
+        same_rep.surviving_mutants
+    );
+
+    let strong_src = r#"
+        fn pick_exact(flag: Bool, a: Int, b: Int) -> Int
+            requires { a >= 0, b >= 0, a < 100, b < 100 }
+            ensures { flag => result == a, !flag => result == b }
+        {
+            if flag { a } else { b }
+        }
+    "#;
+    let strong_mod = parse_module(strong_src).expect("strong if/else should parse");
+    let strong_rep = check_contract_strength(&strong_mod.functions[0], &strong_mod);
+    assert_eq!(
+        strong_rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong for exact if/else contract, got {strong_rep:?}"
+    );
+    assert!(strong_rep.mutants_tested > 0);
+    assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
+
+    // Ensure swap if/else branches is prioritized ahead of low-signal literal tweaks
+    // so MAX_MUTANTS cannot starve it.
+    let priority_src = r#"
+        fn literal_heavy(a: Int, flag: Bool, x: Int, y: Int) -> Int
+            requires { a >= 0, a < 100, x >= 1, x <= 2, y >= 1, y <= 2 }
+            ensures { result >= a + 61, result <= a + 62 }
+        {
+            (a + 10 + 20 + 30) + if flag { x } else { y }
+        }
+    "#;
+    let prio_mod = parse_module(priority_src).expect("priority if/else should parse");
+    let prio_rep = check_contract_strength(&prio_mod.functions[0], &prio_mod);
+    assert_eq!(
+        prio_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract when swap if/else branches is prioritized, got {prio_rep:?}"
+    );
+    assert!(
+        prio_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "swap if/else branches"),
+        "expected swap if/else branches mutant to not be starved: {:?}",
+        prio_rep.surviving_mutants
+    );
+}
+
+#[test]
+fn falsification_classifies_logical_not_drop_contracts() {
+    let weak_src = r#"
+        fn flip(flag: Bool) -> Bool
+            ensures { result == true || result == false }
+        {
+            !flag
+        }
+    "#;
+    let weak_mod = parse_module(weak_src).expect("weak !flag should parse");
+    let weak_rep = check_contract_strength(&weak_mod.functions[0], &weak_mod);
+    assert_eq!(
+        weak_rep.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract for weak !flag contract, got {weak_rep:?}"
+    );
+    assert!(
+        weak_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "drop logical negation (!)"),
+        "expected drop logical negation (!) mutant to survive: {:?}",
+        weak_rep.surviving_mutants
+    );
+
+    let nested_weak_src = r#"
+        fn allow_if_not_blocked(ok: Bool, blocked: Bool) -> Bool
+            ensures { result == true || result == false }
+        {
+            ok && !blocked
+        }
+    "#;
+    let nested_mod = parse_module(nested_weak_src).expect("nested ! should parse");
+    let nested_rep = check_contract_strength(&nested_mod.functions[0], &nested_mod);
+    assert_eq!(nested_rep.status, FalsificationStatus::WeakContract);
+    assert!(
+        nested_rep
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "drop logical negation (!)"),
+        "expected nested drop logical negation (!) mutant to survive: {:?}",
+        nested_rep.surviving_mutants
+    );
+
+    let strong_src = r#"
+        fn flip_exact(flag: Bool) -> Bool
+            ensures { result == !flag }
+        {
+            !flag
+        }
+    "#;
+    let strong_mod = parse_module(strong_src).expect("strong !flag should parse");
+    let strong_rep = check_contract_strength(&strong_mod.functions[0], &strong_mod);
+    assert_eq!(
+        strong_rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong for exact !flag contract, got {strong_rep:?}"
+    );
+    assert!(strong_rep.mutants_tested > 0);
+    assert_eq!(strong_rep.mutants_killed, strong_rep.mutants_tested);
+}

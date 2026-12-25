@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use axiom_ast::{
-    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Type, TypeDef,
-    TypeEnv, UnaryOperator, DECIMAL_SCALE,
+    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, MatchArm, Module, Pattern,
+    Type, TypeDef, TypeEnv, UnaryOperator, DECIMAL_SCALE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -248,17 +248,20 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
             push("numeric negation".into(), negated);
         }
         Type::Bool => {
-            let inverted = match &func.body {
+            let (label, inverted) = match &func.body {
                 Expr::UnaryOp {
                     op: UnaryOperator::Not,
                     operand,
-                } => (**operand).clone(),
-                other => Expr::UnaryOp {
-                    op: UnaryOperator::Not,
-                    operand: Box::new(other.clone()),
-                },
+                } => ("drop logical negation (!)", (**operand).clone()),
+                other => (
+                    "boolean negation",
+                    Expr::UnaryOp {
+                        op: UnaryOperator::Not,
+                        operand: Box::new(other.clone()),
+                    },
+                ),
             };
-            push("boolean negation".into(), inverted);
+            push(label.into(), inverted);
         }
         _ => {}
     }
@@ -270,7 +273,18 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
     collect_structural_mutants(&func.body, &mut env, &mut |mutation, body| {
         structural.push((mutation, body));
     });
-    for (mutation, body) in structural {
+    // Prioritize high-signal branch-swap and logical-negation-drop mutants so
+    // lower-signal literal tweaks cannot starve them out of MAX_MUTANTS.
+    let mut high_priority = Vec::new();
+    let mut rest = Vec::new();
+    for entry in structural {
+        if entry.0 == "swap if/else branches" || entry.0 == "drop logical negation (!)" {
+            high_priority.push(entry);
+        } else {
+            rest.push(entry);
+        }
+    }
+    for (mutation, body) in high_priority.into_iter().chain(rest) {
         if !push(mutation, body) {
             break;
         }
@@ -404,6 +418,9 @@ fn collect_structural_mutants(
             });
         }
         Expr::UnaryOp { op, operand } => {
+            if *op == UnaryOperator::Not {
+                emit("drop logical negation (!)".into(), (**operand).clone());
+            }
             collect_structural_mutants(operand, env, &mut |mutation, new_op| {
                 emit(
                     mutation,
@@ -460,6 +477,20 @@ fn collect_structural_mutants(
             env.pop_scope();
         }
         Expr::Match { target, arms } => {
+            if is_bool_if_else(arms) && arms[0].body != arms[1].body {
+                let mut swapped_arms = arms.clone();
+                let body_0 = arms[0].body.clone();
+                let body_1 = arms[1].body.clone();
+                swapped_arms[0].body = body_1;
+                swapped_arms[1].body = body_0;
+                emit(
+                    "swap if/else branches".into(),
+                    Expr::Match {
+                        target: target.clone(),
+                        arms: swapped_arms,
+                    },
+                );
+            }
             for (idx, arm) in arms.iter().enumerate() {
                 collect_structural_mutants(&arm.body, env, &mut |mutation, new_body| {
                     let mut new_arms = arms.clone();
@@ -757,6 +788,22 @@ fn emit_value_mutants(
         }
         _ => {}
     }
+}
+
+fn is_bool_if_else(arms: &[MatchArm]) -> bool {
+    if arms.len() != 2 {
+        return false;
+    }
+    matches!(
+        (&arms[0].pattern, &arms[1].pattern),
+        (
+            Pattern::Literal(Literal::Bool(true)),
+            Pattern::Literal(Literal::Bool(false))
+        ) | (
+            Pattern::Literal(Literal::Bool(false)),
+            Pattern::Literal(Literal::Bool(true))
+        )
+    )
 }
 
 fn flip_binary_op(op: &BinaryOperator) -> Option<(BinaryOperator, &'static str)> {
