@@ -87,8 +87,10 @@ cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.r
 cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
-# 5. 檢查規範化 AST 格式（注意：原地格式化不保留註解）
-cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
+# 5. 對新檔案/暫存檔執行規範化 AST 格式化並校驗（會移除註解並將 if/else 脫糖為 match；
+#    對含註解的範例檔案如 examples/escrow_ledger.ax 執行 --check 會以退出碼 1 返回）
+cargo run -p axiom-cli -- fmt path/to/my_module.ax
+cargo run -p axiom-cli -- fmt path/to/my_module.ax --check
 ```
 
 > **Windows PowerShell 5.1**：多行續行請使用反引號 `` ` ``（或寫成單行），多條指令請用 `;` 配合 `if ($LASTEXITCODE -eq 0) { ... }` 連接，不要使用 `&&`。
