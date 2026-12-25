@@ -608,6 +608,9 @@ impl<'a> Parser<'a> {
         if self.starts_word("match") {
             return self.parse_match();
         }
+        if self.starts_word("if") {
+            return self.parse_if_expr();
+        }
         if self.consume_char('(') {
             if self.consume_char(')') {
                 return Ok(Expr::Literal(Literal::Unit));
@@ -616,24 +619,8 @@ impl<'a> Parser<'a> {
             self.expect_char(')')?;
             return Ok(expr);
         }
-        if self.consume_char('{') {
-            if self.consume_text("...") {
-                let base = self.parse_expression()?;
-                let updates = if self.consume_char('}') {
-                    Vec::new()
-                } else {
-                    self.expect_char(',')?;
-                    self.parse_record_fields()?
-                };
-                return Ok(Expr::RecordUpdate {
-                    base: Box::new(base),
-                    updates,
-                });
-            } else {
-                let block = self.parse_block_contents()?;
-                self.expect_char('}')?;
-                return Ok(block);
-            }
+        if self.peek_char() == Some('{') {
+            return self.parse_brace_expr();
         }
         if self.peek_char() == Some('"') {
             return self.parse_string();
@@ -688,6 +675,95 @@ impl<'a> Parser<'a> {
             target: Box::new(target),
             arms,
         })
+    }
+
+    fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
+        let start_offset = self.offset;
+        self.expect_word("if")?;
+        let previous_allow_record_init = self.allow_record_init;
+        self.allow_record_init = false;
+        let condition = self.parse_expression();
+        self.allow_record_init = previous_allow_record_init;
+        let condition = match condition {
+            Ok(expr) => expr,
+            Err(err) => {
+                self.offset = start_offset;
+                return Err(err);
+            }
+        };
+
+        let then_branch = match self.parse_if_branch() {
+            Ok(expr) => expr,
+            Err(err) => {
+                self.offset = start_offset;
+                return Err(err);
+            }
+        };
+
+        if !self.starts_word("else") {
+            let err = self.error("expected `else` for pure `if` expression");
+            self.offset = start_offset;
+            return Err(err);
+        }
+        self.expect_word("else")?;
+
+        let else_branch = if self.starts_word("if") {
+            self.parse_if_expr()
+        } else if self.peek_char() == Some('{') {
+            self.parse_if_branch()
+        } else {
+            Err(self.error("expected `if` or `{` after `else`"))
+        };
+        let else_branch = match else_branch {
+            Ok(expr) => expr,
+            Err(err) => {
+                self.offset = start_offset;
+                return Err(err);
+            }
+        };
+
+        Ok(Expr::Match {
+            target: Box::new(condition),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Literal(Literal::Bool(true)),
+                    body: then_branch,
+                },
+                MatchArm {
+                    pattern: Pattern::Literal(Literal::Bool(false)),
+                    body: else_branch,
+                },
+            ],
+        })
+    }
+
+    fn parse_if_branch(&mut self) -> Result<Expr, ParseError> {
+        let previous_allow_record_init = self.allow_record_init;
+        self.allow_record_init = true;
+        let result = self.parse_brace_expr();
+        self.allow_record_init = previous_allow_record_init;
+        result
+    }
+
+    fn parse_brace_expr(&mut self) -> Result<Expr, ParseError> {
+        self.expect_char('{')?;
+        if self.consume_text("...") {
+            let base = self.parse_expression()?;
+            let updates = if self.consume_char('}') {
+                Vec::new()
+            } else {
+                self.expect_char(',')?;
+                self.parse_record_fields()?
+            };
+            Ok(Expr::RecordUpdate {
+                base: Box::new(base),
+                updates,
+            })
+        } else {
+            let block = self.parse_block_contents()?;
+            self.expect_char('}')?;
+            Ok(block)
+        }
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
