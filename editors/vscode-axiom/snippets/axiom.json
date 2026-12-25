@@ -1,0 +1,85 @@
+{
+  "Contracted Function": {
+    "prefix": "fn-contract",
+    "body": [
+      "fn ${1:name}(${2:x}: ${3:Int}) -> ${4:Int}",
+      "    requires {",
+      "        ${5:x >= 0},",
+      "    }",
+      "    ensures {",
+      "        ${6:result >= 0},",
+      "    }",
+      "{",
+      "    ?${1:name}_h0$0",
+      "}"
+    ],
+    "description": "Define a pure function with requires/ensures formal contracts"
+  },
+  "Record Type with Invariant": {
+    "prefix": "type-inv",
+    "body": [
+      "type ${1:Account} = {",
+      "    ${2:id}: ${3:Int},",
+      "    ${4:balance}: ${5:Decimal},",
+      "} invariant {",
+      "    ${6:balance >= 0.0d},",
+      "}"
+    ],
+    "description": "Define an immutable record type with formal invariant clauses"
+  },
+  "Ghost Function": {
+    "prefix": "ghost-fn",
+    "body": [
+      "ghost fn ${1:helper}(${2:a}: ${3:Int}, ${4:b}: ${5:Int}) -> ${6:Int} {",
+      "    ${0:a + b}",
+      "}"
+    ],
+    "description": "Define a specification-only ghost function (erased during codegen)"
+  },
+  "Enum Match": {
+    "prefix": "enum-match",
+    "body": [
+      "match ${1:value} {",
+      "    ${2:VariantA} => ${3:result_a},",
+      "    ${4:VariantB}(${5:x}) => ${0:x},",
+      "}"
+    ],
+    "description": "Pattern match over an enum value"
+  },
+  "Effectful Function": {
+    "prefix": "effect-fn",
+    "body": [
+      "fn ${1:name}(${2:arg}: ${3:Int}) -> ${4:Int}",
+      "    with [${5:EffectName}]",
+      "{",
+      "    ?${1:name}_h0$0",
+      "}"
+    ],
+    "description": "Define a function with explicit algebraic effect permissions"
+  },
+  "Synthesis Hole": {
+    "prefix": "hole",
+    "body": [
+      "?${1:hole_name}"
+    ],
+    "description": "Insert an Axiom synthesis hole for worker extraction and completion"
+  },
+  "Effect Declaration": {
+    "prefix": "effect-def",
+    "body": [
+      "effect ${1:EffectName} {",
+      "    fn ${2:op}(${3:arg}: ${4:Int}): ${5:Int}",
+      "}"
+    ],
+    "description": "Declare a module-level algebraic effect interface"
+  },
+  "Enum Type": {
+    "prefix": "enum-def",
+    "body": [
+      "type ${1:Outcome} =",
+      "    | ${2:Success}(${3:value}: ${4:Int})",
+      "    | ${5:Failure}"
+    ],
+    "description": "Define an algebraic data type (enum)"
+  }
+}
