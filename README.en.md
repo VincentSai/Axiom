@@ -1,135 +1,167 @@
-# Axiom: AI-Native Verified Logic Layer & Runtime
+# Axiom
+
+**An AI-native, pure-function DSL with Z3 formal verification, contract falsification, and multi-agent `?hole` synthesis.**
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+>
+> *This file mirrors [`README.md`](README.md).* · **Status**: Pre-1.0 (`v0.1.0`) · **Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **License**: [MIT](LICENSE)
 
 ---
 
-> **Axiom** is a restricted pure-function DSL and formal verification pipeline prototype designed specifically for **AI Agent Collaboration**.  
-> **Core Strategic Positioning**: **Not a replacement for general-purpose languages (Rust / C# / TypeScript)**, but in deep symbiosis with them. Axiom focuses exclusively on the **core deterministic logic layer** where AI generation benefits most from constrained search spaces and mathematical contract defenses (combat pipelines, state transitions, rule evaluations, permission checks), while seamlessly transpiling and embedding into Rust, Unity C#, WebAssembly, and C.  
-> **Core Value Proposition**: Constraining LLM generation spaces via pure expressions and strong contracts; eliminating long-context token waste via hole-driven localization; and enabling closed-loop self-healing via SMT counterexample feedback.  
-> **Objective Verification Boundary**: Formal theorem proving guarantees only that code satisfies specified formal contracts, not that contracts perfectly mirror human business intent. Axiom is an evolving engineering prototype that stands alongside mature verification frameworks (e.g. Dafny, F*, Kani), exploring lightweight, LLM-specialized verification pipelines.
+Axiom does **not** replace Rust, C#, or TypeScript. It isolates the small, deterministic core of a system — ledgers, state transitions, permission policies, gameplay rules — where AI agents can fill typed `?hole` expressions under SMT contracts, prove safety with Microsoft Z3, and emit verified code to Rust, TypeScript/C FFI, WebAssembly (WIT), or Unity C#.
 
----
+```axiom
+type Account = { id: Int, balance: Decimal }
+    invariant { balance >= 0.0d }
 
-## 🌟 Architecture & Symbiotic Model
-
+fn withdraw(acc: Account, amount: Decimal) -> Account
+    requires { amount > 0.0d }
+    ensures {
+        result.id == acc.id,
+        (acc.balance >= amount && result.balance == acc.balance - amount)
+            || (acc.balance < amount && result.balance == acc.balance),
+    }
+{
+    if acc.balance >= amount {
+        { ...acc, balance: acc.balance - amount }
+    } else {
+        acc
+    }
+}
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│               Host Presentation / Engine Layer                  │
-│       Unity / C#  •  Web / TypeScript  •  Native Rust / C       │
-└───────────────────────────────┬─────────────────────────────────┘
-                                │ FFI / Native Bridge / WASM
-                                ▼
-┌─────────────────────────────────────────────────────────────────┐
-│               Axiom Verified Logic Layer (Axiom Core)           │
-│  • Pure Functions (Restricted Pure Expressions)                 │
-│  • Algebraic Effects (Explicit Side-Effect Isolation)           │
-│  • SMT Formal Contracts (Theorem Proving & Counterexamples)     │
-│  • Hole-Driven Micro-Workers & Task Pools                       │
-└─────────────────────────────────────────────────────────────────┘
-```
 
-When building game logic and mission-critical systems with AI agents, traditional general-purpose languages face major hurdles:
-- **Runaway State & Hidden Regressions**: Implicit global state and unconstrained side effects cause AI-generated code to harbor latent boundary bugs and behavioral drift.
-- **Context Bloat & Attention Degradation**: Forcing LLM agents to repeatedly read and edit massive monolithic files wastes tokens and invites hallucinations.
-- **Testing Limits vs Mathematical Proofs**: Hand-written unit tests can only sample inputs, whereas constrained functions checked by SMT can be systematically searched for counterexamples.
-
-**Axiom** addresses these challenges with a streamlined pipeline:
-1. **Pure Functions + Algebraic Effects**: Core logic is expressed as pure immutable state transformations; host IO and side effects are declared explicitly via Effects, with the transpiler generating native Rust traits.
-2. **SMT-LIB2 / Microsoft Z3 Theorem Proving**: Built-in `requires` / `ensures` contracts are compiled to standard SMT-LIB2 scripts to prove properties or extract counterexamples; a lightweight local interval engine also provides discrete grid validation.
-3. **Hole-Driven Development**: Declare unimplemented points with `?hole`. The compiler mechanically slices the AST into isolated task units, allowing micro-workers to operate in minimal local contexts.
-4. **Multi-Agent Task Pool Prototype (`axiom pool`)**: In-memory task coordination prototype for managing candidate submissions, automated SMT counterexample filtering, and verified code assembly.
-5. **Unity Zero-Copy Double-Buffer Bridge (`axiom bridge`)**: Transpile to Rust and compile to native C-ABI libraries with automatic C# P/Invoke bindings and contiguous memory snapshots.
+In 17 lines, Axiom enforces immutable records, exact fixed-point `Decimal` (`0.0d`, `i64` micros), automatic input/output `invariant` obligations, pure `if / else` expressions (desugared to `match` on `Bool`), and Z3-verified postconditions covering both branches.
 
 ---
 
-## 🔬 Empirical Scientific Evaluation: Single-Variable A/B Eval Suite
+## Why Axiom
 
-A common question is: *“Are Axiom’s token savings and reliability gains genuinely from the language representation, or simply from breaking tasks down into micro-workers?”*
+| Capability | Axiom | Rust + Kani | Dafny / F* | Unit Tests |
+| :--- | :--- | :--- | :--- | :--- |
+| **Z3 / SMT proof** | Built-in SMT-LIB2 + sealed Z3 (`unsat`, vacuity & overflow checks) | Bounded model checking (CBMC) on full Rust | Full SMT/dependent-type theorem proving | None (sampled inputs only) |
+| **Contract falsification** | Built-in `--check-contract-strength` & `--fail-on-weak` mutation testing | External tooling | External / manual | Manual mutation testing |
+| **Agent `?hole` synthesis & self-healing** | First-class `?hole`, isolated `HoleTask` JSON, `axiom pool solve`, per-obligation feedback | Not built in | Not built in | Manual retry loop |
+| **Explicit side effects** | Module `effect` declarations + `with [...]`; forbids `std::`/`core::`/`alloc::` | Full Rust (unsafe/IO allowed unless restricted) | Pure / effectful depending on dialect | Unconstrained |
+| **Codegen targets** | Rust, TypeScript `.d.ts`, C `.h`, Rust C-ABI, WIT, Unity C# double-buffer bridge | Native Rust binary/crate | C#/Go/JS/Python/Rust/C extraction | Host language only |
+| **Maturity & caveats** | Pre-1.0 prototype; pure non-recursive subset, fail-closed `Float` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
 
-To scientifically decouple these variables, we established a rigorous **Single-Variable A/B Benchmark Eval Suite** located in [`examples/benchmark_eval/`](examples/benchmark_eval/):
-- **Golden Task Suite ([`golden_tasks.json`](examples/benchmark_eval/golden_tasks.json))**: 20 golden domain algorithm tasks spanning spatial geometry, non-linear resistance, combat mechanics, loot drop state machines, and world simulation.
-- **Three-Group Controlled Protocol ([`prompt_templates.md`](examples/benchmark_eval/protocols/prompt_templates.md))**:
-  1. **Group 1**: Traditional monolithic file workflow (Rust Monolith, large context);
-  2. **Group 2 (Critical Decoupling)**: Traditional single-function micro-tasks (Rust Micro-Worker, eliminating task granularity differences);
-  3. **Group 3**: Axiom contract hole pipeline (Axiom Hole Pipeline, powered by formal contracts and SMT verification).
-- **Official API Runner ([`eval_runner.py`](examples/benchmark_eval/eval_runner.py))**:
-  Powered directly by the official Google Gemini REST API (`countTokens` and `generateContent`), **measuring genuine physical tokens via the official tokenizer and usageMetadata**, strictly eliminating subjective or unverified claims. Anyone can run the reproduction suite with `GEMINI_API_KEY`.
-
----
-
-## 🎮 Hands-On Demo: Axiom Survivors
-
-Explore a production-grade 2D Roguelike Survivor game in [`examples/game_survivor/`](examples/game_survivor/):
-- **Verifiable Logic Core ([`survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax))**: 15 pure functions and formal contracts covering movement, Euler projectile physics, Euclidean circle collisions, damage reduction, and level progression.
-- **Unity Presentation ([`SurvivorGameController.cs`](examples/game_survivor/Assets/Scripts/Gameplay/SurvivorGameController.cs))**: Zero-setup bootstrapping, procedural sprite rendering, smooth camera follow, and instantaneous restart on death.
-- **Zero-GC Double-Buffer Sync**: Contiguous fixed-buffer memory transfer running at 60+ FPS between native Rust and Unity.
+> **Honest framing**: Axiom explores a lightweight, LLM-friendly verification loop alongside mature verifiers like Dafny, F*, and Kani. Formal proof only guarantees compliance with the **written** contract — not that the contract matches human intent.
 
 ---
 
-## 🚀 Installation & Build
+## Self-Hosted Verification Proof
 
-Build and install the `axiom` CLI toolchain locally via Cargo:
+Axiom verifies its own fail-closed verification and emit gate policy in [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax):
+
+- Defines the 11-variant `GateStatus` algebraic enum (`Proved`, `Tested`, `Sampled`, `ContractViolation`, `VacuousContract`, `Skipped`, `Unknown`, `TypeError`, `EffectViolation`, `ParseError`, `UnresolvedHole`).
+- `verify_status_passes` — **Z3-proved**, **10/10 mutants killed** under mutation falsification.
+- `emit_gate_allows` — **Z3-proved**, **2/2 mutants killed** under mutation falsification.
+- Transpiled verbatim to [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs) and enforced directly by `axiom-diagnostics` and `axiom verify`.
+
+---
+
+## 60-Second Quickstart
+
+**Prerequisites**: Rust (stable) and Z3 on `PATH` (see [CONTRIBUTING.md](CONTRIBUTING.md#installing-z3) for install commands).
 
 ```bash
-# Install axiom CLI to your PATH
-cargo install --path crates/axiom-cli
+# 1. Check toolchain health & sealed Z3 SHA-256 provenance
+cargo run -p axiom-cli -- doctor
+cargo run -p axiom-cli -- doctor --json
+cargo run -p axiom-cli -- solver-info --json
 
-# Verify installation
-axiom --help
+# 2. Strictly verify the self-hosted gate policy + showcase modules with mutation falsification
+cargo run -p axiom-cli -- verify \
+  crates/axiom-diagnostics/ax/gate_policy.ax \
+  examples/escrow_ledger.ax \
+  examples/rbac_policy.ax \
+  examples/rate_limiter.ax \
+  --strict --check-contract-strength --fail-on-weak
+
+# 3. Extract a ?hole task and run the built-in self-healing loop
+cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
+cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3
+
+# 4. Emit verified Rust, TypeScript FFI declarations, and WebAssembly Component WIT
+cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
+cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
+
+# 5. Check canonical AST formatting (note: comments are not preserved when formatting in place)
+cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
 ```
 
----
-
-## 🎨 IDE Support & Tooling
-
-- **VS Code Extension (WIP)**: Language Server Protocol (LSP) and TextMate syntax highlighting are in active development ([`editors/vscode-axiom`](editors/vscode-axiom)).
-- **Recommended Workflow**: Use `axiom check` and `axiom verify` directly from your editor’s integrated terminal.
+> **Windows PowerShell 5.1**: Put multi-line commands on one line (PowerShell uses `` ` `` rather than `\`) and chain separate commands with `;` plus `if ($LASTEXITCODE -eq 0) { ... }` instead of `&&`.
 
 ---
 
-## 💻 CLI Toolchain Quickstart
+## Showcase Examples
 
-```powershell
-# 1. Type checking and hole discovery
-axiom check examples/transfer.ax
+| Example | Domain | Highlights |
+| :--- | :--- | :--- |
+| [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | Financial escrow | `Decimal`, Record `invariant`, `Enum`, `ghost fn`, `if / else` |
+| [`examples/rbac_policy.ax`](examples/rbac_policy.ax) | Access control (RBAC) | Non-recursive `Enum`, Record `invariant`, `match` / `if / else` |
+| [`examples/rate_limiter.ax`](examples/rate_limiter.ax) | Token-bucket rate limiter | Record `invariant`, `ghost fn`, `if / else` |
+| [`examples/hole_quickstart.ax`](examples/hole_quickstart.ax) | Hole synthesis quickstart | `safe_abs(x: Int) -> Int` with `?abs_hole`, solved via `pool solve --engine mock` |
+| [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | Self-hosted gate policy | 11-variant `GateStatus`, proved + mutation-tested compiler gate |
+| [`examples/transfer.ax`](examples/transfer.ax) | Account transfer service | Explicit `effect` declarations (`Database`, `Clock`, `AuditLog`) |
+| [`examples/game_loop.ax`](examples/game_loop.ax) | Frame-stepping game loop | Immutable state updates + `Render` / `Input` effects |
+| [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15-function game core + zero-GC double-buffer C# bridge ([README](examples/game_survivor/README.md)) |
+| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 200-function stress suite | Large-module verification & hole-pool benchmark ([report](examples/benchmark_200/Benchmark_ax.md)) |
 
-# 2. Formal contract verification (Z3 auto-detection, fallback internal solver, --strict mode)
-axiom verify examples/benchmark_200/ax/engine_200.ax
-axiom verify examples/benchmark_200/ax/engine_200.ax --strict
+---
 
-# 3. Multi-agent task pool coordination
-axiom pool status examples/benchmark_200/ax/engine_200_holes.ax
-axiom pool submit examples/math.ax --hole calc_h0 --expr "x + 1"
-axiom pool assemble examples/math.ax --solutions solutions.json -o math_verified.ax
+## Architecture at a Glance
 
-# 4. SMT-LIB2 query export for external solvers (Z3 / CVC5)
-axiom export-smt2 examples/transfer.ax -o transfer.smt2
-
-# 5. Extract structured hole tasks JSON for concurrent worker agents
-axiom extract-holes examples/transfer.ax --out-dir .scratch/hole-tasks
-
-# 6. Unity native bridge generation with double buffering
-axiom bridge examples/game_survivor/ax/survivor_core.ax --target unity --out examples/game_survivor/Assets/Scripts/AxiomBridge --library-name axiom_survivor
-
-# 7. Transpile to standalone Rust and compile with native rustc
-axiom emit-rust examples/game_loop.ax -o game_loop.rs
-rustc --crate-type lib game_loop.rs -o game_loop.rlib
-
-# 8. Export multi-language bindings (TypeScript / C / WIT)
-axiom export-ffi examples/game_loop.ax --lang ts -o game_loop.d.ts
-axiom export-ffi examples/game_loop.ax --lang c -o game_loop.h
-axiom export-wit examples/transfer.ax --package axiom:transfer -o transfer.wit
+```text
+Host Layer:  Unity / C#  ·  Web / TypeScript  ·  Native Rust / C  ·  WASM (WIT)
+                              ▲  FFI / WIT / Double-Buffer Bridge
+                              │
+Axiom Core:  Pure Functions · Explicit Effects · Decimal · Record Invariants · ghost fn
+             Sealed Z3 SMT-LIB2 Verifier · Contract Falsification · AST CAS & 3-Way Merge
+                              ▲  HoleTask JSON / ObligationReport feedback
+                              │
+Agent Loop:  Architect (?hole skeleton) -> Worker (expression) -> Verify -> Healer
 ```
 
+Additional documentation:
+- [Language Specification Draft](docs/SPECIFICATION.md)
+- [Multi-Agent Workflow & AST Storage](docs/MULTI_AGENT_WORKFLOW.md)
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [Evaluation Report (A/B Benchmark Suite)](examples/benchmark_eval/EVALUATION_REPORT.md)
+- [Research Language Comparison](docs/RESEARCH_LANGUAGE_COMPARISON.md)
+
 ---
 
-## 📂 Documentation
+## IDE & Agent Skills
 
-- 🔬 [Single-Variable A/B Evaluation Suite (examples/benchmark_eval/README.md)](examples/benchmark_eval/README.md)
-- 📊 [200-Function Stress Benchmark (examples/benchmark_200/Benchmark_ax.md)](examples/benchmark_200/Benchmark_ax.md)
-- 📘 [Architecture Whitepaper (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
-- 📝 [Language Specification Draft (docs/SPECIFICATION.md)](docs/SPECIFICATION.md)
-- 🤖 [Multi-Agent Workflow & AST Storage (docs/MULTI_AGENT_WORKFLOW.md)](docs/MULTI_AGENT_WORKFLOW.md)
-- 🗺️ [Project Roadmap (docs/ROADMAP.md)](docs/ROADMAP.md)
-- 👾 [Axiom Survivors Unity Project (examples/game_survivor/)](examples/game_survivor/README.md)
+- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally with TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`). Full LSP diagnostics (inline type/effect/SMT counterexamples) are on the roadmap; use `axiom check` / `axiom verify` from the terminal or a VS Code build task today.
+- **Agent skills** ([`skills/README.md`](skills/README.md)): Drop-in workflows for coding agents:
+  - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — end-to-end Architect → Worker → Verify → Healer pipeline
+  - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — two-stage human-in-the-loop contract review and hole filling
+  - [`skills/axiom-architect/SKILL.md`](skills/axiom-architect/SKILL.md) — ADT, Record `invariant`, `ghost fn`, Effect, Contract, and `?hole` design
+  - [`skills/axiom-worker/SKILL.md`](skills/axiom-worker/SKILL.md) — minimal-context single-expression `?hole` implementation
+  - [`skills/axiom-healer/SKILL.md`](skills/axiom-healer/SKILL.md) — counterexample and per-obligation (`ObligationReport`) repair guide
+
+---
+
+## Honest Boundaries & TCB
+
+Axiom is a **pre-1.0 research and engineering tool**. Know its exact boundaries before relying on it (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
+
+- **Fail-closed `Float` skip**: IEEE-754 `Float` is not soundly modeled by Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `Skipped` (and fail `axiom verify`). Use fixed-point `Decimal` (`0.0d`, `i64` micros) for exact contracted math; mixing `Decimal` and `Float` is a `TypeError`.
+- **Non-recursive `Enum` payloads only**: `Enum` definitions with recursive cycles, `Float`, `String`, or other unsupported payload sorts are skipped fail-closed rather than emitting unsound SMT encodings.
+- **`axiom fmt` does not preserve comments**: Formatting regenerates source canonically from the parsed AST. Run `--check` first or keep comments in separate docs if needed.
+- **No full LSP yet**: The VS Code extension provides highlighting, editor config, and snippets only — not live diagnostics, hover, or go-to-definition.
+- **Spec-vs-intent gap**: Z3 proves your code matches the written contract, not that the contract captures business intent. Use `--check-contract-strength --fail-on-weak` and human review to catch weak specs.
+- **Host/FFI boundaries**: Declared `effect` implementations and host runtime code outside the Axiom module sit outside the SMT proof boundary. `ghost fn` declarations and ghost-calling contract clauses are erased from all codegen targets.
+- **Solver sealing**: `SealedSolverBinary` guards against TOCTOU swapping and records SHA-256 provenance, but does not verify upstream vendor signatures on arbitrary `AXIOM_Z3_PATH` binaries.
+
+---
+
+## Contributing & License
+
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI gates, and contract-lock rules.
+- **Agent operating rules**: See [AGENTS.md](AGENTS.md) for repository commands, hard engineering rules, and the workspace crate map.
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for milestone history (`v0.1.0`, verification profile `v11`).
+- **License**: Released under the [MIT License](LICENSE).

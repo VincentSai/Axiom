@@ -234,3 +234,39 @@ fn area(shape: Shape) -> Float {
     }
 }
 ```
+
+### 6.1 纯 `if / else if / else` 表达式
+Axiom 支持纯函数式的 `if / else if / else` 表达式作为 `Bool` 穷尽匹配的语法糖：
+
+```axiom
+if acc.balance >= amount {
+    { ...acc, balance: acc.balance - amount }
+} else if amount == 0.0d {
+    acc
+} else {
+    acc
+}
+```
+
+- **解析脱糖规则**（见 `crates/axiom-parser/src/lib.rs`）：每个 `if cond { then_branch } else { else_branch }` 直接脱糖为 `Expr::Match`：
+  ```rust
+  Expr::Match {
+      target: Box::new(cond),
+      arms: vec![
+          MatchArm { pattern: Pattern::Literal(Literal::Bool(true)), body: then_branch },
+          MatchArm { pattern: Pattern::Literal(Literal::Bool(false)), body: else_branch },
+      ],
+  }
+  ```
+- **必需 `else` 分支**：纯表达式必须有返回值，省略 `else` 会报 `ParseError`（`expected \`else\` for pure \`if\` expression`）。
+- **`else` 续接约束**：`else` 之后必须紧跟 `if`（链式 `else if`）或 `{`（分支代码块）；条件表达式中禁用裸 Record 字面量初始化（避免与分支 `{` 歧义），分支代码块内恢复允许。
+
+---
+
+## 7. CLI 验证与开发体验命令
+
+以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
+
+- `axiom doctor [--json]`：检查 `axiom` 版本、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 求解器可用性与 SHA-256、`rustc` 及 `cargo` 状态；Z3 不可用时以非零状态退出。
+- `axiom fmt <paths>... [--check]`：递归发现目标文件或目录下的 `.ax` 文件，从 AST 规范化重排源码；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。**注意**：基于 AST 的规范化格式化**不保留源码注释**。
+- `axiom verify <paths>... [--json] [--strict] [--check-contract-strength] [--fail-on-weak]`：支持多文件或目录递归发现 `.ax` 文件。`--fail-on-weak` 会隐式开启变异式契约强度检验（`--check-contract-strength`），一旦检测到任意 `FalsificationStatus::WeakContract` 即以非零状态退出。

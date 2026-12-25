@@ -1,133 +1,167 @@
-# Axiom: 面向 AI 协作的可验证逻辑中间层与运行时 (AI-Native Verified Logic Layer)
+# Axiom
+
+**面向 AI 协作的受限纯函数 DSL：内置 Z3 形式化证明、契约变异检验与多 Agent `?hole` 综合自愈。**
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
+>
+> **状态**: 1.0 之前的工程研究工具 (`v0.1.0`) · **验证 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **许可**: [MIT](LICENSE)
 
 ---
 
-> **Axiom** 是一个专门面向 **AI 协作的受限纯函数 DSL 与形式化验证流水线原型**。  
-> **核心战略定位**：**不替代通用语言 (Rust / C# / TypeScript)**，而是与其深度共生——Axiom 专注于最适合 AI 生成、最需要确定性防御的核心逻辑层（数值管线、状态机转移、规则判定、权限校验），外围无缝转译并嵌入 Rust、Unity C#、WASM 与 C。  
-> **核心价值取向**：通过受限纯表达式与充要契约收敛 LLM 生成空间；通过打洞任务局部化降低上下文与 Token 消耗；通过 SMT 求解器提供机器可读的具体反例实现闭环自愈。  
-> **客观边界说明**：形式化定理证明只能证明代码符合形式化契约，无法证明契约等同于人类真实业务意图；Axiom 处于工程验证与演进阶段，平视成熟的 formal verification 工具（如 Dafny, F*, Kani），致力于探索 LLM 时代的专用轻量化验证工具链。
+Axiom **不替代** Rust、C# 或 TypeScript。它将系统中最关键、最适合 AI 生成的确定性核心层（账本结算、状态转移、权限策略、游戏核心规则）隔离出来：由 Agent 在 SMT 契约约束下填充强类型 `?hole` 表达式，经 Microsoft Z3 形式化证明与变异检验后，转译输出至 Rust、TypeScript/C FFI、WebAssembly (WIT) 或 Unity C#。
 
----
+```axiom
+type Account = { id: Int, balance: Decimal }
+    invariant { balance >= 0.0d }
 
-## 🌟 核心设计理念与共生架构
-
+fn withdraw(acc: Account, amount: Decimal) -> Account
+    requires { amount > 0.0d }
+    ensures {
+        result.id == acc.id,
+        (acc.balance >= amount && result.balance == acc.balance - amount)
+            || (acc.balance < amount && result.balance == acc.balance),
+    }
+{
+    if acc.balance >= amount {
+        { ...acc, balance: acc.balance - amount }
+    } else {
+        acc
+    }
+}
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│               Host Presentation / Engine Layer                  │
-│       Unity / C#  •  Web / TypeScript  •  Native Rust / C       │
-└───────────────────────────────┬─────────────────────────────────┘
-                                │ FFI / Native Bridge / WASM
-                                ▼
-┌─────────────────────────────────────────────────────────────────┐
-│               Axiom Verified Logic Layer (Axiom 内核)            │
-│  • Pure Functions (受限纯表达式)   • Algebraic Effects (副作用显式隔离)│
-│  • SMT Contracts (契约证明与反例提取) • Hole-Driven Micro-Workers        │
-└─────────────────────────────────────────────────────────────────┘
-```
 
-在 AI 辅助核心业务与游戏逻辑开发的场景中，传统的通用编程语言存在若干痛点：
-- **状态失控与边界隐患**：隐式全局状态和未受约束的副作用导致 AI 生成的代码容易产生隐藏边界 Bug 和行为失控。
-- **上下文膨胀与注意力发散**：让 Agent 在庞大工程长文件中反复通读和修改，极易导致 Token 浪费与注意力衰减。
-- **测试有限性 vs 形式化契约**：手写单元测试只能抽样验证，而受限函数辅以 SMT 可在全域排查反例。
-
-**Axiom** 围绕这些痛点探索了轻量化流水线：
-1. **纯函数 + 显式代数效应 (Algebraic Effects)**：计算逻辑受限于无副作用的纯状态转移；宿主 IO 与副作用通过 Effect 显式声明并在转译端生成原生 Trait。
-2. **SMT-LIB2 / Microsoft Z3 定理证明**：内置 `requires` / `ensures` 契约，可导出标准 SMT-LIB2 并调用 Z3 证明或提取反例；本地亦提供轻量符号区间引擎支持离散采样。
-3. **微型打洞协作 (Hole-Driven Development)**：通过 `?hole` 声明待实现点，编译器机械化拆解出独立的结构化任务，让 Agent 在极简局部上下文中精准填空。
-4. **多 Agent 协作任务池原型 (`axiom pool`)**：单机内存打洞协调系统，支持候选解提交、SMT 反例过滤拦截与确定性表达式装配。
-5. **Unity 零拷贝双缓冲桥接 (`axiom bridge`)**：转译至 Rust 编译为 C-ABI 原生库，自动生成 Unity C# P/Invoke 与连续内存双缓冲快照。
+仅用 17 行，Axiom 就表达了不可变 Record、精确微元定点 `Decimal`（`0.0d`，`i64` 微元）、自动注入的输入/输出 `invariant` 义务、纯表达式 `if / else`（语法糖脱糖为 `Bool` 上的 `match`），以及覆盖双分支的 Z3 证明后置条件。
 
 ---
 
-## 🔬 严谨科学实证：单一变量 A/B 对照评测体系
+## 为什么选择 Axiom
 
-外部评测曾提出过一个核心问题：*“Axiom 的 Token 节省与可靠性，到底是因为语言本身，还是仅仅因为工作流切成了微任务？”*
+| 能力维度 | Axiom | Rust + Kani | Dafny / F* | 单元测试 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Z3 / SMT 证明** | 内置 SMT-LIB2 + 封存 Z3（`unsat`、空洞前提与溢出检查） | 基于 CBMC 的有界模型检测 | 完整 SMT/依赖类型定理证明 | 无（仅离散抽样） |
+| **契约强度检验** | 内置 `--check-contract-strength` 与 `--fail-on-weak` 变异检验 | 需外部工具 | 需外部工具/人工 | 需手动变异测试 |
+| **Agent `?hole` 与自愈** | 一等 `?hole`、隔离 `HoleTask` JSON、`axiom pool solve`、逐条义务反馈 | 非内置 | 非内置 | 手动重试循环 |
+| **显式副作用** | 模块级 `effect` + `with [...]`，禁止 `std::`/`core::`/`alloc::` | 完整 Rust（默认允许 IO/unsafe） | 视方言而定 | 无约束 |
+| **代码生成目标** | Rust、TypeScript `.d.ts`、C `.h`、Rust C-ABI、WIT、Unity C# 双缓冲桥接 | 原生 Rust | C#/Go/JS/Python/Rust/C | 仅宿主语言 |
+| **成熟度与边界** | pre-1.0 原型；纯无递归子集，Fail-Closed 跳过 `Float` | 活跃且偏生产级 | 成熟、经过广泛检验 | 通用基线 |
 
-为了彻底解耦变量，我们在 [`examples/benchmark_eval/`](examples/benchmark_eval/) 中建立了严格的 **单一变量 A/B 科学对照评测套件**：
-- **黄金标准任务集 ([`golden_tasks.json`](examples/benchmark_eval/golden_tasks.json))**：精选覆盖空间几何、非线性抗性、战斗数值、掉落状态机与世界仿真的 20 个黄金业务任务；
-- **三组对照实验协议 ([`prompt_templates.md`](examples/benchmark_eval/protocols/prompt_templates.md))**：
-  1. **Group 1**：传统语言大文件工作流（Rust Monolith，长代码上下文）；
-  2. **Group 2（核心解耦）**：传统语言单函数微任务（Rust Micro-Worker，消除任务拆解颗粒度差异）；
-  3. **Group 3**：Axiom 契约打洞流水线（Axiom Hole Pipeline，基于数学契约与 SMT 定理证明）。
-- **官方 API 驱动脚本 ([`eval_runner.py`](examples/benchmark_eval/eval_runner.py))**：
-  基于 Google Gemini 官方 API（`countTokens` 与 `generateContent`），**使用官方真实分词器与官方 usageMetadata** 统计真实物理 Token 消耗与通过率，杜绝任何主观伪造数据。用户配置 `GEMINI_API_KEY` 后即可在本地一键运行复测。
-
----
-
-## 🎮 实战演示：Axiom Survivors 割草游戏
-
-在 [`examples/game_survivor/`](examples/game_survivor/) 中提供了一个完整的 2D 肉鸽割草游戏落地示范：
-- **形式化逻辑内核 ([`survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax))**：涵盖角色移动、弹道欧拉物理推进、欧几里得圆形碰撞、伤害减伤与经验升级突破等 15 个纯函数与数学契约；
-- **Unity 表现层 ([`SurvivorGameController.cs`](examples/game_survivor/Assets/Scripts/Gameplay/SurvivorGameController.cs))**：零配置自举（打开 SampleScene 即可试玩）、过程化像素精灵生成、平滑相机跟随与死亡一键满血重开；
-- **零 GC 双缓冲同步**：Rust Native 库与 Unity 之间通过定长连续内存进行 60FPS+ 双缓冲传递。
+> **坦诚定位**：Axiom 与 Dafny、F*、Kani 等成熟验证框架并立，探索轻量化、面向 LLM 的验证闭环。形式化证明只能保证代码满足**已写明的契约**，无法自动保证契约等同于人类真实业务意图。
 
 ---
 
-## 🚀 安装与构建 (Installation & Build)
+## 自举验证证明 (Self-Hosted Gate Policy)
 
-通过 Cargo 从源码一键编译并安装 `axiom` CLI 工具链：
+Axiom 使用自身编写并验证了 Fail-Closed 验证门禁与转译门禁策略（[`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax)）：
+
+- 定义 11 变体代数枚举 `GateStatus`（`Proved`、`Tested`、`Sampled`、`ContractViolation`、`VacuousContract`、`Skipped`、`Unknown`、`TypeError`、`EffectViolation`、`ParseError`、`UnresolvedHole`）。
+- `verify_status_passes` — **Z3 形式化证明通过**，变异检验击杀率 **10/10**。
+- `emit_gate_allows` — **Z3 形式化证明通过**，变异检验击杀率 **2/2**。
+- 原样转译为 [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs)，直接由 `axiom-diagnostics` 与 `axiom verify` 执行。
+
+---
+
+## 60 秒快速上手
+
+**前置依赖**：Rust（stable）与 `PATH` 中的 Z3（安装命令见 [CONTRIBUTING.md](CONTRIBUTING.md#installing-z3)）。
 
 ```bash
-# 从源码安装 axiom CLI 到本地 PATH
-cargo install --path crates/axiom-cli
+# 1. 诊断工具链健康度与封存 Z3 SHA-256 溯源信息
+cargo run -p axiom-cli -- doctor
+cargo run -p axiom-cli -- doctor --json
+cargo run -p axiom-cli -- solver-info --json
 
-# 验证安装
-axiom --help
+# 2. 严格验证自举门禁与示例模块（含变异检验，发现弱契约即非零退出）
+cargo run -p axiom-cli -- verify \
+  crates/axiom-diagnostics/ax/gate_policy.ax \
+  examples/escrow_ledger.ax \
+  examples/rbac_policy.ax \
+  examples/rate_limiter.ax \
+  --strict --check-contract-strength --fail-on-weak
+
+# 3. 提取 ?hole 任务并运行内置单步自愈闭环
+cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
+cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3
+
+# 4. 输出已验证的 Rust、TypeScript FFI 声明与 WebAssembly Component WIT
+cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
+cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
+
+# 5. 检查规范化 AST 格式（注意：原地格式化不保留注释）
+cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
 ```
 
----
-
-## 🎨 IDE 支持与生态规划 (IDE Support)
-
-- **VS Code 扩展 (规划中)**：语言服务器协议 (LSP) 与 TextMate 语法高亮正在规划和开发中（相关目录位于 [`editors/vscode-axiom`](editors/vscode-axiom)）。
-- **当前推荐**：直接使用 `axiom check` 与 `axiom verify` 命令行工具链配合编辑器终端进行语法、类型与契约验证。
+> **Windows PowerShell 5.1**：多行续行请使用反引号 `` ` ``（或写成单行），多条命令请用 `;` 配合 `if ($LASTEXITCODE -eq 0) { ... }` 连接，不要使用 `&&`。
 
 ---
 
-## 💻 CLI 工具链指南
+## 精选示例 (Showcase Examples)
 
-```powershell
-# 1. 语法与静态类型检查、打洞统计
-axiom check examples/transfer.ax
+| 示例文件 | 业务域 | 涵盖特性 |
+| :--- | :--- | :--- |
+| [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | 金融托管账本 | `Decimal`、Record `invariant`、`Enum`、`ghost fn`、`if / else` |
+| [`examples/rbac_policy.ax`](examples/rbac_policy.ax) | 访问控制 (RBAC) | 非递归 `Enum`、Record `invariant`、`match` / `if / else` |
+| [`examples/rate_limiter.ax`](examples/rate_limiter.ax) | 令牌桶限流器 | Record `invariant`、`ghost fn`、`if / else` |
+| [`examples/hole_quickstart.ax`](examples/hole_quickstart.ax) | 打洞自愈入门 | `safe_abs(x: Int) -> Int` 含 `?abs_hole`，可通过 `pool solve --engine mock` 求解 |
+| [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | 自举门禁策略 | 11 变体 `GateStatus`，Z3 证明 + 变异检验 |
+| [`examples/transfer.ax`](examples/transfer.ax) | 账户转账服务 | 显式 `effect`（`Database`、`Clock`、`AuditLog`） |
+| [`examples/game_loop.ax`](examples/game_loop.ax) | 单帧游戏主循环 | 不可变状态更新 + `Render` / `Input` 效应 |
+| [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15 函数游戏内核 + 零 GC 双缓冲 C# 桥接（[说明](examples/game_survivor/README.md)） |
+| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 200 函数压力测试 | 大规模模块验证与打洞池基准（[报告](examples/benchmark_200/Benchmark_ax.md)） |
 
-# 2. 形式化契约验证 (自动探测 Z3 求解器，回退至内置符号引擎；支持 --strict 模式)
-axiom verify examples/benchmark_200/ax/engine_200.ax
-axiom verify examples/benchmark_200/ax/engine_200.ax --strict
+---
 
-# 3. 多智能体打洞任务池调度与验证 (Agent Task Pool)
-axiom pool status examples/benchmark_200/ax/engine_200_holes.ax
-axiom pool submit examples/math.ax --hole calc_h0 --expr "x + 1"
-axiom pool assemble examples/math.ax --solutions solutions.json -o math_verified.ax
+## 架构一览
 
-# 4. 导出标准 SMT-LIB2 (.smt2) 文件供第三方求解器 (Z3/CVC5) 独立验证
-axiom export-smt2 examples/transfer.ax -o transfer.smt2
-
-# 5. 机械化提取打洞任务 JSON (派发给 Worker Agents 并发填洞)
-axiom extract-holes examples/transfer.ax --out-dir .scratch/hole-tasks
-
-# 6. Unity 跨端代码生成与零拷贝双缓冲桥接
-axiom bridge examples/game_survivor/ax/survivor_core.ax --target unity --out examples/game_survivor/Assets/Scripts/AxiomBridge --library-name axiom_survivor
-
-# 7. 转译至 Rust 源码并由 rustc 原生编译（支持代数效应 Trait 生成与透传）
-axiom emit-rust examples/game_loop.ax -o game_loop.rs
-rustc --crate-type lib game_loop.rs -o game_loop.rlib
-
-# 8. 多语言接口绑定导出 (TypeScript / C / WIT)
-axiom export-ffi examples/game_loop.ax --lang ts -o game_loop.d.ts
-axiom export-ffi examples/game_loop.ax --lang c -o game_loop.h
-axiom export-wit examples/transfer.ax --package axiom:transfer -o transfer.wit
+```text
+宿主层:    Unity / C#  ·  Web / TypeScript  ·  Native Rust / C  ·  WASM (WIT)
+                              ▲  FFI / WIT / 双缓冲桥接
+                              │
+Axiom 核心: 纯函数 · 显式 Effect · Decimal · Record Invariant · ghost fn
+            封存 Z3 SMT-LIB2 验证器 · 契约变异检验 · AST CAS 与三路合并
+                              ▲  HoleTask JSON / ObligationReport 反馈
+                              │
+Agent 闭环: Architect (?hole 骨架) -> Worker (表达式填洞) -> Verify -> Healer
 ```
 
+延伸阅读：
+- [语言语法与语义规范草案](docs/SPECIFICATION.md)
+- [多 Agent 工作流与 AST 存储规范](docs/MULTI_AGENT_WORKFLOW.md)
+- [架构设计白皮书](docs/ARCHITECTURE.md)
+- [单一变量 A/B 实证评测报告](examples/benchmark_eval/EVALUATION_REPORT.md)
+- [验证语言横向对比](docs/RESEARCH_LANGUAGE_COMPARISON.md)
+
 ---
 
-## 📂 项目文档导航
+## IDE 扩展与 Agent 技能
 
-- 🔬 [单一变量 A/B 科学对照评测方法与套件 (examples/benchmark_eval/README.md)](examples/benchmark_eval/README.md)
-- 📊 [200 函数高压基准实测报告 (examples/benchmark_200/Benchmark_ax.md)](examples/benchmark_200/Benchmark_ax.md)
-- 📘 [架构设计白皮书 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
-- 📝 [语言语法与语义规范草案 (docs/SPECIFICATION.md)](docs/SPECIFICATION.md)
-- 🤖 [多 Agent 协作工作流与 AST 存储 (docs/MULTI_AGENT_WORKFLOW.md)](docs/MULTI_AGENT_WORKFLOW.md)
-- 🗺️ [项目发展路线图 (docs/ROADMAP.md)](docs/ROADMAP.md)
-- 👾 [Axiom Survivors Unity 示例工程 (examples/game_survivor/)](examples/game_survivor/README.md)
+- **VS Code 扩展**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安装，提供 `.ax` TextMate 语法高亮、括号/注释配置以及 **8 个代码片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。完整的 LSP 诊断（行内类型/效应/SMT 反例提示）仍在路线图上；当前可通过终端或 VS Code 任务调用 `axiom check` / `axiom verify`。
+- **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向编码 Agent 的开箱即用工作流：
+  - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水线
+  - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 两阶段人机协同契约评审与填洞
+  - [`skills/axiom-architect/SKILL.md`](skills/axiom-architect/SKILL.md) — ADT、Record `invariant`、`ghost fn`、Effect、契约与 `?hole` 设计
+  - [`skills/axiom-worker/SKILL.md`](skills/axiom-worker/SKILL.md) — 极简上下文单表达式 `?hole` 实现
+  - [`skills/axiom-healer/SKILL.md`](skills/axiom-healer/SKILL.md) — 反例与逐条义务（`ObligationReport`）修复指南
+
+---
+
+## 坦诚边界与可信计算基 (TCB)
+
+Axiom 是 **pre-1.0 研究与工程工具**。在采用前请清楚其边界（完整说明见 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
+
+- **Fail-Closed 跳过 `Float`**：IEEE-754 浮点不能由 Z3 的 `Real` 理论健全建模。凡带契约且传递受 `Float` 污染的函数返回 `Skipped`（在 `axiom verify` 中失败）。请对精确计算使用定点 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 与 `Float` 会报 `TypeError`。
+- **仅支持非递归 `Enum` 载荷**：包含递归环、`Float`、`String` 或其他暂不支持载荷类型的 `Enum` 会以 Fail-Closed 方式跳过，绝不发出不健全的 SMT 编码。
+- **`axiom fmt` 不保留注释**：格式化会从解析后的 AST 规范化重新生成源码；原地格式化前请先使用 `--check`。
+- **暂未内置完整 LSP**：VS Code 扩展目前仅包含语法高亮、编辑器配置与代码片段，不包含实时诊断、悬停提示或跳转定义。
+- **规约与意图差距**：Z3 只证明代码符合已写明的契约，不证明契约本身正确表达了业务意图；请配合 `--check-contract-strength --fail-on-weak` 与人工评审。
+- **宿主 / FFI 边界**：已声明 `effect` 的宿主实现以及 FFI/WIT/Unity 边界之外的外部代码不在 SMT 证明范围内。`ghost fn` 及引用 `ghost fn` 的契约子句会在所有代码生成目标中被完全擦除。
+- **求解器封存**：`SealedSolverBinary` 可防范 TOCTOU 替换并记录 SHA-256 溯源摘要，但不会校验通过 `AXIOM_Z3_PATH` 传入的任意二进制的上游厂商签名。
+
+---
+
+## 参与贡献与许可
+
+- **贡献指南**：本地环境搭建、CI 门禁与契约锁定规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **Agent 操作规范**：仓库命令、工程硬规则与 Crate 地图见 [AGENTS.md](AGENTS.md)。
+- **变更日志**：里程碑记录（`v0.1.0`，验证 Profile `v11`）见 [CHANGELOG.md](CHANGELOG.md)。
+- **开源许可**：采用 [MIT License](LICENSE)。
