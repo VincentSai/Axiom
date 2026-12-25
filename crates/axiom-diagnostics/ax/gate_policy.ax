@@ -46,3 +46,32 @@ fn emit_gate_allows(unsafe_unverified: Bool, has_contracts: Bool, is_proved: Boo
 {
     unsafe_unverified || !has_contracts || is_proved
 }
+
+fn cert_audit_allows(
+    integrity_ok: Bool,
+    profile_matches: Bool,
+    solver_hash_ok: Bool,
+    files_match: Bool,
+    all_proved: Bool,
+    require_strong: Bool,
+    all_strong: Bool
+) -> Bool
+    ensures {
+        result == (
+            integrity_ok
+            && profile_matches
+            && solver_hash_ok
+            && files_match
+            && all_proved
+            && (!require_strong || all_strong)
+        )
+    }
+{
+    if !integrity_ok || !profile_matches || !solver_hash_ok || !files_match || !all_proved {
+        false
+    } else if require_strong {
+        all_strong
+    } else {
+        true
+    }
+}

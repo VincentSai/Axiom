@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use axiom_diagnostics::{evaluate_emit_gate, evaluate_verify_gate, DiagnosticStatus};
+use axiom_diagnostics::{
+    evaluate_cert_audit_gate, evaluate_emit_gate, evaluate_verify_gate, DiagnosticStatus,
+};
 use axiom_parser::parse_module;
 use axiom_smt::{
     check_contract_strength, find_z3_executable, verify_function_with_obligations,
@@ -28,7 +30,8 @@ fn generated_gate_policy_rs_path() -> PathBuf {
         .join("generated_gate_policy.rs")
 }
 
-/// Normalize line endings and ignore whitespace outside string literals so
+/// Normalize line endings, ignore whitespace outside string literals, and strip
+/// rustfmt-inserted trailing commas before `)` outside string literals so
 /// `cargo fmt` wrapping/indentation differences do not cause false drift alerts,
 /// while preserving every token and string-literal character verbatim.
 fn normalize_rust_tokens(source: &str) -> String {
@@ -50,6 +53,9 @@ fn normalize_rust_tokens(source: &str) -> String {
             in_string = true;
             normalized.push(ch);
         } else if !ch.is_whitespace() {
+            if ch == ')' && normalized.ends_with(',') {
+                normalized.pop();
+            }
             normalized.push(ch);
         }
     }
@@ -77,8 +83,8 @@ fn gate_policy_ax_is_proved_and_contract_strong_under_z3() {
         .collect();
     assert_eq!(
         contracted_fns.len(),
-        2,
-        "expected verify_status_passes and emit_gate_allows to be contracted"
+        3,
+        "expected verify_status_passes, emit_gate_allows, and cert_audit_allows to be contracted"
     );
 
     if find_z3_executable().is_none() {
@@ -192,4 +198,44 @@ fn evaluate_emit_gate_exhaustive_8_combinations() {
         }
     }
     assert_eq!(checked, 8);
+}
+
+#[test]
+fn evaluate_cert_audit_gate_exhaustive_128_combinations() {
+    let mut checked = 0usize;
+    for integrity_ok in [false, true] {
+        for profile_matches in [false, true] {
+            for solver_hash_ok in [false, true] {
+                for files_match in [false, true] {
+                    for all_proved in [false, true] {
+                        for require_strong in [false, true] {
+                            for all_strong in [false, true] {
+                                let expected = integrity_ok
+                                    && profile_matches
+                                    && solver_hash_ok
+                                    && files_match
+                                    && all_proved
+                                    && (!require_strong || all_strong);
+                                assert_eq!(
+                                    evaluate_cert_audit_gate(
+                                        integrity_ok,
+                                        profile_matches,
+                                        solver_hash_ok,
+                                        files_match,
+                                        all_proved,
+                                        require_strong,
+                                        all_strong,
+                                    ),
+                                    expected,
+                                    "mismatch for integrity_ok={integrity_ok}, profile_matches={profile_matches}, solver_hash_ok={solver_hash_ok}, files_match={files_match}, all_proved={all_proved}, require_strong={require_strong}, all_strong={all_strong}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 128);
 }

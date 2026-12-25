@@ -42,3 +42,34 @@ pub fn emit_gate_allows(unsafe_unverified: bool, has_contracts: bool, is_proved:
     );
     result
 }
+
+pub fn cert_audit_allows(
+    integrity_ok: bool,
+    profile_matches: bool,
+    solver_hash_ok: bool,
+    files_match: bool,
+    all_proved: bool,
+    require_strong: bool,
+    all_strong: bool,
+) -> bool {
+    let result = {
+        match !integrity_ok || !profile_matches || !solver_hash_ok || !files_match || !all_proved {
+            true => false,
+            false => match require_strong {
+                true => all_strong,
+                false => true,
+            },
+        }
+    };
+    debug_assert!(
+        result
+            == (integrity_ok
+                && profile_matches
+                && solver_hash_ok
+                && files_match
+                && all_proved
+                && (!require_strong || all_strong)),
+        "ensures clause failed: result == (integrity_ok && profile_matches && solver_hash_ok && files_match && all_proved && (!require_strong || all_strong))"
+    );
+    result
+}
