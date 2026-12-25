@@ -24,8 +24,8 @@ body:
       description: Minimal Axiom source file that reproduces the issue (and the exact `axiom` command you ran).
       placeholder: |
         fn example(x: Int) -> Int
-            requires x >= 0
-            ensures result >= 0
+            requires { x >= 0 }
+            ensures { result >= 0 }
         {
             x
         }
