@@ -74,8 +74,8 @@ code --install-extension axiom-lang-1.0.0.vsix
 
 Axiom `v1.0.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
 
-- **Fast static diagnostics** on `didOpen` / `didChange` (parse, duplicate declarations, type, and effect errors)
-- **Full Z3 verification** on `didSave` (contract violations, vacuity, arithmetic safety, and type invariants)
+- **Fast static diagnostics** on `didOpen` / `didChange` (parse, unresolved holes, duplicate declarations, and type errors)
+- **Full Z3 verification** on `didSave` (effect checks, contract violations, vacuity, arithmetic safety, and type invariants)
 - **Hover info** displaying function signatures, `requires`/`ensures` contracts, record `invariant` clauses, and declared `effect`s
 - **Canonical formatting** (`textDocument/formatting`, projecting 2-arm `Bool` matches back as `if / else if / else`; note that formatting still strips comments)
 
