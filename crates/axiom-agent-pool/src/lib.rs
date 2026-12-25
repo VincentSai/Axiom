@@ -20,6 +20,9 @@ use axiom_ast::merge::{merge_modules_3way, AstConflictReport};
 use axiom_smt::cascade::verify_dependent_closure;
 
 pub mod auto_heal;
+pub mod llm;
+
+pub use llm::{solve_and_heal_with_config, LlmProvider, SolveConfig};
 
 /// Detailed status tag of submitting a hole solution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
