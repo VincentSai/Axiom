@@ -1256,10 +1256,13 @@ mod tests {
             "start /b powershell -NoProfile -Command \"Start-Sleep -Seconds 60\" & exit 0",
         ]);
 
+        // POSIX non-interactive shells implicitly redirect stdin of `&` jobs to /dev/null
+        // before explicit redirections; dup fd 0 to fd 3 first so the orphan keeps the real
+        // stdin pipe open after the parent shell exits.
         #[cfg(not(windows))]
         let mut cmd = Command::new("sh");
         #[cfg(not(windows))]
-        cmd.args(["-c", "(sleep 60 &) ; exit 0"]);
+        cmd.args(["-c", "exec 3<&0; sleep 60 <&3 3<&- & exit 0"]);
 
         // 生成 2MB 超过通常 4KB~64KB 操作系统管道缓冲区的数据
         let large_payload = vec![b'x'; 2 * 1024 * 1024];
