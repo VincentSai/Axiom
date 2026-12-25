@@ -1,0 +1,90 @@
+# Contributing to Axiom
+
+Thank you for contributing to Axiom! This guide covers local setup, required checks, and the engineering invariants that keep Axiom's verification pipeline fail-closed and trustworthy.
+
+Before opening a pull request, read [AGENTS.md](AGENTS.md) for the full repository rules and workspace map.
+
+## Prerequisites
+
+- **Rust (stable)** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
+- **Z3 SMT solver** available on `PATH` (required for full verification tests)
+
+### Installing Z3
+
+- **Ubuntu / Debian**:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y z3
+  ```
+- **macOS (Homebrew)**:
+  ```bash
+  brew install z3
+  ```
+- **Windows (Chocolatey)**:
+  ```powershell
+  choco install z3 --no-progress
+  ```
+
+Verify your toolchain once installed:
+
+```bash
+cargo run -p axiom-cli -- doctor
+```
+
+(See `axiom solver-info --json` as well for sealed solver SHA-256 provenance.)
+
+## Running Checks Locally
+
+CI runs formatting, clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`).
+
+### POSIX Shell (Linux / macOS)
+
+```bash
+cargo fmt --all -- --check && \
+cargo clippy --workspace --all-targets -- -D warnings && \
+cargo test --workspace && \
+cargo run -p axiom-cli -- doctor && \
+cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak
+```
+
+### Windows PowerShell 5.1
+
+Windows PowerShell 5.1 does not support `&&` or `||`. Chain steps with `;` and check `$LASTEXITCODE`.
+
+```powershell
+cargo fmt --all -- --check
+if ($LASTEXITCODE -eq 0) { cargo clippy --workspace --all-targets -- -D warnings }
+if ($LASTEXITCODE -eq 0) { cargo test --workspace }
+if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- doctor }
+if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak }
+```
+
+## Key Engineering Rules
+
+These rules are mandatory for every contribution (full details in [AGENTS.md](AGENTS.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
+
+1. **Contract Lock (No Spec Weakening)**
+   When fixing a failing proof or counterexample, do **not** weaken `requires`, `ensures`, or `invariant` clauses or alter function signatures unless the change explicitly targets the specification and is justified in the PR description. Fix the implementation or report the specification conflict.
+2. **Fail-Closed Verification & Floats**
+   - `axiom verify` must fail closed on `ParseError`, `TypeError`, `EffectViolation`, `UnresolvedHole`, `ContractViolation`, `VacuousContract`, `Unknown`, and `Skipped` (when `has_contracts == true`).
+   - IEEE-754 `Float` is **not** verified soundly under Z3's `Real` theory; contracted functions transitively tainted by `Float` return `SmtResult::Skipped`. Use fixed-point `Decimal` (`i64` micros) for exact-precision contracted logic. Mixing `Decimal` and `Float` is a `TypeError`.
+   - Never pass `--unsafe-unverified` to `emit-rust` or `run` in production workflows or CI gates.
+3. **No `Expr::Raw` in Contracted Functions**
+   `Expr::Raw` is rejected inside any function that carries `requires` or `ensures`.
+4. **Explicit Effects Only**
+   Side effects must be declared with module-level `effect` declarations and listed in `with [EffectName]` on every caller. Direct calls to `std::`, `core::`, or `alloc::` are rejected as `EffectError::DisallowedExternalCall`.
+5. **Verification Profile Updates**
+   Whenever SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` (currently `axiom-smt-v11-functional-records-and-enum-datatypes`) so stale cached receipts are invalidated and re-verified. Never bypass `SealedSolverBinary` SHA-256 sealing or `VerificationReceipt::is_currently_valid_proved`.
+6. **Keep PRs Scoped**
+   Modify only the files needed for your task. Do **not** commit untracked temporary files or unrelated `graphify-out/` churn. Use explicit `git add <files>` rather than `git add -A`.
+
+## Contribution Workflow
+
+1. Fork the repository and create a focused branch off `master`.
+2. Make your changes following the language and verification rules in [docs/SPECIFICATION.md](docs/SPECIFICATION.md) and [AGENTS.md](AGENTS.md).
+3. Add or update unit/integration tests covering your change (including fail-closed edge cases where applicable).
+4. Run the full local check sequence above.
+5. Open a pull request using the PR template and note whether [CHANGELOG.md](CHANGELOG.md) or `CURRENT_VERIFICATION_PROFILE` needs an update.
+
+## License
+
+By contributing to Axiom, you agree that your contributions will be licensed under the [MIT License](LICENSE).

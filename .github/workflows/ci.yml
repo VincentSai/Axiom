@@ -72,3 +72,9 @@ jobs:
 
       - name: Run all workspace tests
         run: cargo test --workspace
+
+      - name: Run Axiom toolchain doctor
+        run: cargo run -p axiom-cli -- doctor
+
+      - name: Verify self-hosted gate policy
+        run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak
