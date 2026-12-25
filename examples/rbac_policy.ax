@@ -1,0 +1,105 @@
+// ============================================================================
+// Axiom Showcase 2: Role-Based Access Control Policy (rbac_policy.ax)
+// Demonstrates ADTs (Role/Action/Decision), Record invariants, exhaustive
+// pattern matching combined with if/else guards, and total security contracts.
+//
+// Verify:
+//   axiom verify --strict --check-contract-strength --fail-on-weak examples/rbac_policy.ax
+// Compile:
+//   axiom emit-rust examples/rbac_policy.ax -o rbac_policy.rs
+// ============================================================================
+
+type Role =
+    | Admin
+    | Editor
+    | Viewer
+    | Guest
+
+type Action =
+    | Read
+    | Write
+    | Delete
+    | ManageUsers
+
+type Decision =
+    | Allow
+    | Deny
+
+type Principal = {
+    user_id: Int,
+    role: Role,
+    suspended: Bool,
+    clearance: Int,
+} invariant {
+    user_id > 0,
+    clearance >= 0,
+    clearance <= 5,
+}
+
+// Evaluates whether a principal may perform an action on a resource owned by owner_id.
+fn authorize(p: Principal, action: Action, owner_id: Int) -> Decision
+    requires {
+        owner_id > 0,
+    }
+    ensures {
+        p.suspended => (result == Decision.Deny),
+        (!p.suspended && p.role == Role.Admin) => (result == Decision.Allow),
+        (!p.suspended && p.role != Role.Admin && action == Action.ManageUsers) => (result == Decision.Deny),
+        (!p.suspended && p.role == Role.Editor && action == Action.Delete && p.user_id == owner_id) => (result == Decision.Allow),
+        (!p.suspended && p.role != Role.Admin && action == Action.Delete && !(p.role == Role.Editor && p.user_id == owner_id)) => (result == Decision.Deny),
+        (!p.suspended && p.role == Role.Editor && action == Action.Write) => (result == Decision.Allow),
+        (!p.suspended && p.role == Role.Viewer && action == Action.Write && p.user_id == owner_id) => (result == Decision.Allow),
+        (!p.suspended && p.role == Role.Viewer && action == Action.Write && p.user_id != owner_id) => (result == Decision.Deny),
+        (!p.suspended && p.role == Role.Guest && action == Action.Write) => (result == Decision.Deny),
+        (!p.suspended && p.role == Role.Guest && action == Action.Read) => (result == Decision.Deny),
+        (!p.suspended && p.role != Role.Guest && action == Action.Read) => (result == Decision.Allow),
+    }
+{
+    if p.suspended {
+        Decision.Deny
+    } else if p.role == Role.Admin {
+        Decision.Allow
+    } else {
+        match action {
+            Action.ManageUsers => Decision.Deny,
+            Action.Delete => if p.role == Role.Editor && p.user_id == owner_id {
+                Decision.Allow
+            } else {
+                Decision.Deny
+            },
+            Action.Write => if p.role == Role.Editor || (p.role == Role.Viewer && p.user_id == owner_id) {
+                Decision.Allow
+            } else {
+                Decision.Deny
+            },
+            Action.Read => if p.role == Role.Guest {
+                Decision.Deny
+            } else {
+                Decision.Allow
+            },
+        }
+    }
+}
+
+// Raises a principal's clearance by one level, saturating safely at the invariant ceiling (5).
+fn promote_clearance(p: Principal) -> Principal
+    ensures {
+        result.user_id == p.user_id,
+        result.role == p.role,
+        result.suspended == p.suspended,
+        (p.clearance < 5) => (result.clearance == p.clearance + 1),
+        (p.clearance == 5) => (result.clearance == 5),
+    }
+{
+    let next_clearance = if p.clearance < 5 {
+        p.clearance + 1
+    } else {
+        p.clearance
+    };
+    Principal {
+        user_id: p.user_id,
+        role: p.role,
+        suspended: p.suspended,
+        clearance: next_clearance,
+    }
+}

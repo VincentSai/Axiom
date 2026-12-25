@@ -1,0 +1,119 @@
+// ============================================================================
+// Axiom Showcase 3: Token-Bucket Rate Limiter (rate_limiter.ax)
+// Demonstrates Record invariants, ghost helpers, bounded overflow-safe refill
+// math, atomic consume semantics, and tiered pressure classification.
+//
+// Verify:
+//   axiom verify --strict --check-contract-strength --fail-on-weak examples/rate_limiter.ax
+// Compile:
+//   axiom emit-rust examples/rate_limiter.ax -o rate_limiter.rs
+// ============================================================================
+
+type BucketPressure =
+    | Empty
+    | Low
+    | Healthy
+
+type TokenBucket = {
+    tokens: Int,
+    capacity: Int,
+    refill_rate: Int,
+} invariant {
+    tokens >= 0,
+    tokens <= capacity,
+    capacity > 0,
+    capacity <= 1000000,
+    refill_rate >= 0,
+    refill_rate <= capacity,
+}
+
+// Ghost specification helper: completely erased during Rust/C/WIT codegen.
+ghost fn remaining_headroom(b: TokenBucket) -> Int {
+    b.capacity - b.tokens
+}
+
+// Refills the bucket based on elapsed ticks, clamping cleanly to capacity.
+fn refill(b: TokenBucket, elapsed_ticks: Int) -> TokenBucket
+    requires {
+        elapsed_ticks >= 0,
+        elapsed_ticks <= 1000,
+    }
+    ensures {
+        result.capacity == b.capacity,
+        result.refill_rate == b.refill_rate,
+        (elapsed_ticks == 0) => (result.tokens == b.tokens),
+        (b.tokens + b.refill_rate * elapsed_ticks >= b.capacity) => (remaining_headroom(result) == 0),
+        (b.tokens + b.refill_rate * elapsed_ticks < b.capacity) => (result.tokens == b.tokens + b.refill_rate * elapsed_ticks),
+    }
+{
+    let added = b.refill_rate * elapsed_ticks;
+    if elapsed_ticks == 0 {
+        b
+    } else if b.tokens + added >= b.capacity {
+        TokenBucket {
+            tokens: b.capacity,
+            capacity: b.capacity,
+            refill_rate: b.refill_rate,
+        }
+    } else {
+        TokenBucket {
+            tokens: b.tokens + added,
+            capacity: b.capacity,
+            refill_rate: b.refill_rate,
+        }
+    }
+}
+
+// Reports whether a request of the given cost can be admitted immediately.
+fn can_allow(b: TokenBucket, cost: Int) -> Bool
+    requires {
+        cost > 0,
+        cost <= b.capacity,
+    }
+    ensures {
+        result == (b.tokens >= cost),
+    }
+{
+    b.tokens >= cost
+}
+
+// Atomically deducts tokens when sufficient balance exists, or leaves the bucket unchanged.
+fn consume(b: TokenBucket, cost: Int) -> TokenBucket
+    requires {
+        cost > 0,
+        cost <= b.capacity,
+    }
+    ensures {
+        result.capacity == b.capacity,
+        result.refill_rate == b.refill_rate,
+        (b.tokens >= cost) => (result.tokens == b.tokens - cost),
+        (b.tokens < cost) => (result.tokens == b.tokens),
+    }
+{
+    if b.tokens >= cost {
+        TokenBucket {
+            tokens: b.tokens - cost,
+            capacity: b.capacity,
+            refill_rate: b.refill_rate,
+        }
+    } else {
+        b
+    }
+}
+
+// Classifies remaining bucket capacity into Empty, Low (<25%), or Healthy.
+fn classify_pressure(b: TokenBucket) -> BucketPressure
+    ensures {
+        (b.tokens == 0) => (result == BucketPressure.Empty),
+        (b.tokens > 0 && b.tokens * 4 < b.capacity) => (result == BucketPressure.Low),
+        (b.tokens > 0 && b.tokens * 4 >= b.capacity) => (result == BucketPressure.Healthy),
+    }
+{
+    if b.tokens == 0 {
+        BucketPressure.Empty
+    } else if b.tokens * 4 < b.capacity {
+        BucketPressure.Low
+    } else {
+        BucketPressure.Healthy
+    }
+}

@@ -1,0 +1,132 @@
+// ============================================================================
+// Axiom Showcase 1: Escrow Ledger (escrow_ledger.ax)
+// Demonstrates fixed-point Decimal arithmetic, Record invariants, unit-variant
+// Enums, ghost conservation laws, and pure if/else-if/else state transitions.
+//
+// Verify:
+//   axiom verify --strict --check-contract-strength --fail-on-weak examples/escrow_ledger.ax
+// Compile:
+//   axiom emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
+// ============================================================================
+
+type EscrowStatus =
+    | Pending
+    | Funded
+    | Released
+    | Refunded
+
+type Escrow = {
+    id: Int,
+    buyer_balance: Decimal,
+    seller_balance: Decimal,
+    held: Decimal,
+    status: EscrowStatus,
+} invariant {
+    id > 0,
+    buyer_balance >= 0.0d,
+    seller_balance >= 0.0d,
+    held >= 0.0d,
+    buyer_balance <= 1000000000.0d,
+    seller_balance <= 1000000000.0d,
+    held <= 1000000000.0d,
+}
+
+// Ghost specification helper: completely erased during Rust/C/WIT codegen.
+ghost fn total_funds(e: Escrow) -> Decimal {
+    e.buyer_balance + e.seller_balance + e.held
+}
+
+// Locks funds from the buyer into escrow while strictly conserving total funds.
+fn deposit(e: Escrow, amount: Decimal) -> Escrow
+    requires {
+        e.status == EscrowStatus.Pending,
+        amount > 0.0d,
+        amount <= e.buyer_balance,
+        e.held + amount <= 1000000000.0d,
+    }
+    ensures {
+        total_funds(result) == total_funds(e),
+        result.id == e.id,
+        result.buyer_balance == e.buyer_balance - amount,
+        result.seller_balance == e.seller_balance,
+        result.held == e.held + amount,
+        result.status == EscrowStatus.Funded,
+    }
+{
+    Escrow {
+        id: e.id,
+        buyer_balance: e.buyer_balance - amount,
+        seller_balance: e.seller_balance,
+        held: e.held + amount,
+        status: EscrowStatus.Funded,
+    }
+}
+
+// Releases held escrow funds to the seller without creating or destroying value.
+fn release(e: Escrow) -> Escrow
+    requires {
+        e.status == EscrowStatus.Funded,
+        e.seller_balance + e.held <= 1000000000.0d,
+    }
+    ensures {
+        total_funds(result) == total_funds(e),
+        result.id == e.id,
+        result.buyer_balance == e.buyer_balance,
+        result.seller_balance == e.seller_balance + e.held,
+        result.held == 0.0d,
+        result.status == EscrowStatus.Released,
+    }
+{
+    Escrow {
+        id: e.id,
+        buyer_balance: e.buyer_balance,
+        seller_balance: e.seller_balance + e.held,
+        held: 0.0d,
+        status: EscrowStatus.Released,
+    }
+}
+
+// Refunds held escrow funds back to the buyer without creating or destroying value.
+fn refund(e: Escrow) -> Escrow
+    requires {
+        e.status == EscrowStatus.Funded,
+        e.buyer_balance + e.held <= 1000000000.0d,
+    }
+    ensures {
+        total_funds(result) == total_funds(e),
+        result.id == e.id,
+        result.buyer_balance == e.buyer_balance + e.held,
+        result.seller_balance == e.seller_balance,
+        result.held == 0.0d,
+        result.status == EscrowStatus.Refunded,
+    }
+{
+    Escrow {
+        id: e.id,
+        buyer_balance: e.buyer_balance + e.held,
+        seller_balance: e.seller_balance,
+        held: 0.0d,
+        status: EscrowStatus.Refunded,
+    }
+}
+
+// Tiered flat settlement fee using exact fixed-point Decimal thresholds.
+fn service_fee(amount: Decimal) -> Decimal
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+    }
+    ensures {
+        (amount >= 10000.0d) => (result == 50.0d),
+        (amount >= 1000.0d && amount < 10000.0d) => (result == 15.0d),
+        (amount < 1000.0d) => (result == 2.0d),
+    }
+{
+    if amount >= 10000.0d {
+        50.0d
+    } else if amount >= 1000.0d {
+        15.0d
+    } else {
+        2.0d
+    }
+}
