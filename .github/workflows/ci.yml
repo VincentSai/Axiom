@@ -68,10 +68,22 @@ jobs:
       - name: Install Z3 SMT Solver (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
-        run: choco install z3 --no-progress
+        run: |
+          choco install z3 --no-progress
+          $realZ3 = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\z3" -Recurse -Filter "z3.exe" -File |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+          if (-not $realZ3) {
+            Write-Error "Failed to locate real z3.exe under C:\ProgramData\chocolatey\lib\z3"
+            exit 1
+          }
+          Write-Host "Resolved real Z3 binary: $($realZ3.FullName) ($($realZ3.Length) bytes)"
+          $realZ3.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "AXIOM_Z3_PATH=$($realZ3.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $realZ3.FullName --version
 
       - name: Run all workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace -- --test-threads=2
 
       - name: Run Axiom toolchain doctor
         run: cargo run -p axiom-cli -- doctor

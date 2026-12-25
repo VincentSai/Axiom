@@ -86,6 +86,74 @@ pub fn compute_file_sha256(path: &Path) -> Option<String> {
     }
 }
 
+fn find_real_z3_under(dir: &Path, max_depth: usize) -> Option<(u64, PathBuf)> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            if max_depth > 0 {
+                if let Some(candidate) = find_real_z3_under(&entry_path, max_depth - 1) {
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_size, _)| candidate.0 > *best_size)
+                    {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        } else if meta.is_file()
+            && entry_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("z3.exe"))
+        {
+            let size = meta.len();
+            if best.as_ref().is_none_or(|(best_size, _)| size > *best_size) {
+                best = Some((size, entry_path));
+            }
+        }
+    }
+    best
+}
+
+/// If `path` is a Chocolatey shim (`.../chocolatey/bin/z3.exe`), resolve it to the real
+/// `z3.exe` binary under `.../chocolatey/lib/z3` so `SealedSolverBinary` seals and runs
+/// the actual solver executable instead of a launcher shim.
+fn unwrap_chocolatey_shim(path: &Path) -> PathBuf {
+    let is_z3 = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("z3.exe") || n.eq_ignore_ascii_case("z3"));
+    if is_z3 {
+        if let Some(bin_dir) = path.parent() {
+            let is_bin = bin_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+            if is_bin {
+                if let Some(choco_root) = bin_dir.parent() {
+                    let is_choco = choco_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("chocolatey"));
+                    if is_choco {
+                        let lib_z3 = choco_root.join("lib").join("z3");
+                        if let Some((_, real_z3)) = find_real_z3_under(&lib_z3, 6) {
+                            return clean_canonicalize(&real_z3);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clean_canonicalize(path)
+}
+
 /// Locates the Z3 executable on the system.
 /// Checks `AXIOM_Z3_PATH`, system `PATH` (with strict 2s timeout watchdog), and default user install paths.
 /// Returns canonicalized absolute path to prevent provenance drift.
@@ -99,7 +167,8 @@ pub fn find_z3_executable() -> Option<PathBuf> {
 
     // [Spec 4] Check system PATH with hard deadline watchdog (prevents permanent hang on frozen z3)
     if let Some(path_in_env) = resolve_executable_in_path("z3") {
-        let mut probe_cmd = Command::new(&path_in_env);
+        let resolved = unwrap_chocolatey_shim(&path_in_env);
+        let mut probe_cmd = Command::new(&resolved);
         probe_cmd.arg("--version");
         let probe_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         if let Ok(out) = execute_process_until_deadline(
@@ -109,7 +178,7 @@ pub fn find_z3_executable() -> Option<PathBuf> {
             std::time::Duration::from_millis(10),
         ) {
             if out.status.success() {
-                return Some(clean_canonicalize(&path_in_env));
+                return Some(resolved);
             }
         }
     }
@@ -938,6 +1007,50 @@ mod tests {
         os_file_lock::unlock(&local_file);
         drop(local_file);
         let _ = std::fs::remove_file(&test_lock_file);
+    }
+
+    #[test]
+    fn test_unwrap_chocolatey_shim_resolves_real_binary() {
+        let unique = format!(
+            "axiom_choco_shim_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let shim_dir = root.join("chocolatey").join("bin");
+        let real_dir = root
+            .join("chocolatey")
+            .join("lib")
+            .join("z3")
+            .join("tools")
+            .join("z3-5.5.0-x64-win")
+            .join("bin");
+        std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+        std::fs::create_dir_all(&real_dir).expect("create real z3 dir");
+
+        let shim_path = shim_dir.join("z3.exe");
+        let real_path = real_dir.join("z3.exe");
+        std::fs::write(&shim_path, vec![0u8; 64]).expect("write mock shim");
+        std::fs::write(&real_path, vec![1u8; 2048]).expect("write mock real z3");
+
+        assert_eq!(
+            unwrap_chocolatey_shim(&shim_path),
+            clean_canonicalize(&real_path)
+        );
+
+        let normal_dir = root.join("custom").join("bin");
+        std::fs::create_dir_all(&normal_dir).expect("create normal dir");
+        let normal_path = normal_dir.join("z3.exe");
+        std::fs::write(&normal_path, vec![2u8; 128]).expect("write normal z3");
+        assert_eq!(
+            unwrap_chocolatey_shim(&normal_path),
+            clean_canonicalize(&normal_path)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
