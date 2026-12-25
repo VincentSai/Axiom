@@ -63,7 +63,111 @@ impl ModuleContext {
     }
 }
 
+fn validate_unique_params(
+    params: &[axiom_ast::FunctionParam],
+    owner_name: &str,
+    owner_desc: &str,
+) -> Result<(), TypeError> {
+    let mut seen = HashSet::new();
+    for param in params {
+        if !seen.insert(param.name.as_str()) {
+            return Err(TypeError {
+                function_name: owner_name.to_string(),
+                message: format!("duplicate parameter `{}` in {}", param.name, owner_desc),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
+    let mut type_names = HashSet::new();
+    for ty_def in &module.types {
+        match ty_def {
+            TypeDef::Record { name, fields, .. } => {
+                if !type_names.insert(name.as_str()) {
+                    return Err(TypeError {
+                        function_name: name.clone(),
+                        message: format!("duplicate type declaration `{name}`"),
+                    });
+                }
+                let mut field_names = HashSet::new();
+                for field in fields {
+                    if !field_names.insert(field.name.as_str()) {
+                        return Err(TypeError {
+                            function_name: name.clone(),
+                            message: format!("duplicate field `{}` in record `{name}`", field.name),
+                        });
+                    }
+                }
+            }
+            TypeDef::Enum { name, variants } => {
+                if !type_names.insert(name.as_str()) {
+                    return Err(TypeError {
+                        function_name: name.clone(),
+                        message: format!("duplicate type declaration `{name}`"),
+                    });
+                }
+                let mut variant_names = HashSet::new();
+                for variant in variants {
+                    if !variant_names.insert(variant.name.as_str()) {
+                        return Err(TypeError {
+                            function_name: name.clone(),
+                            message: format!(
+                                "duplicate variant `{}` in enum `{name}`",
+                                variant.name
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut effect_names = HashSet::new();
+    for eff in &module.effects {
+        if !effect_names.insert(eff.name.as_str()) {
+            return Err(TypeError {
+                function_name: eff.name.clone(),
+                message: format!("duplicate effect declaration `{}`", eff.name),
+            });
+        }
+        let mut op_names = HashSet::new();
+        for op in &eff.operations {
+            if !op_names.insert(op.name.as_str()) {
+                return Err(TypeError {
+                    function_name: eff.name.clone(),
+                    message: format!("duplicate operation `{}` in effect `{}`", op.name, eff.name),
+                });
+            }
+            validate_unique_params(
+                &op.params,
+                &eff.name,
+                &format!("effect operation `{}.{}`", eff.name, op.name),
+            )?;
+        }
+    }
+
+    let mut func_names = HashSet::new();
+    for func in &module.functions {
+        if !func_names.insert(func.name.as_str()) {
+            return Err(TypeError {
+                function_name: func.name.clone(),
+                message: format!("duplicate function declaration `{}`", func.name),
+            });
+        }
+        validate_unique_params(
+            &func.params,
+            &func.name,
+            &format!("function `{}`", func.name),
+        )?;
+    }
+
+    Ok(())
+}
+
 pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
+    validate_module_declarations(module)?;
     let ctx = ModuleContext::from_module(module);
     for ty_def in &module.types {
         if let TypeDef::Record {
@@ -123,6 +227,12 @@ pub fn check_function_types_with_ctx(
     func: &FunctionDecl,
     ctx: &ModuleContext,
 ) -> Result<(), TypeError> {
+    validate_unique_params(
+        &func.params,
+        &func.name,
+        &format!("function `{}`", func.name),
+    )?;
+
     if func.has_contracts() && func.contains_raw() {
         return Err(TypeError {
             function_name: func.name.clone(),
@@ -1020,5 +1130,33 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn standalone_check_function_types_rejects_duplicate_params() {
+        let func = FunctionDecl {
+            name: "dup".into(),
+            params: vec![
+                FunctionParam {
+                    name: "x".into(),
+                    ty: Type::Int,
+                },
+                FunctionParam {
+                    name: "x".into(),
+                    ty: Type::Int,
+                },
+            ],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Ident("x".into()),
+            is_ghost: false,
+        };
+        let err = check_function_types(&func)
+            .expect_err("standalone check_function_types must reject duplicate parameter");
+        assert_eq!(err.function_name, "dup");
+        assert!(err.message.contains("duplicate parameter"));
+        assert!(err.message.contains('x'));
     }
 }
