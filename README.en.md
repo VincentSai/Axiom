@@ -87,8 +87,10 @@ cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.r
 cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
-# 5. Check canonical AST formatting (note: comments are not preserved when formatting in place)
-cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
+# 5. Canonically format a new/scratch file and verify it (strips comments and desugars if/else to match;
+#    running --check on commented showcase files like examples/escrow_ledger.ax exits 1)
+cargo run -p axiom-cli -- fmt path/to/my_module.ax
+cargo run -p axiom-cli -- fmt path/to/my_module.ax --check
 ```
 
 > **Windows PowerShell 5.1**: Put multi-line commands on one line (PowerShell uses `` ` `` rather than `\`) and chain separate commands with `;` plus `if ($LASTEXITCODE -eq 0) { ... }` instead of `&&`.
