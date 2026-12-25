@@ -63,8 +63,8 @@ Axiom verifies its own fail-closed verification, emit, and certificate-audit gat
 
 - Defines the 11-variant `GateStatus` algebraic enum (`Proved`, `Tested`, `Sampled`, `ContractViolation`, `VacuousContract`, `Skipped`, `Unknown`, `TypeError`, `EffectViolation`, `ParseError`, `UnresolvedHole`).
 - `verify_status_passes` — **Z3-proved**, **10/10 mutants killed** under mutation falsification.
-- `emit_gate_allows` — **Z3-proved**, **2/2 mutants killed** under mutation falsification.
-- `cert_audit_allows` — **Z3-proved**, **4/4 mutants killed** under mutation falsification, verified against a 128-case exhaustive truth table.
+- `emit_gate_allows` — **Z3-proved**, **3/3 mutants killed** under mutation falsification.
+- `cert_audit_allows` — **Z3-proved**, **6/6 mutants killed** under mutation falsification, verified against a 128-case exhaustive truth table.
 - Transpiled verbatim to [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs) and enforced directly by `axiom-diagnostics`, `axiom verify`, and `axiom audit-cert`.
 
 ---

@@ -63,8 +63,8 @@ Axiom 使用自身編寫並驗證了 Fail-Closed 驗證門禁、轉譯門禁與�
 
 - 定義 11 變體代數列舉 `GateStatus`（`Proved`、`Tested`、`Sampled`、`ContractViolation`、`VacuousContract`、`Skipped`、`Unknown`、`TypeError`、`EffectViolation`、`ParseError`、`UnresolvedHole`）。
 - `verify_status_passes` — **Z3 形式化證明通過**，變異檢驗擊殺率 **10/10**。
-- `emit_gate_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **2/2**。
-- `cert_audit_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **4/4**，並通過 128 種輸入組合窮舉真值表校驗。
+- `emit_gate_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **3/3**。
+- `cert_audit_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **6/6**，並通過 128 種輸入組合窮舉真值表校驗。
 - 原樣轉譯為 [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs)，直接由 `axiom-diagnostics`、`axiom verify` 與 `axiom audit-cert` 執行。
 
 ---
