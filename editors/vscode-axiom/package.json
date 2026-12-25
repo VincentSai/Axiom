@@ -1,0 +1,49 @@
+{
+  "name": "axiom-lang",
+  "displayName": "Axiom",
+  "description": "Syntax highlighting, editing configuration, and snippets for the Axiom (.ax) verified logic language.",
+  "version": "0.1.0",
+  "publisher": "axiom-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "axiom",
+    "formal verification",
+    "smt",
+    "contracts",
+    "dsl"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "axiom",
+        "aliases": [
+          "Axiom",
+          "axiom"
+        ],
+        "extensions": [
+          ".ax"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "axiom",
+        "scopeName": "source.axiom",
+        "path": "./syntaxes/axiom.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "axiom",
+        "path": "./snippets/axiom.json"
+      }
+    ]
+  }
+}
