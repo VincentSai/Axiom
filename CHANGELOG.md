@@ -11,7 +11,7 @@ No unreleased changes yet.
 ## [1.0.0] - 2026-12-25
 
 ### Added
-- **Offline-auditable Proof Certificates**: `ProofCertificate` schema `1.0.0` (`crates/axiom-db/src/certificate.rs`), `axiom verify ... --emit-cert <path>`, and `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`, gated by the self-hosted `cert_audit_allows` kernel (`[PROVED]`, `4/4` mutants killed, 128-case exhaustive truth table).
+- **Offline-auditable Proof Certificates**: `ProofCertificate` schema `1.0.0` (`crates/axiom-db/src/certificate.rs`), `axiom verify ... --emit-cert <path>`, and `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`, gated by the self-hosted `cert_audit_allows` kernel (`[PROVED]`, `6/6` mutants killed, 128-case exhaustive truth table).
 - **Solver SHA-256 Pinning**: `--pin-solver-sha256 <hex>` on `axiom doctor`, `axiom verify`, and `axiom audit-cert`, mitigating unverified `AXIOM_Z3_PATH` residual risk documented in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
 - **SARIF 2.1.0 CI Output**: `axiom verify ... --format <text|json|sarif>` emitting rules `AX001`–`AX009` for GitHub Code Scanning and IDE pipelines.
 - **Built-in Language Server**: `axiom lsp` (zero-dependency JSON-RPC 2.0 over stdio) providing fast static diagnostics on open/change, full Z3 verification on save, hover with contracts/invariants/effects, and canonical formatting.
@@ -23,7 +23,7 @@ No unreleased changes yet.
 
 ### Changed
 - Promoted workspace crate version and VS Code extension manifest to `1.0.0` with explicit Rust MSRV `1.82` (verification profile `axiom-smt-v11-functional-records-and-enum-datatypes`, Z3 `5.x`).
-- Expanded the self-hosted gate policy kernel (`crates/axiom-diagnostics/ax/gate_policy.ax` → `crates/axiom-diagnostics/src/generated_gate_policy.rs`) to **3** Z3-proved, mutation-strong functions: `verify_status_passes` (`10/10` mutants killed), `emit_gate_allows` (`2/2` mutants killed), and `cert_audit_allows` (`4/4` mutants killed).
+- Expanded the self-hosted gate policy kernel (`crates/axiom-diagnostics/ax/gate_policy.ax` → `crates/axiom-diagnostics/src/generated_gate_policy.rs`) to **3** Z3-proved, mutation-strong functions: `verify_status_passes` (`10/10` mutants killed), `emit_gate_allows` (`3/3` mutants killed), and `cert_audit_allows` (`6/6` mutants killed).
 - Updated `axiom fmt` (via `axiom-vfs`) to project 2-arm `Bool` matches back as idiomatic `if / else if / else` while preserving exact AST round-trip (comments are still stripped).
 - Hardened `.github/workflows/release.yml` with a `verify-before-release` gate (`fmt`, `clippy -D warnings`, `cargo test --workspace`, tag-vs-`--version` check, `gate_policy.ax` + showcase certificate generation + `audit-cert --require-strong`), `macos-15-intel` runner, `.sha256` checksums, and bundled `skills/`, `editors/vscode-axiom/`, `LICENSE`, and `README.md`.
 
