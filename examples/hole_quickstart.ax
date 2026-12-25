@@ -1,0 +1,23 @@
+// ============================================================================
+// Axiom Showcase 4: Typed Hole Quickstart (hole_quickstart.ax)
+// Demonstrates counterexample-guided synthesis and self-healing verification:
+//   Step 0: mock agent guesses `x` -> Z3 refutes with a negative counterexample
+//   Step 1: mock agent heals to `match x < 0 { true => -x, false => x }` -> [PROVED]
+//
+// Try it:
+//   axiom extract-holes examples/hole_quickstart.ax --out-dir ./holes
+//   axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --strict
+// ============================================================================
+
+fn safe_abs(x: Int) -> Int
+    requires {
+        x > -1000000000,
+        x < 1000000000,
+    }
+    ensures {
+        result >= 0,
+        result == x || result == -x,
+    }
+{
+    ?abs_hole
+}
