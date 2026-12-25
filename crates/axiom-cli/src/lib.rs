@@ -1,6 +1,8 @@
 //! Command-line entry points for the Axiom toolchain.
 
 mod bridge;
+mod lsp;
+mod sarif;
 
 use std::error::Error;
 use std::fmt;
@@ -11,7 +13,13 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_agent_pool::{AgentTaskPool, PoolError, PoolVerificationPolicy, SmtResult};
-use axiom_db::{AstDatabase, DbError, NodeHash, CURRENT_VERIFICATION_PROFILE};
+use axiom_db::certificate::{
+    audit_certificate_with_policy, sha256_hex, source_ast_module_hash, CertAuditOptions,
+    CertSolverInfo, CertifiedFile, CertifiedFunction, ProofCertificate,
+};
+use axiom_db::{
+    current_verification_profile_hash, AstDatabase, DbError, NodeHash, CURRENT_VERIFICATION_PROFILE,
+};
 use axiom_diagnostics::{
     diagnose_module, diagnose_source_with_options, DiagnosticStatus, FalsificationStatus,
     ObligationOutcome,
@@ -29,7 +37,14 @@ use axiom_vfs::{
 };
 use axiom_wit::{generate_wit_from_source, WitError};
 use bridge::generate_unity_bridge;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Text,
+    Json,
+    Sarif,
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "axiom", version, about = "The Axiom language toolchain")]
@@ -53,6 +68,10 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Output format: `text`, `json`, or `sarif` (SARIF 2.1.0).
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+
         /// Strict mode: require formal theorem proof (Proved) for all contracted functions (reject Sampled/Skipped).
         #[arg(long)]
         strict: bool,
@@ -64,6 +83,14 @@ pub enum Commands {
         /// Exit non-zero if any function has a weak contract detected by falsification.
         #[arg(long)]
         fail_on_weak: bool,
+
+        /// Emit a sealed ProofCertificate JSON file when verification succeeds (fail-closed).
+        #[arg(long)]
+        emit_cert: Option<PathBuf>,
+
+        /// Fail closed unless the active Z3 solver binary SHA-256 matches this 64-hex digest.
+        #[arg(long)]
+        pin_solver_sha256: Option<String>,
     },
 
     /// Format Axiom source files canonically from their AST.
@@ -84,7 +111,36 @@ pub enum Commands {
         /// Output diagnostics as structured JSON.
         #[arg(long)]
         json: bool,
+
+        /// Fail closed unless the active Z3 solver binary SHA-256 matches this 64-hex digest.
+        #[arg(long)]
+        pin_solver_sha256: Option<String>,
     },
+
+    /// Audit an offline ProofCertificate JSON artifact against source files and gate policy.
+    AuditCert {
+        /// Path to the ProofCertificate JSON file.
+        cert: PathBuf,
+
+        /// Optional base directory used to resolve relative paths inside the certificate.
+        #[arg(long)]
+        base_dir: Option<PathBuf>,
+
+        /// Require every contracted function to be mutation-strong (Strong with >0 mutants killed).
+        #[arg(long)]
+        require_strong: bool,
+
+        /// Require the certificate's recorded solver SHA-256 to match this 64-hex digest.
+        #[arg(long)]
+        pin_solver_sha256: Option<String>,
+
+        /// Output audit report as structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Start the built-in Axiom Language Server Protocol (LSP) server over stdio.
+    Lsp,
 
     /// Export Axiom functions and mathematical contracts to standard SMT-LIB2 (.smt2) format.
     ExportSmt2 {
@@ -372,6 +428,9 @@ pub enum CliError {
     UnverifiedContracts {
         message: String,
     },
+    InvalidArgument(String),
+    SolverPinFailed(String),
+    Certificate(String),
 }
 
 impl fmt::Display for CliError {
@@ -445,6 +504,15 @@ impl fmt::Display for CliError {
             Self::UnverifiedContracts { message } => {
                 write!(formatter, "formal verification gate failed: {message}")
             }
+            Self::InvalidArgument(message) => {
+                write!(formatter, "invalid argument: {message}")
+            }
+            Self::SolverPinFailed(message) => {
+                write!(formatter, "solver pin check failed: {message}")
+            }
+            Self::Certificate(message) => {
+                write!(formatter, "certificate error: {message}")
+            }
         }
     }
 }
@@ -471,7 +539,10 @@ impl Error for CliError {
             | Self::ProgramFailed(_)
             | Self::VerificationFailed
             | Self::HoleVerificationRejected(_)
-            | Self::UnverifiedContracts { .. } => None,
+            | Self::UnverifiedContracts { .. }
+            | Self::InvalidArgument(_)
+            | Self::SolverPinFailed(_)
+            | Self::Certificate(_) => None,
         }
     }
 }
@@ -482,12 +553,61 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
         Commands::Verify {
             paths,
             json,
+            format,
             strict,
             check_contract_strength,
             fail_on_weak,
-        } => verify(&paths, json, strict, check_contract_strength, fail_on_weak),
+            emit_cert,
+            pin_solver_sha256,
+        } => {
+            let output_format = match (json, format) {
+                (true, None | Some(OutputFormat::Json)) => OutputFormat::Json,
+                (true, Some(other)) => {
+                    return Err(CliError::InvalidArgument(format!(
+                        "cannot combine `--json` with `--format {}`",
+                        match other {
+                            OutputFormat::Text => "text",
+                            OutputFormat::Json => "json",
+                            OutputFormat::Sarif => "sarif",
+                        }
+                    )));
+                }
+                (false, Some(fmt)) => fmt,
+                (false, None) => OutputFormat::Text,
+            };
+            verify(
+                &paths,
+                output_format,
+                strict,
+                check_contract_strength,
+                fail_on_weak,
+                emit_cert.as_deref(),
+                pin_solver_sha256.as_deref(),
+            )
+        }
         Commands::Fmt { paths, check } => fmt_sources(&paths, check),
-        Commands::Doctor { json } => doctor(json),
+        Commands::Doctor {
+            json,
+            pin_solver_sha256,
+        } => doctor(json, pin_solver_sha256.as_deref()),
+        Commands::AuditCert {
+            cert,
+            base_dir,
+            require_strong,
+            pin_solver_sha256,
+            json,
+        } => audit_cert(
+            &cert,
+            base_dir.as_deref(),
+            require_strong,
+            pin_solver_sha256.as_deref(),
+            json,
+        ),
+        Commands::Lsp => match lsp::run_lsp_stdio() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CliError::VerificationFailed),
+            Err(err) => Err(CliError::Certificate(format!("LSP I/O error: {err}"))),
+        },
         Commands::ExportSmt2 { file, output } => export_smt2(&file, output.as_deref()),
         Commands::ExtractHoles { file, out_dir } => extract(&file, out_dir.as_deref()),
         Commands::EmitRust {
@@ -565,15 +685,42 @@ fn probe_tool_version(program: &str) -> Option<String> {
     }
 }
 
-fn doctor(json: bool) -> Result<(), CliError> {
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn check_solver_pin(solver: &axiom_smt::SolverIdentity, pin: &str) -> Result<(), String> {
+    if !is_valid_sha256_hex(pin) {
+        return Err(format!(
+            "invalid --pin-solver-sha256 `{pin}`: expected 64 hexadecimal characters"
+        ));
+    }
+    if !solver.available {
+        return Err(format!(
+            "Z3 solver is missing; cannot satisfy --pin-solver-sha256 `{pin}`"
+        ));
+    }
+    match solver.sha256.as_deref() {
+        Some(sha) if sha.eq_ignore_ascii_case(pin) => Ok(()),
+        Some(sha) => Err(format!(
+            "active Z3 solver SHA-256 `{sha}` does not match pinned `{pin}`"
+        )),
+        None => Err(format!(
+            "active Z3 solver SHA-256 could not be computed; cannot satisfy --pin-solver-sha256 `{pin}`"
+        )),
+    }
+}
+
+fn doctor(json: bool, pin_solver_sha256: Option<&str>) -> Result<(), CliError> {
     let solver = resolve_solver_identity();
     let rustc_version = probe_tool_version("rustc");
     let cargo_version = probe_tool_version("cargo");
     let axiom_version = env!("CARGO_PKG_VERSION");
-    let healthy = solver.available;
+    let pin_error = pin_solver_sha256.and_then(|pin| check_solver_pin(&solver, pin).err());
+    let healthy = solver.available && pin_error.is_none();
 
     if json {
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "healthy": healthy,
             "axiom_version": axiom_version,
             "verification_profile": CURRENT_VERIFICATION_PROFILE,
@@ -587,6 +734,13 @@ fn doctor(json: bool) -> Result<(), CliError> {
                 "version": cargo_version,
             },
         });
+        if let Some(pin) = pin_solver_sha256 {
+            report["solver_pin"] = serde_json::json!({
+                "expected": pin,
+                "matched": pin_error.is_none(),
+                "error": pin_error,
+            });
+        }
         let serialized = serde_json::to_string_pretty(&report).map_err(CliError::Serialize)?;
         println!("{serialized}");
     } else {
@@ -607,6 +761,12 @@ fn doctor(json: bool) -> Result<(), CliError> {
                 "            hint: Install Z3 (e.g. `winget install Microsoft.Z3`, `brew install z3`, or `apt install z3`) or set AXIOM_Z3_PATH."
             );
         }
+        if let Some(pin) = pin_solver_sha256 {
+            match &pin_error {
+                None => println!("  [OK]      solver pin           {pin}"),
+                Some(err) => println!("  [FAIL]    solver pin           {err}"),
+            }
+        }
         match &rustc_version {
             Some(version) => println!("  [OK]      rustc                {version}"),
             None => {
@@ -626,14 +786,75 @@ fn doctor(json: bool) -> Result<(), CliError> {
         println!(
             "Status: {}",
             if healthy {
-                "healthy"
+                "healthy".to_owned()
+            } else if let Some(err) = &pin_error {
+                format!("unhealthy ({err})")
             } else {
-                "unhealthy (required Z3 solver is missing)"
+                "unhealthy (required Z3 solver is missing)".to_owned()
             }
         );
     }
 
     if healthy {
+        Ok(())
+    } else if let Some(err) = pin_error {
+        Err(CliError::SolverPinFailed(err))
+    } else {
+        Err(CliError::VerificationFailed)
+    }
+}
+
+fn audit_cert(
+    cert_path: &Path,
+    base_dir: Option<&Path>,
+    require_strong: bool,
+    pin_solver_sha256: Option<&str>,
+    json: bool,
+) -> Result<(), CliError> {
+    let raw = fs::read_to_string(cert_path).map_err(|source| CliError::ReadSource {
+        path: cert_path.to_owned(),
+        source,
+    })?;
+    let cert: ProofCertificate = serde_json::from_str(&raw).map_err(|err| {
+        CliError::Certificate(format!(
+            "failed to parse certificate `{}`: {err}",
+            cert_path.display()
+        ))
+    })?;
+
+    let opts = CertAuditOptions {
+        base_dir: base_dir.map(Path::to_path_buf),
+        require_strong,
+        pinned_solver_sha256: pin_solver_sha256.map(str::to_owned),
+    };
+
+    let report =
+        audit_certificate_with_policy(&cert, &opts, axiom_diagnostics::evaluate_cert_audit_gate);
+
+    if json {
+        let serialized = serde_json::to_string_pretty(&report).map_err(CliError::Serialize)?;
+        println!("{serialized}");
+    } else {
+        println!("Axiom Certificate Audit: {}", cert_path.display());
+        println!(
+            "  Status:          {}",
+            if report.passed { "PASS" } else { "FAIL" }
+        );
+        println!("  integrity_ok:    {}", report.facts.integrity_ok);
+        println!("  profile_matches: {}", report.facts.profile_matches);
+        println!("  solver_hash_ok:  {}", report.facts.solver_hash_ok);
+        println!("  files_match:     {}", report.facts.files_match);
+        println!("  all_proved:      {}", report.facts.all_proved);
+        println!("  all_strong:      {}", report.facts.all_strong);
+        if !report.failures.is_empty() {
+            println!("  Failures:");
+            for failure in &report.failures {
+                println!("    - {failure}");
+            }
+        }
+    }
+
+    if report.passed {
         Ok(())
     } else {
         Err(CliError::VerificationFailed)
@@ -946,7 +1167,7 @@ fn increment(s: State) -> State
     let config = format!(
         r#"{{
   "name": "{name}",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "target": "{target}",
   "main": "src/main.ax"
 }}
@@ -1051,11 +1272,20 @@ fn check(file: &Path) -> Result<(), CliError> {
 
 fn verify(
     paths: &[PathBuf],
-    json: bool,
+    format: OutputFormat,
     strict: bool,
     check_contract_strength: bool,
     fail_on_weak: bool,
+    emit_cert: Option<&Path>,
+    pin_solver_sha256: Option<&str>,
 ) -> Result<(), CliError> {
+    let solver_identity = resolve_solver_identity();
+    if let Some(pin) = pin_solver_sha256 {
+        if let Err(err) = check_solver_pin(&solver_identity, pin) {
+            return Err(CliError::SolverPinFailed(err));
+        }
+    }
+
     let files = discover_ax_files(paths)?;
     let single_file_mode = paths.len() == 1 && paths[0].is_file();
     let run_falsification = check_contract_strength || fail_on_weak;
@@ -1066,15 +1296,24 @@ fn verify(
     let mut weak_count = 0usize;
     let mut error_count = 0usize;
     let mut json_entries = Vec::new();
+    let mut sarif_entries = Vec::new();
+    let mut certified_files = Vec::new();
 
-    let solver_name = if find_z3_executable().is_some() {
+    let solver_name = if solver_identity.available || find_z3_executable().is_some() {
         "Microsoft Z3 SMT-LIB2 Engine"
     } else {
         "Axiom Symbolic Interval Engine (Discrete Grid Sampling)"
     };
 
     for file in &files {
-        let source = read_source(file)?;
+        let raw_bytes = fs::read(file).map_err(|source| CliError::ReadSource {
+            path: file.to_owned(),
+            source,
+        })?;
+        let source = String::from_utf8(raw_bytes.clone()).map_err(|err| CliError::ReadSource {
+            path: file.to_owned(),
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })?;
         let reports = diagnose_source_with_options(&source, run_falsification);
 
         // Fail-Closed verification evaluation:
@@ -1121,105 +1360,140 @@ fn verify(
             }
         }
 
-        if json {
-            if single_file_mode {
-                let json_text =
-                    serde_json::to_string_pretty(&reports).map_err(CliError::Serialize)?;
-                println!("{json_text}");
-            } else {
-                json_entries.push(serde_json::json!({
-                    "file": file.display().to_string(),
-                    "reports": reports,
-                }));
-            }
-        } else {
-            println!("Verifying `{}` using {}...", file.display(), solver_name);
-            for r in &reports {
-                let func_name = r.function_name.as_deref().unwrap_or("module");
-                match r.status {
-                    DiagnosticStatus::Proved => {
-                        println!("  [PROVED] {func_name} (formally proved by SMT solver)");
-                    }
-                    DiagnosticStatus::Tested => {
-                        println!("  [TESTED] {func_name} (verified on deterministic test vectors)");
-                    }
-                    DiagnosticStatus::VacuousContract => {
-                        println!(
-                            "  [VACUOUS_FAIL] {func_name} - Contract is vacuously true: {}",
-                            r.diagnosis
-                        );
-                    }
-                    DiagnosticStatus::Sampled => {
-                        if strict {
-                            println!("  [SAMPLED_FAIL] {func_name} (only sampled; --strict requires formal Z3 proof)");
-                        } else {
-                            println!("  [SAMPLED] {func_name} (passed grid test, install Z3 for formal proof)");
-                        }
-                    }
-                    DiagnosticStatus::Skipped => {
-                        if r.has_contracts {
-                            println!("  [SKIPPED_FAIL] {func_name} - Has formal contracts but was skipped (Fail-Closed)");
-                        } else {
-                            println!("  [SKIPPED] {func_name} - {}", r.diagnosis);
-                        }
-                    }
-                    DiagnosticStatus::Unknown => {
-                        println!("  [UNKNOWN] {func_name} - {}", r.diagnosis);
-                    }
-                    DiagnosticStatus::ContractViolation => {
-                        println!("  [VIOLATION] {func_name} - {}", r.diagnosis);
-                        if let Some(ce) = &r.counter_example {
-                            println!("    Counter-Example: {ce:?}");
-                        }
-                        for ob in &r.obligations {
-                            if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
-                                println!(
-                                    "    Failed obligation [{:?}]: {} ({})",
-                                    ob.kind, ob.description, ob.id
-                                );
-                            }
-                        }
-                    }
-                    DiagnosticStatus::TypeError => {
-                        println!("  [TYPE_ERROR] {func_name} - {}", r.diagnosis);
-                    }
-                    DiagnosticStatus::EffectViolation => {
-                        println!("  [EFFECT_ERROR] {func_name} - {}", r.diagnosis);
-                    }
-                    DiagnosticStatus::ParseError => {
-                        println!("  [PARSE_ERROR] {}", r.diagnosis);
-                        if let Err(err) = parse_module(&source) {
-                            println!("{}", format_parse_error_snippet(file, &source, &err));
-                        }
-                    }
-                    DiagnosticStatus::UnresolvedHole => {
-                        println!("  [UNRESOLVED_HOLE] {func_name} - {}", r.diagnosis);
-                    }
+        if emit_cert.is_some() {
+            let functions = reports
+                .iter()
+                .map(|r| CertifiedFunction {
+                    name: r
+                        .function_name
+                        .clone()
+                        .unwrap_or_else(|| "module".to_owned()),
+                    status: format!("{:?}", r.status),
+                    has_contracts: r.has_contracts,
+                    obligations_checked: r.obligations_checked,
+                    falsification_status: r
+                        .falsification
+                        .as_ref()
+                        .map(|f| format!("{:?}", f.status)),
+                    mutants_killed: r.falsification.as_ref().map(|f| f.mutants_killed),
+                    mutants_tested: r.falsification.as_ref().map(|f| f.mutants_tested),
+                })
+                .collect();
+            certified_files.push(CertifiedFile {
+                path: sarif::format_artifact_uri(file),
+                source_sha256: sha256_hex(&raw_bytes),
+                ast_module_hash: source_ast_module_hash(&source),
+                functions,
+            });
+        }
+
+        match format {
+            OutputFormat::Json => {
+                if single_file_mode {
+                    let json_text =
+                        serde_json::to_string_pretty(&reports).map_err(CliError::Serialize)?;
+                    println!("{json_text}");
+                } else {
+                    json_entries.push(serde_json::json!({
+                        "file": file.display().to_string(),
+                        "reports": reports,
+                    }));
                 }
-                if let Some(f) = &r.falsification {
-                    match f.status {
-                        FalsificationStatus::WeakContract => {
+            }
+            OutputFormat::Sarif => {
+                sarif_entries.push((sarif::format_artifact_uri(file), source, reports));
+            }
+            OutputFormat::Text => {
+                println!("Verifying `{}` using {}...", file.display(), solver_name);
+                for r in &reports {
+                    let func_name = r.function_name.as_deref().unwrap_or("module");
+                    match r.status {
+                        DiagnosticStatus::Proved => {
+                            println!("  [PROVED] {func_name} (formally proved by SMT solver)");
+                        }
+                        DiagnosticStatus::Tested => {
                             println!(
-                                "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
-                                f.surviving_mutants.len(),
-                                f.mutants_tested,
-                                f.mutants_killed
+                                "  [TESTED] {func_name} (verified on deterministic test vectors)"
                             );
-                            for m in &f.surviving_mutants {
-                                println!(
-                                    "      - [{}] {} => `{}`",
-                                    m.proof_level, m.mutation, m.mutated_expr
-                                );
+                        }
+                        DiagnosticStatus::VacuousContract => {
+                            println!(
+                                "  [VACUOUS_FAIL] {func_name} - Contract is vacuously true: {}",
+                                r.diagnosis
+                            );
+                        }
+                        DiagnosticStatus::Sampled => {
+                            if strict {
+                                println!("  [SAMPLED_FAIL] {func_name} (only sampled; --strict requires formal Z3 proof)");
+                            } else {
+                                println!("  [SAMPLED] {func_name} (passed grid test, install Z3 for formal proof)");
                             }
                         }
-                        FalsificationStatus::Strong => {
-                            println!(
-                                "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
-                                f.mutants_killed, f.mutants_tested
-                            );
+                        DiagnosticStatus::Skipped => {
+                            if r.has_contracts {
+                                println!("  [SKIPPED_FAIL] {func_name} - Has formal contracts but was skipped (Fail-Closed)");
+                            } else {
+                                println!("  [SKIPPED] {func_name} - {}", r.diagnosis);
+                            }
                         }
-                        FalsificationStatus::Skipped => {
-                            println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                        DiagnosticStatus::Unknown => {
+                            println!("  [UNKNOWN] {func_name} - {}", r.diagnosis);
+                        }
+                        DiagnosticStatus::ContractViolation => {
+                            println!("  [VIOLATION] {func_name} - {}", r.diagnosis);
+                            if let Some(ce) = &r.counter_example {
+                                println!("    Counter-Example: {ce:?}");
+                            }
+                            for ob in &r.obligations {
+                                if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
+                                    println!(
+                                        "    Failed obligation [{:?}]: {} ({})",
+                                        ob.kind, ob.description, ob.id
+                                    );
+                                }
+                            }
+                        }
+                        DiagnosticStatus::TypeError => {
+                            println!("  [TYPE_ERROR] {func_name} - {}", r.diagnosis);
+                        }
+                        DiagnosticStatus::EffectViolation => {
+                            println!("  [EFFECT_ERROR] {func_name} - {}", r.diagnosis);
+                        }
+                        DiagnosticStatus::ParseError => {
+                            println!("  [PARSE_ERROR] {}", r.diagnosis);
+                            if let Err(err) = parse_module(&source) {
+                                println!("{}", format_parse_error_snippet(file, &source, &err));
+                            }
+                        }
+                        DiagnosticStatus::UnresolvedHole => {
+                            println!("  [UNRESOLVED_HOLE] {func_name} - {}", r.diagnosis);
+                        }
+                    }
+                    if let Some(f) = &r.falsification {
+                        match f.status {
+                            FalsificationStatus::WeakContract => {
+                                println!(
+                                    "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
+                                    f.surviving_mutants.len(),
+                                    f.mutants_tested,
+                                    f.mutants_killed
+                                );
+                                for m in &f.surviving_mutants {
+                                    println!(
+                                        "      - [{}] {} => `{}`",
+                                        m.proof_level, m.mutation, m.mutated_expr
+                                    );
+                                }
+                            }
+                            FalsificationStatus::Strong => {
+                                println!(
+                                    "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
+                                    f.mutants_killed, f.mutants_tested
+                                );
+                            }
+                            FalsificationStatus::Skipped => {
+                                println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                            }
                         }
                     }
                 }
@@ -1227,20 +1501,66 @@ fn verify(
         }
     }
 
-    if json {
-        if !single_file_mode {
-            let json_text =
-                serde_json::to_string_pretty(&json_entries).map_err(CliError::Serialize)?;
-            println!("{json_text}");
+    match format {
+        OutputFormat::Json => {
+            if !single_file_mode {
+                let json_text =
+                    serde_json::to_string_pretty(&json_entries).map_err(CliError::Serialize)?;
+                println!("{json_text}");
+            }
         }
-    } else {
-        println!(
-            "Summary: {} file(s), {proved_count} proved, {violation_count} violation(s), {weak_count} weak, {error_count} error(s)",
-            files.len()
-        );
+        OutputFormat::Sarif => {
+            let sarif_doc = sarif::build_sarif_report(&sarif_entries, strict, fail_on_weak);
+            let sarif_text =
+                serde_json::to_string_pretty(&sarif_doc).map_err(CliError::Serialize)?;
+            println!("{sarif_text}");
+        }
+        OutputFormat::Text => {
+            println!(
+                "Summary: {} file(s), {proved_count} proved, {violation_count} violation(s), {weak_count} weak, {error_count} error(s)",
+                files.len()
+            );
+        }
     }
 
     if all_ok {
+        if let Some(cert_path) = emit_cert {
+            let cert = ProofCertificate {
+                schema_version: String::new(),
+                axiom_version: env!("CARGO_PKG_VERSION").to_owned(),
+                verification_profile: CURRENT_VERIFICATION_PROFILE.to_owned(),
+                verification_profile_hash: current_verification_profile_hash().as_str().to_owned(),
+                solver: CertSolverInfo {
+                    name: if solver_identity.available {
+                        "z3".to_owned()
+                    } else {
+                        solver_identity.backend.clone()
+                    },
+                    version: solver_identity.version.clone(),
+                    sha256: solver_identity.sha256.clone(),
+                },
+                strict,
+                contract_strength_checked: run_falsification,
+                files: certified_files,
+                certificate_sha256: String::new(),
+            }
+            .seal();
+
+            if let Some(parent) = cert_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|source| CliError::CreateDirectory {
+                    path: parent.to_owned(),
+                    source,
+                })?;
+            }
+            let cert_json = serde_json::to_string_pretty(&cert).map_err(CliError::Serialize)?;
+            fs::write(cert_path, cert_json).map_err(|source| CliError::WriteFile {
+                path: cert_path.to_owned(),
+                source,
+            })?;
+            if format == OutputFormat::Text {
+                println!("Wrote proof certificate to {}", cert_path.display());
+            }
+        }
         Ok(())
     } else {
         Err(CliError::VerificationFailed)
