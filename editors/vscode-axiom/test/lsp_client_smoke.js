@@ -29,7 +29,7 @@ async function main() {
     capabilities: {},
   });
   assert.strictEqual(init.serverInfo.name, "axiom-lsp");
-  assert.strictEqual(init.serverInfo.version, "1.0.0");
+  assert.strictEqual(init.serverInfo.version, "1.1.0");
   assert.strictEqual(init.capabilities.hoverProvider, true);
   assert.strictEqual(init.capabilities.documentFormattingProvider, true);
 
@@ -37,10 +37,11 @@ async function main() {
 
   const uri = "file:///tmp/smoke.ax";
   const source = [
+    "// Leading comment for clamp_pos",
     "fn clamp_pos(x: Int) -> Int",
     "    ensures { result >= 0 }",
     "{",
-    "    if x < 0 { 0 } else { x }",
+    "    if x < 0 { 0 } else { x } // inline branch comment",
     "}",
   ].join("\n");
 
@@ -60,7 +61,7 @@ async function main() {
 
   const hover = await client.request("textDocument/hover", {
     textDocument: { uri },
-    position: { line: 0, character: 4 },
+    position: { line: 1, character: 4 },
   });
   assert(hover && hover.contents && hover.contents.value, "expected hover contents");
   assert(
@@ -74,13 +75,21 @@ async function main() {
   });
   assert(Array.isArray(edits) && edits.length === 1, "expected 1 full-doc TextEdit");
   assert(
+    edits[0].newText.includes("// Leading comment for clamp_pos"),
+    `expected leading comment to be preserved, got: ${edits[0].newText}`
+  );
+  assert(
+    edits[0].newText.includes("// inline branch comment"),
+    `expected inline comment to be preserved, got: ${edits[0].newText}`
+  );
+  assert(
     edits[0].newText.includes("if x < 0"),
     `expected idiomatic if formatting, got: ${edits[0].newText}`
   );
 
   await client.stop();
   console.log(
-    `LSP_CLIENT_SMOKE_OK version=${init.serverInfo.version} diagnostics=${published[0].diagnostics.length} hover=ok fmt_has_if=true`
+    `LSP_CLIENT_SMOKE_OK version=${init.serverInfo.version} diagnostics=${published[0].diagnostics.length} hover=ok fmt_has_if=true fmt_preserves_comments=true`
   );
 }
 

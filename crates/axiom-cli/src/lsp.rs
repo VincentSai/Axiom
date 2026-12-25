@@ -10,7 +10,7 @@ use axiom_diagnostics::typecheck::check_module_types;
 use axiom_diagnostics::{diagnose_source, DiagnosticReport, DiagnosticStatus};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::parse_module;
-use axiom_vfs::export_module_to_source;
+use axiom_vfs::format_source;
 use serde_json::{json, Value};
 
 use crate::sarif::{find_function_declaration_line, format_diagnostic_message, rule_id_for_status};
@@ -422,11 +422,7 @@ fn handle_hover(state: &LspState, params: Option<&Value>) -> Option<Value> {
 fn handle_formatting(state: &LspState, params: Option<&Value>) -> Option<Value> {
     let uri = params?.get("textDocument")?.get("uri")?.as_str()?;
     let text = state.documents.get(uri)?;
-    let module = parse_module(text).ok()?;
-    let mut formatted = export_module_to_source(&module);
-    if !formatted.is_empty() && !formatted.ends_with('\n') {
-        formatted.push('\n');
-    }
+    let formatted = format_source(text).ok()?;
     let (end_line, end_char) = document_end_position(text);
     Some(json!([{
         "range": {

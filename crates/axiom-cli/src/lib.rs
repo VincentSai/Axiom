@@ -33,7 +33,8 @@ use axiom_parser::{parse_module, ParseError};
 use axiom_smt::{find_z3_executable, generate_smtlib2_with_module, resolve_solver_identity};
 use axiom_transpiler::{transpile_to_rust, TranspileError};
 use axiom_vfs::{
-    export_database_module, export_module_to_source, sync_source_to_database, VfsError,
+    export_database_module, export_module_to_source, format_source, sync_source_to_database,
+    VfsError,
 };
 use axiom_wit::{generate_wit_from_source, WitError};
 use bridge::generate_unity_bridge;
@@ -93,17 +94,21 @@ pub enum Commands {
         pin_solver_sha256: Option<String>,
     },
 
-    /// Format Axiom source files canonically from their AST.
+    /// Format Axiom source files while preserving comments and declaration order.
     ///
-    /// Note: Canonical AST formatting does not preserve source comments.
+    /// Pass `--canonical-ast` to project directly from the parsed AST (stripping comments).
     Fmt {
         /// One or more Axiom source files or directories (recursively discovers `.ax` files).
         #[arg(required = true, num_args = 1..)]
         paths: Vec<PathBuf>,
 
-        /// Check if files are canonically formatted without modifying them.
+        /// Check if files are formatted without modifying them.
         #[arg(long)]
         check: bool,
+
+        /// Project directly from the parsed AST via `export_module_to_source` (strips comments).
+        #[arg(long)]
+        canonical_ast: bool,
     },
 
     /// Diagnose Axiom toolchain health (Z3 solver, Rust toolchain, verification profile).
@@ -328,7 +333,7 @@ pub enum PoolAction {
         strict: bool,
     },
 
-    /// Automatically solve and self-heal a hole using external LLM / Agent engine (mock, codex).
+    /// Automatically solve and self-heal a hole using an LLM or agent engine.
     Solve {
         file: PathBuf,
 
@@ -336,9 +341,29 @@ pub enum PoolAction {
         #[arg(long)]
         hole: String,
 
-        /// Agent engine to use: `mock` or `codex`. Defaults to `mock`.
+        /// Agent engine to use: `mock`, `codex`, `openai`, `anthropic`, `gemini`, `ollama`, or `openai-compat`. Defaults to `mock`.
         #[arg(long, default_value = "mock")]
         engine: String,
+
+        /// Optional model override (defaults per provider or `AXIOM_LLM_MODEL`).
+        #[arg(long)]
+        model: Option<String>,
+
+        /// Optional HTTP/HTTPS base URL override (required for `openai-compat`, or set `AXIOM_LLM_BASE_URL`).
+        #[arg(long)]
+        base_url: Option<String>,
+
+        /// Optional environment variable name containing the provider API key.
+        #[arg(long)]
+        api_key_env: Option<String>,
+
+        /// Optional sampling temperature forwarded to the LLM provider.
+        #[arg(long)]
+        temperature: Option<f32>,
+
+        /// Per-request HTTP timeout in seconds.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
 
         /// Maximum self-healing iterations.
         #[arg(long, default_value_t = 3)]
@@ -585,7 +610,11 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 pin_solver_sha256.as_deref(),
             )
         }
-        Commands::Fmt { paths, check } => fmt_sources(&paths, check),
+        Commands::Fmt {
+            paths,
+            check,
+            canonical_ast,
+        } => fmt_sources(&paths, check, canonical_ast),
         Commands::Doctor {
             json,
             pin_solver_sha256,
@@ -961,10 +990,9 @@ fn write_file_atomic(path: &Path, contents: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Formats Axiom source files canonically from their parsed AST.
-///
-/// Note: Canonical AST formatting does not preserve source comments.
-fn fmt_sources(paths: &[PathBuf], check: bool) -> Result<(), CliError> {
+/// Formats Axiom source files using comment-preserving formatting by default,
+/// or canonical AST projection when `canonical_ast` is enabled.
+fn fmt_sources(paths: &[PathBuf], check: bool, canonical_ast: bool) -> Result<(), CliError> {
     let files = discover_ax_files(paths)?;
     let mut unformatted = Vec::new();
     let mut parse_errors = 0usize;
@@ -972,30 +1000,45 @@ fn fmt_sources(paths: &[PathBuf], check: bool) -> Result<(), CliError> {
 
     for file in &files {
         let source = read_source(file)?;
-        let module = match parse_module(&source) {
-            Ok(module) => module,
-            Err(err) => {
-                eprintln!(
-                    "error: could not parse `{}`:\n{}",
-                    file.display(),
-                    format_parse_error_snippet(file, &source, &err)
-                );
-                parse_errors += 1;
-                continue;
+        let formatted = if canonical_ast {
+            let module = match parse_module(&source) {
+                Ok(module) => module,
+                Err(err) => {
+                    eprintln!(
+                        "error: could not parse `{}`:\n{}",
+                        file.display(),
+                        format_parse_error_snippet(file, &source, &err)
+                    );
+                    parse_errors += 1;
+                    continue;
+                }
+            };
+            let mut canonical = export_module_to_source(&module);
+            if !canonical.is_empty() && !canonical.ends_with('\n') {
+                canonical.push('\n');
+            }
+            canonical
+        } else {
+            match format_source(&source) {
+                Ok(formatted) => formatted,
+                Err(err) => {
+                    eprintln!(
+                        "error: could not parse `{}`:\n{}",
+                        file.display(),
+                        format_parse_error_snippet(file, &source, &err)
+                    );
+                    parse_errors += 1;
+                    continue;
+                }
             }
         };
 
-        let mut canonical = export_module_to_source(&module);
-        if !canonical.is_empty() && !canonical.ends_with('\n') {
-            canonical.push('\n');
-        }
-
-        if source != canonical {
+        if source != formatted {
             if check {
                 eprintln!("would reformat `{}`", file.display());
                 unformatted.push(file.clone());
             } else {
-                write_file_atomic(file, &canonical)?;
+                write_file_atomic(file, &formatted)?;
                 formatted_count += 1;
             }
         }
@@ -1006,10 +1049,19 @@ fn fmt_sources(paths: &[PathBuf], check: bool) -> Result<(), CliError> {
     }
 
     if check {
-        println!("All {} file(s) are canonically formatted.", files.len());
-    } else {
+        if canonical_ast {
+            println!("All {} file(s) are canonically formatted.", files.len());
+        } else {
+            println!("All {} file(s) are formatted.", files.len());
+        }
+    } else if canonical_ast {
         println!(
             "Formatted {formatted_count} of {} file(s) (canonical AST format; comments are not preserved).",
+            files.len()
+        );
+    } else {
+        println!(
+            "Formatted {formatted_count} of {} file(s) (comment-preserving format).",
             files.len()
         );
     }
@@ -1167,7 +1219,7 @@ fn increment(s: State) -> State
     let config = format!(
         r#"{{
   "name": "{name}",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "target": "{target}",
   "main": "src/main.ax"
 }}
@@ -2022,6 +2074,11 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             file,
             hole,
             engine,
+            model,
+            base_url,
+            api_key_env,
+            temperature,
+            timeout_secs,
             max_steps,
             db,
             strict,
@@ -2040,10 +2097,17 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 );
             }
 
-            let outcome = axiom_agent_pool::auto_heal::solve_and_heal_with_engine(
-                &mut pool, &hole, &engine, max_steps,
-            )
-            .map_err(CliError::Pool)?;
+            let config = axiom_agent_pool::SolveConfig {
+                engine,
+                model,
+                base_url,
+                api_key_env,
+                temperature,
+                timeout_secs,
+                max_steps,
+            };
+            let outcome = axiom_agent_pool::solve_and_heal_with_config(&mut pool, &hole, &config)
+                .map_err(CliError::Pool)?;
 
             if json {
                 let json_str =
