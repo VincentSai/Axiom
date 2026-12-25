@@ -1,13 +1,14 @@
 //! SMT counter-example guided auto-healing workflow for Axiom holes.
 //!
 //! Provides automated single-step and iterative self-healing loops for hole tasks,
-//! orchestrating external Agent/LLM engines (Mock, Codex, etc.) with strict formal SMT verification.
+//! orchestrating external Agent/LLM engines (Mock, Codex, OpenAI, Anthropic, Gemini, Ollama, OpenAI-compat) with strict formal SMT verification.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::llm::{solve_and_heal_with_config, LlmProvider, SolveConfig};
 use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 use axiom_hole_extractor::HoleTask;
 use axiom_smt::{ObligationOutcome, ObligationReport};
@@ -253,20 +254,56 @@ pub fn build_hole_prompt_with_obligations(
     prompt
 }
 
-/// Strip markdown fences and whitespace from LLM output.
+/// Strip markdown fences, stray backticks, and surrounding prose from LLM output.
 pub fn clean_expression_output(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(stripped) = trimmed.strip_prefix("```axiom") {
-        if let Some(end) = stripped.strip_suffix("```") {
-            return end.trim().to_string();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if let Some(open_idx) = trimmed.find("```") {
+        let after_open = &trimmed[open_idx + 3..];
+        if let Some(close_idx) = after_open.find("```") {
+            let block = &after_open[..close_idx];
+            return strip_fence_language_tag(block).trim().to_string();
+        }
+        // Unclosed opening fence: take the remainder after stripping any language tag line.
+        return strip_fence_language_tag(after_open).trim().to_string();
+    }
+
+    if let Some(inner) = trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        if !inner.contains('`') {
+            return inner.trim().to_string();
         }
     }
-    if let Some(stripped) = trimmed.strip_prefix("```") {
-        if let Some(end) = stripped.strip_suffix("```") {
-            return end.trim().to_string();
-        }
-    }
+
     trimmed.to_string()
+}
+
+fn strip_fence_language_tag(block: &str) -> &str {
+    if let Some((first_line, rest)) = block.split_once('\n') {
+        let tag = first_line.trim();
+        let is_lang_tag = !tag.is_empty()
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '+');
+        if tag.is_empty() || is_lang_tag {
+            return rest;
+        }
+        return block;
+    }
+
+    // Single-line fenced block like ```axiom x + 1```
+    let trimmed = block.trim();
+    if let Some((tag, rest)) = trimmed.split_once(char::is_whitespace) {
+        if matches!(
+            tag.to_ascii_lowercase().as_str(),
+            "axiom" | "ax" | "rust" | "rs"
+        ) {
+            return rest;
+        }
+    }
+    trimmed
 }
 
 /// Invoke local Codex-CLI non-interactively to generate a solution under ProcessSupervisor watchdog.
@@ -310,131 +347,137 @@ pub fn call_codex_cli_with_timeout(
     Ok(clean_expression_output(&stdout))
 }
 
-/// Solve and self-heal using a named engine (`mock` or `codex`).
+/// Solve and self-heal using a named engine (`mock`, `codex`, `openai`, `anthropic`, `gemini`, `ollama`, or `openai-compat`).
 pub fn solve_and_heal_with_engine(
     pool: &mut AgentTaskPool,
     hole_id: &str,
     engine: &str,
     max_steps: usize,
 ) -> Result<AutoHealOutcome, PoolError> {
-    let task = pool
-        .task_for_hole(hole_id)
-        .cloned()
-        .ok_or_else(|| PoolError::UnknownHole(hole_id.to_string()))?;
+    let config = SolveConfig {
+        engine: engine.to_string(),
+        max_steps,
+        ..SolveConfig::default()
+    };
+    solve_and_heal_with_config(pool, hole_id, &config)
+}
 
-    match engine {
-        "mock" => {
-            let param_name = task
-                .parameters
-                .first()
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "x".to_string());
+pub(crate) fn solve_and_heal_mock(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    task: &HoleTask,
+    max_steps: usize,
+) -> Result<AutoHealOutcome, PoolError> {
+    let param_name = task
+        .parameters
+        .first()
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "x".to_string());
 
-            solve_and_heal_with_strategy(pool, hole_id, max_steps, move |step, ce| {
-                if step == 0 || ce.is_none() {
-                    param_name.clone()
-                } else {
-                    // 反例自愈：构建具有分支防护的正确解
-                    format!(
-                        "match {} < 0 {{ true => -{}, false => {} }}",
-                        param_name, param_name, param_name
-                    )
-                }
-            })
+    solve_and_heal_with_strategy(pool, hole_id, max_steps, move |step, ce| {
+        if step == 0 || ce.is_none() {
+            param_name.clone()
+        } else {
+            // 反例自愈：构建具有分支防护的正确解
+            format!(
+                "match {} < 0 {{ true => -{}, false => {} }}",
+                param_name, param_name, param_name
+            )
         }
-        "codex" => {
-            let codex_bin = find_codex_binary().ok_or_else(|| {
-                PoolError::CasFailure(
-                    "codex-cli executable not found in PATH or npm default".into(),
-                )
-            })?;
+    })
+}
 
-            if pool.hole_status(hole_id).is_none() {
-                return Err(PoolError::UnknownHole(hole_id.to_string()));
-            }
+pub(crate) fn solve_and_heal_codex(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    task: &HoleTask,
+    max_steps: usize,
+) -> Result<AutoHealOutcome, PoolError> {
+    let codex_bin = find_codex_binary().ok_or_else(|| {
+        PoolError::CasFailure("codex-cli executable not found in PATH or npm default".into())
+    })?;
 
-            let mut history = Vec::new();
-            let mut last_counter_example: Option<String> = None;
-            let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
-            let mut last_cand: Option<String> = None;
-            let mut final_solution = None;
-            let mut success = false;
-            let mut total_steps = 0;
-
-            for step in 0..max_steps {
-                total_steps += 1;
-                let prompt = build_hole_prompt_with_obligations(
-                    &task,
-                    last_cand.as_deref(),
-                    last_counter_example.as_deref(),
-                    &last_failed_obligations,
-                );
-                let candidate = match call_codex_cli(&prompt, &codex_bin) {
-                    Ok(solution) => {
-                        last_cand = Some(solution.clone());
-                        solution
-                    }
-                    Err(err) => {
-                        eprintln!("[Codex Engine Error] {err}");
-                        "0".to_string()
-                    }
-                };
-
-                match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
-                    Ok(outcome) => {
-                        let dto = outcome.to_dto(hole_id);
-                        let is_verified =
-                            dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
-                        let record = HealStepRecord {
-                            step,
-                            candidate_solution: candidate.clone(),
-                            status: dto.status,
-                            counter_example: dto.counter_example.clone(),
-                            reason: dto.reason.clone(),
-                            proved: dto.proved,
-                            failed_obligations: dto.failed_obligations.clone(),
-                        };
-                        history.push(record);
-
-                        if is_verified {
-                            final_solution = Some(candidate);
-                            success = true;
-                            break;
-                        }
-
-                        last_counter_example = dto.counter_example;
-                        last_failed_obligations = dto.failed_obligations;
-                    }
-                    Err(PoolError::Parse(parse_err)) => {
-                        let record = HealStepRecord {
-                            step,
-                            candidate_solution: candidate.clone(),
-                            status: SubmitStatus::Rejected,
-                            counter_example: Some(format!("Syntax parse error: {parse_err}")),
-                            reason: Some("Expression syntax parse error".to_string()),
-                            proved: false,
-                            failed_obligations: Vec::new(),
-                        };
-                        last_counter_example = record.counter_example.clone();
-                        last_failed_obligations.clear();
-                        history.push(record);
-                    }
-                    Err(other_err) => {
-                        return Err(other_err);
-                    }
-                }
-            }
-
-            Ok(AutoHealOutcome {
-                hole_id: hole_id.to_string(),
-                success,
-                final_solution,
-                total_steps,
-                history,
-            })
-        }
-        other => Err(PoolError::CasFailure(format!(
-            "unsupported auto-heal engine `{other}` (available: mock, codex)"
-        ))),
+    if pool.hole_status(hole_id).is_none() {
+        return Err(PoolError::UnknownHole(hole_id.to_string()));
     }
+
+    let mut history = Vec::new();
+    let mut last_counter_example: Option<String> = None;
+    let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
+    let mut last_cand: Option<String> = None;
+    let mut final_solution = None;
+    let mut success = false;
+    let mut total_steps = 0;
+
+    for step in 0..max_steps {
+        total_steps += 1;
+        let prompt = build_hole_prompt_with_obligations(
+            task,
+            last_cand.as_deref(),
+            last_counter_example.as_deref(),
+            &last_failed_obligations,
+        );
+        let candidate = match call_codex_cli(&prompt, &codex_bin) {
+            Ok(solution) => {
+                last_cand = Some(solution.clone());
+                solution
+            }
+            Err(err) => {
+                eprintln!("[Codex Engine Error] {err}");
+                "0".to_string()
+            }
+        };
+
+        match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
+            Ok(outcome) => {
+                let dto = outcome.to_dto(hole_id);
+                let is_verified =
+                    dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: dto.status,
+                    counter_example: dto.counter_example.clone(),
+                    reason: dto.reason.clone(),
+                    proved: dto.proved,
+                    failed_obligations: dto.failed_obligations.clone(),
+                };
+                history.push(record);
+
+                if is_verified {
+                    final_solution = Some(candidate);
+                    success = true;
+                    break;
+                }
+
+                last_counter_example = dto.counter_example;
+                last_failed_obligations = dto.failed_obligations;
+            }
+            Err(PoolError::Parse(parse_err)) => {
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: SubmitStatus::Rejected,
+                    counter_example: Some(format!("Syntax parse error: {parse_err}")),
+                    reason: Some("Expression syntax parse error".to_string()),
+                    proved: false,
+                    failed_obligations: Vec::new(),
+                };
+                last_counter_example = record.counter_example.clone();
+                last_failed_obligations.clear();
+                history.push(record);
+            }
+            Err(other_err) => {
+                return Err(other_err);
+            }
+        }
+    }
+
+    Ok(AutoHealOutcome {
+        hole_id: hole_id.to_string(),
+        success,
+        final_solution,
+        total_steps,
+        history,
+    })
 }

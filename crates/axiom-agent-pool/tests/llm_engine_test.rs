@@ -1,0 +1,617 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use axiom_agent_pool::auto_heal::{clean_expression_output, solve_and_heal_with_engine};
+use axiom_agent_pool::{solve_and_heal_with_config, AgentTaskPool, HoleStatus, SolveConfig};
+use serde_json::json;
+
+const ABS_HOLE_SKELETON: &str = r#"
+    fn safe_abs(x: Int) -> Int
+        requires { x > -1000000, x < 1000000 }
+        ensures { result >= 0 }
+    {
+        ?abs_impl
+    }
+"#;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: String,
+    previous: Option<String>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self {
+            key: key.to_string(),
+            previous,
+        }
+    }
+
+    fn remove(key: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self {
+            key: key.to_string(),
+            previous,
+        }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(prev) => std::env::set_var(&self.key, prev),
+            None => std::env::remove_var(&self.key),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockResponse {
+    status: u16,
+    reason: &'static str,
+    body: Vec<u8>,
+    chunked: bool,
+}
+
+impl MockResponse {
+    fn json(status: u16, reason: &'static str, value: &serde_json::Value) -> Self {
+        Self {
+            status,
+            reason,
+            body: serde_json::to_vec(value).expect("serialize mock JSON"),
+            chunked: false,
+        }
+    }
+
+    fn json_chunked(value: &serde_json::Value) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            body: serde_json::to_vec(value).expect("serialize mock JSON"),
+            chunked: true,
+        }
+    }
+
+    fn raw(status: u16, reason: &'static str, body: &[u8]) -> Self {
+        Self {
+            status,
+            reason,
+            body: body.to_vec(),
+            chunked: false,
+        }
+    }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut temp).expect("read request bytes");
+        assert!(n > 0, "client closed connection before completing headers");
+        buf.extend_from_slice(&temp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+    }
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().expect("request line");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_length = val.parse().expect("valid content-length");
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut temp).expect("read request body");
+        assert!(n > 0, "client closed connection before completing body");
+        body.extend_from_slice(&temp[..n]);
+    }
+    body.truncate(content_length);
+
+    CapturedRequest {
+        method,
+        path,
+        headers,
+        body: String::from_utf8(body).expect("UTF-8 request body"),
+    }
+}
+
+fn write_http_response(stream: &mut std::net::TcpStream, resp: &MockResponse) {
+    if resp.chunked {
+        let header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            resp.status, resp.reason
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        for chunk in resp.body.chunks(17) {
+            let size_line = format!("{:x}\r\n", chunk.len());
+            stream.write_all(size_line.as_bytes()).unwrap();
+            stream.write_all(chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    } else {
+        let header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.status,
+            resp.reason,
+            resp.body.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(&resp.body).unwrap();
+    }
+    stream.flush().unwrap();
+}
+
+fn spawn_mock_server(
+    responses: Vec<MockResponse>,
+) -> (String, thread::JoinHandle<Vec<CapturedRequest>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        let mut captured = Vec::with_capacity(responses.len());
+        for resp in responses {
+            let (mut stream, _) = listener.accept().expect("accept connection");
+            let req = read_http_request(&mut stream);
+            captured.push(req);
+            write_http_response(&mut stream, &resp);
+        }
+        captured
+    });
+
+    (base_url, handle)
+}
+
+fn openai_chat_reply(content: &str) -> serde_json::Value {
+    json!({
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": content
+                }
+            }
+        ]
+    })
+}
+
+#[test]
+fn openai_compat_two_step_self_heal_with_fenced_response() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_OPENAI_KEY_1";
+    let _key_guard = EnvVarGuard::set(key_env, "sk-test-openai-secret");
+
+    let (base_url, server) = spawn_mock_server(vec![
+        MockResponse::json(200, "OK", &openai_chat_reply("x")),
+        MockResponse::json(
+            200,
+            "OK",
+            &openai_chat_reply("```axiom\nmatch x < 0 { true => -x, false => x }\n```"),
+        ),
+    ]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "openai-compat".to_string(),
+        model: Some("test-coder-model".to_string()),
+        base_url: Some(base_url),
+        api_key_env: Some(key_env.to_string()),
+        temperature: Some(0.0),
+        timeout_secs: 15,
+        max_steps: 3,
+    };
+
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect("openai-compat self-heal should succeed");
+
+    let requests = server.join().expect("server thread");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-test-openai-secret")
+    );
+
+    let req0: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(req0["model"], "test-coder-model");
+    assert_eq!(req0["messages"][0]["role"], "system");
+    assert_eq!(req0["messages"][1]["role"], "user");
+
+    assert!(
+        requests[1]
+            .body
+            .contains("Counter-Example Violating Contract"),
+        "step 1 request must include Z3 counterexample feedback, got: {}",
+        requests[1].body
+    );
+
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 2);
+    assert_eq!(
+        outcome.final_solution.as_deref(),
+        Some("match x < 0 { true => -x, false => x }")
+    );
+    assert_eq!(pool.hole_status("abs_impl"), Some(HoleStatus::Verified));
+    assert!(pool.is_complete());
+}
+
+#[test]
+fn openai_provider_respects_custom_base_url_and_full_path() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_OPENAI_KEY_2";
+    let _key_guard = EnvVarGuard::set(key_env, "sk-openai-direct");
+
+    let (base_url, server) = spawn_mock_server(vec![MockResponse::json(
+        200,
+        "OK",
+        &openai_chat_reply("match x < 0 { true => -x, false => x }"),
+    )]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "openai".to_string(),
+        model: Some("gpt-4o-mini".to_string()),
+        base_url: Some(format!("{base_url}/custom/v1/chat/completions")),
+        api_key_env: Some(key_env.to_string()),
+        temperature: None,
+        timeout_secs: 15,
+        max_steps: 2,
+    };
+
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect("openai self-heal should succeed");
+    let requests = server.join().unwrap();
+
+    assert_eq!(requests[0].path, "/custom/v1/chat/completions");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-direct")
+    );
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 1);
+}
+
+#[test]
+fn anthropic_two_step_self_heal_and_headers() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_ANTHROPIC_KEY";
+    let _key_guard = EnvVarGuard::set(key_env, "sk-ant-test-secret");
+
+    let (base_url, server) = spawn_mock_server(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            &json!({
+                "content": [{ "type": "text", "text": "x" }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            &json!({
+                "content": [{ "type": "text", "text": "```rust\nmatch x < 0 { true => -x, false => x }\n```" }]
+            }),
+        ),
+    ]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "anthropic".to_string(),
+        model: Some("claude-sonnet-4-20250514".to_string()),
+        base_url: Some(base_url),
+        api_key_env: Some(key_env.to_string()),
+        temperature: Some(0.0),
+        timeout_secs: 15,
+        max_steps: 3,
+    };
+
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect("anthropic self-heal should succeed");
+    let requests = server.join().unwrap();
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some("sk-ant-test-secret")
+    );
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some("2023-06-01")
+    );
+
+    let req0: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(req0["max_tokens"], 1024);
+    assert!(req0["system"].as_str().is_some());
+    assert_eq!(req0["messages"][0]["role"], "user");
+    assert!(requests[1]
+        .body
+        .contains("Counter-Example Violating Contract"));
+
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 2);
+    assert_eq!(pool.hole_status("abs_impl"), Some(HoleStatus::Verified));
+}
+
+#[test]
+fn gemini_two_step_self_heal_sends_key_in_header_not_url() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_GEMINI_KEY";
+    let _key_guard = EnvVarGuard::set(key_env, "AIza-test-secret-never-in-url");
+
+    let (base_url, server) = spawn_mock_server(vec![
+        MockResponse::json(
+            200,
+            "OK",
+            &json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "x" }] }
+                }]
+            }),
+        ),
+        MockResponse::json(
+            200,
+            "OK",
+            &json!({
+                "candidates": [{
+                    "content": { "parts": [{ "text": "```\nmatch x < 0 { true => -x, false => x }\n```" }] }
+                }]
+            }),
+        ),
+    ]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "gemini".to_string(),
+        model: Some("gemini-2.5-flash".to_string()),
+        base_url: Some(base_url),
+        api_key_env: Some(key_env.to_string()),
+        temperature: Some(0.1),
+        timeout_secs: 15,
+        max_steps: 3,
+    };
+
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect("gemini self-heal should succeed");
+    let requests = server.join().unwrap();
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].path,
+        "/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+    assert!(
+        !requests[0].path.contains("AIza-test-secret-never-in-url")
+            && !requests[0].path.contains("key="),
+        "Gemini API key MUST NEVER appear in URL query params: {}",
+        requests[0].path
+    );
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("x-goog-api-key")
+            .map(String::as_str),
+        Some("AIza-test-secret-never-in-url")
+    );
+
+    let req0: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert!(req0["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .is_some());
+    assert!(req0["contents"][0]["parts"][0]["text"].as_str().is_some());
+    assert!(requests[1]
+        .body
+        .contains("Counter-Example Violating Contract"));
+
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 2);
+    assert_eq!(pool.hole_status("abs_impl"), Some(HoleStatus::Verified));
+}
+
+#[test]
+fn ollama_works_without_api_key_and_decodes_chunked_response() {
+    let (base_url, server) = spawn_mock_server(vec![
+        MockResponse::json_chunked(&openai_chat_reply("x")),
+        MockResponse::json_chunked(&openai_chat_reply("match x < 0 { true => -x, false => x }")),
+    ]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "ollama".to_string(),
+        model: Some("qwen2.5-coder:7b".to_string()),
+        base_url: Some(base_url),
+        api_key_env: None,
+        temperature: None,
+        timeout_secs: 15,
+        max_steps: 3,
+    };
+
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect("ollama self-heal should succeed without API key");
+    let requests = server.join().unwrap();
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert!(
+        !requests[0].headers.contains_key("authorization"),
+        "ollama must not send Authorization header when no api_key_env is set"
+    );
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 2);
+    assert_eq!(pool.hole_status("abs_impl"), Some(HoleStatus::Verified));
+}
+
+#[test]
+fn missing_api_key_fails_closed() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_MISSING_KEY_XYZ";
+    let _guard = EnvVarGuard::remove(key_env);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "openai".to_string(),
+        api_key_env: Some(key_env.to_string()),
+        ..SolveConfig::default()
+    };
+
+    let err = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect_err("missing API key must fail closed");
+    let msg = err.to_string();
+    assert!(msg.contains(key_env), "error should mention env var: {msg}");
+}
+
+#[test]
+fn http_401_fails_closed_and_redacts_secret_key() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_401_KEY";
+    let secret = "sk-ultra-sensitive-401-secret";
+    let _guard = EnvVarGuard::set(key_env, secret);
+
+    let (base_url, server) = spawn_mock_server(vec![MockResponse::raw(
+        401,
+        "Unauthorized",
+        format!("{{\"error\":\"Incorrect API key provided: {secret}\"}}").as_bytes(),
+    )]);
+
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let config = SolveConfig {
+        engine: "openai-compat".to_string(),
+        base_url: Some(base_url),
+        api_key_env: Some(key_env.to_string()),
+        ..SolveConfig::default()
+    };
+
+    let err = solve_and_heal_with_config(&mut pool, "abs_impl", &config)
+        .expect_err("HTTP 401 must fail closed");
+    server.join().unwrap();
+
+    let msg = err.to_string();
+    assert!(msg.contains("401"), "error must mention HTTP 401: {msg}");
+    assert!(
+        !msg.contains(secret),
+        "error message MUST NOT leak API key secret: {msg}"
+    );
+    assert!(msg.contains("[REDACTED]"));
+}
+
+#[test]
+fn malformed_json_and_missing_text_field_fail_closed() {
+    let (base_url_bad_json, server1) =
+        spawn_mock_server(vec![MockResponse::raw(200, "OK", b"{ not valid json")]);
+
+    let mut pool1 = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let err1 = solve_and_heal_with_config(
+        &mut pool1,
+        "abs_impl",
+        &SolveConfig {
+            engine: "ollama".to_string(),
+            base_url: Some(base_url_bad_json),
+            ..SolveConfig::default()
+        },
+    )
+    .expect_err("malformed JSON must fail closed");
+    server1.join().unwrap();
+    assert!(err1.to_string().contains("malformed JSON"));
+
+    let (base_url_missing, server2) = spawn_mock_server(vec![MockResponse::json(
+        200,
+        "OK",
+        &json!({ "choices": [] }),
+    )]);
+
+    let mut pool2 = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let err2 = solve_and_heal_with_config(
+        &mut pool2,
+        "abs_impl",
+        &SolveConfig {
+            engine: "ollama".to_string(),
+            base_url: Some(base_url_missing),
+            ..SolveConfig::default()
+        },
+    )
+    .expect_err("missing response text field must fail closed");
+    server2.join().unwrap();
+    assert!(err2.to_string().contains("missing expected text field"));
+}
+
+#[test]
+fn unsupported_engine_error_lists_all_seven_canonical_names() {
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let err = solve_and_heal_with_engine(&mut pool, "abs_impl", "nonexistent", 2)
+        .expect_err("unsupported engine must fail");
+    let msg = err.to_string();
+    for name in [
+        "mock",
+        "codex",
+        "openai",
+        "anthropic",
+        "gemini",
+        "ollama",
+        "openai-compat",
+    ] {
+        assert!(
+            msg.contains(name),
+            "unsupported engine error must list `{name}`: {msg}"
+        );
+    }
+}
+
+#[test]
+fn clean_expression_output_handles_fences_and_prose() {
+    assert_eq!(
+        clean_expression_output("match x < 0 { true => -x, false => x }"),
+        "match x < 0 { true => -x, false => x }"
+    );
+    assert_eq!(
+        clean_expression_output("```axiom\nmatch x < 0 { true => -x, false => x }\n```"),
+        "match x < 0 { true => -x, false => x }"
+    );
+    assert_eq!(
+        clean_expression_output("Here is the fix:\n```rust\nx + 1\n```\nDone!"),
+        "x + 1"
+    );
+    assert_eq!(clean_expression_output("```\nx + 1\n```"), "x + 1");
+    assert_eq!(clean_expression_output("`x + 1`"), "x + 1");
+}
