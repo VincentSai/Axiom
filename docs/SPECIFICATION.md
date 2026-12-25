@@ -2,7 +2,7 @@
 
 ---
 
-# Axiom 语言语法与语义规范 (Language Specification v1.0.0)
+# Axiom 语言语法与语义规范 (Language Specification v1.1.0)
 
 ---
 
@@ -268,7 +268,7 @@ if acc.balance >= amount {
   ```
 - **必需 `else` 分支**：纯表达式必须有返回值，省略 `else` 会报 `ParseError`（`expected \`else\` for pure \`if\` expression`）。
 - **`else` 续接约束**：`else` 之后必须紧跟 `if`（链式 `else if`）或 `{`（分支代码块）；条件表达式中禁用裸 Record 字面量初始化（避免与分支 `{` 歧义），分支代码块内恢复允许。
-- **VFS 规范化投影**：`axiom fmt`（经由 `crates/axiom-vfs/src/lib.rs`）会将双分支 `Bool` `Expr::Match` 节点反向投影回惯用的 `if / else if / else` 语法，同时保持 AST 往返完全等价（**注意**：仍不保留源码注释）。
+- **注释保留格式化与规范化投影**：自 `v1.1.0` 起，`axiom fmt` 默认调用无损注释保留格式化器（`crates/axiom-vfs/src/fmt.rs` 中的 `axiom_vfs::format_source`），100% 保留 `//` 行注释与 `/* ... */` 块注释、声明顺序、有意保留的空行及惯用的 `if / else if / else` 语法，在解析错误时 Fail-Closed，并在仓库全部 `.ax` 文件上保持幂等与 AST 等价；仅在显式传入 `--canonical-ast` 时通过 `axiom_vfs::export_module_to_source` 执行无注释的规范化 AST 投影（同样将双分支 `Bool` `Expr::Match` 反向投影回惯用的 `if / else if / else`）。
 
 ---
 
@@ -276,8 +276,9 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.0.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
-- `axiom fmt <paths>... [--check]`：递归发现目标文件或目录下的 `.ax` 文件，从 AST 规范化重排源码（双分支 `Bool` `match` 投影为惯用的 `if / else if / else`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。**注意**：基于 AST 的规范化格式化**不保留源码注释**。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.1.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
 - `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。
-- `axiom lsp`：内置零依赖 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）与规范化格式化。
+- `axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--json]`：调用内置零额外 Rust 依赖的通用 LLM 综合与自愈引擎（`crates/axiom-agent-pool/src/llm.rs`）填充 `?hole`。`openai` 默认 `gpt-4o-mini`（`OPENAI_API_KEY`）、`anthropic` 默认 `claude-sonnet-4-20250514`（`ANTHROPIC_API_KEY`）、`gemini` 默认 `gemini-2.5-flash`（`GEMINI_API_KEY` / `GOOGLE_API_KEY`，密钥严格通过 `x-goog-api-key` 请求头传递）、`ollama` 默认 `qwen2.5-coder:7b`（`http://127.0.0.1:11434/v1/chat/completions`，免密钥）、`openai-compat`（别名 `http`、`custom`）通过 `--base-url` / `AXIOM_LLM_BASE_URL` 与可选 `--api-key-env` / `AXIOM_LLM_API_KEY` 接入（其余云端提供方均支持 `AXIOM_LLM_API_KEY` 回退）。所有 LLM 生成候选均视为完全不可信输入，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）。
+- `axiom lsp`：内置零依赖 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）以及保留注释的文档格式化（`textDocument/formatting`）。

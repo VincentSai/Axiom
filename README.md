@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **Status**: `v1.0.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **License**: [MIT](LICENSE)
+> **Status**: `v1.1.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **License**: [MIT](LICENSE)
 
 ---
 
@@ -46,20 +46,20 @@ In 17 lines, Axiom enforces immutable records, exact fixed-point `Decimal` (`0.0
 | :--- | :--- | :--- | :--- | :--- |
 | **Z3 / SMT proof** | Built-in SMT-LIB2 + sealed Z3 (`unsat`, vacuity & overflow checks) | Bounded model checking (CBMC) on full Rust | Full SMT/dependent-type theorem proving | None (sampled inputs only) |
 | **Contract falsification** | Built-in `--check-contract-strength` & `--fail-on-weak` mutation testing | External tooling | External / manual | Manual mutation testing |
-| **Agent `?hole` synthesis & self-healing** | First-class `?hole`, isolated `HoleTask` JSON, `axiom pool solve`, per-obligation feedback | Not built in | Not built in | Manual retry loop |
+| **Agent `?hole` synthesis & self-healing** | First-class `?hole`, isolated `HoleTask` JSON, universal `axiom pool solve` (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`), per-obligation feedback | Not built in | Not built in | Manual retry loop |
 | **Explicit side effects** | Module `effect` declarations + `with [...]`; forbids `std::`/`core::`/`alloc::` | Full Rust (unsafe/IO allowed unless restricted) | Pure / effectful depending on dialect | Unconstrained |
 | **Codegen targets** | Rust, TypeScript `.d.ts`, C `.h`, Rust C-ABI, WIT, Unity C# double-buffer bridge | Native Rust binary/crate | C#/Go/JS/Python/Rust/C extraction | Host language only |
-| **Maturity & caveats** | `v1.0.0` release; pure non-recursive subset, fail-closed `Float` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
+| **Maturity & caveats** | `v1.1.0` release; pure non-recursive subset, fail-closed `Float` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
 
 > **Honest framing**: Axiom explores a lightweight, LLM-friendly verification loop alongside mature verifiers like Dafny, F*, and Kani. Formal proof only guarantees compliance with the **written** contract — not that the contract matches human intent.
 
 ---
 
-## Stability & Scope (1.0.0)
+## Stability & Scope (1.1.0)
 
-Axiom `v1.0.0` ships a stable CLI workflow, offline-auditable `ProofCertificate` schema (`1.0.0`), SARIF 2.1.0 CI output (`AX001`–`AX009`), a zero-dependency stdio Language Server (`axiom lsp`), solver SHA-256 pinning (`--pin-solver-sha256`), and explicit Rust MSRV `1.82` with Z3 `5.x`. Verification receipts remain strictly bound to `CURRENT_VERIFICATION_PROFILE` (`axiom-smt-v11-functional-records-and-enum-datatypes`) — future SMT encoding changes will bump the profile and invalidate stale receipts by design.
+Axiom `v1.1.0` ships a stable CLI workflow, lossless comment-preserving formatting (`axiom fmt` & `axiom lsp`), universal zero-dependency LLM `?hole` synthesis (`axiom pool solve` for OpenAI, Anthropic, Gemini, Ollama, and OpenAI-compatible endpoints), offline-auditable `ProofCertificate` schema (`1.0.0`), SARIF 2.1.0 CI output (`AX001`–`AX009`), a zero-dependency stdio Language Server (`axiom lsp`), solver SHA-256 pinning (`--pin-solver-sha256`), and explicit Rust MSRV `1.82` with Z3 `5.x`. Verification receipts remain strictly bound to `CURRENT_VERIFICATION_PROFILE` (`axiom-smt-v11-functional-records-and-enum-datatypes`) — future SMT encoding changes will bump the profile and invalidate stale receipts by design.
 
-By design, `1.0.0` intentionally targets a **pure, non-recursive, `Float`-free core**: IEEE-754 `Float` and recursive/unsupported `Enum` payloads fail closed as `Skipped`, host `effect` implementations stay outside the SMT proof boundary, and `axiom fmt` strips comments.
+By design, `1.1.0` intentionally targets a **pure, non-recursive, `Float`-free core**: IEEE-754 `Float` and recursive/unsupported `Enum` payloads fail closed as `Skipped`, and host `effect` implementations stay outside the SMT proof boundary.
 
 ---
 
@@ -108,10 +108,31 @@ cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.r
 cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
-# 5. Canonically format a new/scratch file and verify it (projects if/else idiomatically, but still
-#    strips comments; running --check on commented showcase files like examples/escrow_ledger.ax exits 1)
+# 5. Format .ax files while preserving 100% of // and /* ... */ comments, blank lines,
+#    declaration order, and idiomatic if/else (pass --canonical-ast for comment-free AST projection)
+cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
 cargo run -p axiom-cli -- fmt path/to/my_module.ax
-cargo run -p axiom-cli -- fmt path/to/my_module.ax --check
+```
+
+### Plug In Any LLM (`axiom pool solve`)
+
+Axiom `v1.1.0` connects directly to cloud or local LLMs with **zero new Rust dependencies** (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`). Every model-generated expression is treated as **completely untrusted** and must pass the same Z3 formal proof + fail-closed CAS gate (`--strict`):
+
+```bash
+# OpenAI (default: gpt-4o-mini, uses OPENAI_API_KEY or AXIOM_LLM_API_KEY)
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai --strict
+
+# Anthropic (default: claude-sonnet-4-20250514, uses ANTHROPIC_API_KEY)
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine anthropic --strict
+
+# Google Gemini (default: gemini-2.5-flash, uses GEMINI_API_KEY / GOOGLE_API_KEY via x-goog-api-key header)
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine gemini --strict
+
+# Local Ollama (default: qwen2.5-coder:7b at http://127.0.0.1:11434/v1/chat/completions, no API key required)
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine ollama --strict
+
+# Any OpenAI-compatible server (vLLM, LM Studio, DeepSeek, Groq, etc.)
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-compat --base-url https://api.example.com/v1/chat/completions --model my-model --strict
 ```
 
 > **Windows PowerShell 5.1**: Put multi-line commands on one line (PowerShell uses `` ` `` rather than `\`) and chain separate commands with `;` plus `if ($LASTEXITCODE -eq 0) { ... }` instead of `&&`.
@@ -158,8 +179,8 @@ Additional documentation:
 
 ## IDE & Agent Skills
 
-- **Built-in Language Server (`axiom lsp`)**: Zero-dependency JSON-RPC 2.0 server over stdio with fast static diagnostics on open/change, full Z3 verification on save, hover with contracts/invariants/effects, and canonical formatting. Ready-to-copy configs for Neovim, Helix, Zed, and VS Code are in [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md).
-- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.0.0`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, and formatting), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
+- **Built-in Language Server (`axiom lsp`)**: Zero-dependency JSON-RPC 2.0 server over stdio with fast static diagnostics on open/change, full Z3 verification on save, hover with contracts/invariants/effects, and lossless comment-preserving formatting. Ready-to-copy configs for Neovim, Helix, Zed, and VS Code are in [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md).
+- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.1.0`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, and comment-preserving formatting), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
 - **Agent skills** ([`skills/README.md`](skills/README.md)): Drop-in workflows for coding agents:
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — end-to-end Architect → Worker → Verify → Healer pipeline
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — two-stage human-in-the-loop contract review and hole filling
@@ -171,11 +192,11 @@ Additional documentation:
 
 ## Honest Boundaries & TCB
 
-Axiom `v1.0.0` is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
+Axiom `v1.1.0` is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
 
 - **Fail-closed `Float` skip**: IEEE-754 `Float` is not soundly modeled by Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `Skipped` (and fail `axiom verify`). Use fixed-point `Decimal` (`0.0d`, `i64` micros) for exact contracted math; mixing `Decimal` and `Float` is a `TypeError`.
 - **Non-recursive `Enum` payloads only**: `Enum` definitions with recursive cycles, `Float`, `String`, or other unsupported payload sorts are skipped fail-closed rather than emitting unsound SMT encodings.
-- **`axiom fmt` does not preserve comments**: Formatting regenerates source canonically from the parsed AST (projecting 2-arm `Bool` matches back as idiomatic `if / else if / else`). Run `--check` first or keep comments in separate docs if needed.
+- **Untrusted LLM synthesis**: LLM engines (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`) sit outside the TCB — every generated candidate must pass Z3 formal verification and the fail-closed CAS gate (`--strict`). API keys are passed via `stdin` (`curl --config -`) and HTTP headers (`x-goog-api-key` for Gemini), never in `argv` or URL query strings, and are redacted from error outputs.
 - **VS Code Marketplace publishing**: The extension (`editors/vscode-axiom/`) includes a zero-dependency built-in LSP client and packages cleanly to `.vsix` locally via `vsce package --no-dependencies`, though it is not yet published to the VS Code Marketplace.
 - **Spec-vs-intent gap**: Z3 proves your code matches the written contract, not that the contract captures business intent. Use `--check-contract-strength --fail-on-weak` (now prioritizing `"swap if/else branches"` and `"drop logical negation (!)"` mutants) and human review to catch weak specs.
 - **Host/FFI boundaries**: Declared `effect` implementations and host runtime code outside the Axiom module sit outside the SMT proof boundary. `ghost fn` declarations and ghost-calling contract clauses are erased from all codegen targets.
@@ -187,5 +208,5 @@ Axiom `v1.0.0` is explicit about its trust boundaries. Know them before relying 
 
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI gates, and contract-lock rules.
 - **Agent operating rules**: See [AGENTS.md](AGENTS.md) for repository commands, hard engineering rules, and the workspace crate map.
-- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history (`v1.0.0`, verification profile `v11`).
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history (`v1.1.0`, verification profile `v11`).
 - **License**: Released under the [MIT License](LICENSE).

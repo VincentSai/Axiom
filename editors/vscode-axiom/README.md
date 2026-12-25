@@ -1,15 +1,15 @@
-# Axiom VS Code Extension (`v1.0.0`)
+# Axiom VS Code Extension (`v1.1.0`)
 
-Built-in LSP client (diagnostics, hover contracts, canonical formatting), syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for Neovim, Helix, and Zed.
+Built-in LSP client (diagnostics, hover contracts, comment-preserving formatting), syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for Neovim, Helix, and Zed.
 
-> **Built-in zero-dependency LSP client**: As of `v1.0.0`, this extension automatically launches `axiom lsp` over stdio (`extension.js` + `lsp_client.js`, zero `node_modules` required) to provide real-time diagnostics, hover contracts, and canonical formatting — and gracefully keeps highlighting/snippets active if `axiom` is not on `PATH`.
+> **Built-in zero-dependency LSP client**: Since `v1.0.0`, this extension automatically launches `axiom lsp` over stdio (`extension.js` + `lsp_client.js`, zero `node_modules` required) to provide real-time diagnostics, hover contracts, and — as of `v1.1.0` — lossless **comment-preserving** document formatting, while gracefully keeping highlighting/snippets active if `axiom` is not on `PATH`.
 
 ## Features
 
 - **Zero-dependency built-in LSP client** ([extension.js](./extension.js), [lsp_client.js](./lsp_client.js)):
   - Automatically starts `axiom lsp` when an `.ax` file opens (`axiom.lsp.enabled`, `axiom.lsp.path`, `Axiom: Restart Language Server`)
   - Fast static diagnostics on open/change (parse, holes, duplicate declarations, type errors) and full effect + Z3 verification on save
-  - Hover contracts/invariants/effects and canonical document formatting
+  - Hover contracts/invariants/effects and comment-preserving document formatting (`Format Document`)
   - Gracefully falls back to syntax highlighting and snippets if `axiom` is not on `PATH`
 - **Language registration**: Associates `.ax` files with the `axiom` language ID ([package.json](./package.json)).
 - **TextMate syntax highlighting** ([syntaxes/axiom.tmLanguage.json](./syntaxes/axiom.tmLanguage.json)):
@@ -42,13 +42,13 @@ Built-in LSP client (diagnostics, hover contracts, canonical formatting), syntax
 **macOS / Linux:**
 
 ```bash
-cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.0.0
+cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.1.0
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.0.0"
+Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.1.0"
 ```
 
 Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
@@ -58,13 +58,13 @@ Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
 **macOS / Linux:**
 
 ```bash
-ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.0.0
+ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.1.0
 ```
 
 **Windows (PowerShell, Administrator or Developer Mode):**
 
 ```powershell
-New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.0.0" -Target "$PWD\editors\vscode-axiom"
+New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.1.0" -Target "$PWD\editors\vscode-axiom"
 ```
 
 ### Option 3: Package as a `.vsix` with `vsce`
@@ -72,17 +72,17 @@ New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom
 ```bash
 cd editors/vscode-axiom
 npx @vscode/vsce package --no-dependencies
-code --install-extension axiom-lang-1.0.0.vsix
+code --install-extension axiom-lang-1.1.0.vsix
 ```
 
 ## Built-in Language Server (`axiom lsp`)
 
-Axiom `v1.0.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
+Axiom `v1.1.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
 
 - **Fast static diagnostics** on `didOpen` / `didChange` (parse, unresolved holes, duplicate declarations, and type errors)
 - **Full Z3 verification** on `didSave` (effect checks, contract violations, vacuity, arithmetic safety, and type invariants)
 - **Hover info** displaying function signatures, `requires`/`ensures` contracts, record `invariant` clauses, and declared `effect`s
-- **Canonical formatting** (`textDocument/formatting`, projecting 2-arm `Bool` matches back as `if / else if / else`; note that formatting still strips comments)
+- **Comment-preserving formatting** (`textDocument/formatting`, backed by `axiom_vfs::format_source`, preserving 100% of `//` and `/* ... */` comments, declaration order, intentional blank lines, and idiomatic `if / else if / else`; pass `--canonical-ast` to `axiom fmt` on the CLI if comment-free canonical AST projection is explicitly desired)
 
 Ensure `axiom` (and `z3` `5.x`) are on your `PATH`, then add the config for your editor:
 
@@ -137,7 +137,7 @@ args = ["lsp"]
 
 ### VS Code
 
-This bundled extension provides TextMate highlighting, editor config, and snippets **without** a bundled TypeScript LSP client wrapper yet. To use live `axiom lsp` diagnostics inside VS Code today, point a generic stdio LSP client extension at `axiom lsp` for language ID `axiom`, or wire `axiom verify` into `.vscode/tasks.json` as shown below.
+Install the bundled extension above — its zero-dependency built-in LSP client (`extension.js` + `lsp_client.js`) automatically launches `axiom lsp` for live diagnostics, hover contracts, and comment-preserving `Format Document`. Configure `axiom.lsp.path` if `axiom` is not on your `PATH`, or optionally wire `axiom verify` into `.vscode/tasks.json` as shown below.
 
 ## CLI Verification Workflow
 
@@ -177,9 +177,8 @@ You can also wire `axiom verify` into `.vscode/tasks.json` as a build task so `C
 
 ## Roadmap
 
-- Bundle a TypeScript LSP client wrapper inside the VS Code extension to auto-launch `axiom lsp`
 - Go-to-definition and code actions for extracting or filling `?hole` expressions
-- Comment-preserving canonical formatting
+- Publish the extension to the VS Code Marketplace
 
 ## Related Documentation
 

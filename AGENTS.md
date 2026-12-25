@@ -38,7 +38,7 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warni
 ```text
 axiom check <file>
 axiom doctor [--json] [--pin-solver-sha256 <hex>]
-axiom fmt <paths>... [--check]
+axiom fmt <paths>... [--check] [--canonical-ast]
 axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--emit-cert <path>] [--pin-solver-sha256 <hex>]
 axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]
 axiom lsp
@@ -55,7 +55,7 @@ axiom db export <hash> [--db .axiom/astdb.json] [--out <file>]
 axiom pool status <file> [--db <path>] [--strict] [--json]
 axiom pool submit <file> --hole <id> --expr <expr_or_path> [--db <path>] [--strict] [--json]
 axiom pool assemble <file> [--solutions <json>] [--db <path>] [-o <file>] [--strict]
-axiom pool solve <file> --hole <id> [--engine <mock|codex>] [--max-steps 3] [--db <path>] [--strict] [--json]
+axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--json]
 axiom solver-info [--json]
 ```
 
@@ -111,8 +111,8 @@ axiom solver-info [--json]
 | `crates/axiom-smt` | SMT-LIB2 encoder, `SealedSolverBinary` Z3 runner, process watchdog, internal sampler, cascade verifier |
 | `crates/axiom-diagnostics` | Static `typecheck` (incl. duplicate-declaration checks), 3-function self-hosted `generated_gate_policy.rs`, and pipeline orchestrator returning `DiagnosticReport` (with `obligations` & `falsification`) |
 | `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profiles, and `ProofCertificate` (`certificate.rs`) |
-| `crates/axiom-vfs` | Deterministic sync/export between `.ax` source files and `AstDatabase` (with idiomatic `if / else if / else` projection) |
-| `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop |
+| `crates/axiom-vfs` | Lossless comment-preserving formatter (`format_source` in `fmt.rs`) and deterministic sync/export between `.ax` source files and `AstDatabase` (`--canonical-ast` idiomatic `if / else if / else` projection) |
+| `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop, and zero-dep universal LLM engine (`llm.rs`: `openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`) |
 | `crates/axiom-transpiler` | Transpiles verified, hole-free Axiom AST to Rust (erases `ghost fn`) |
 | `crates/axiom-ffi-gen` | Generates TypeScript declarations, C headers, and Rust C-ABI glue (erases `ghost fn`) |
 | `crates/axiom-wit` | Generates WebAssembly Component Model (`.wit`) interfaces (erases `ghost fn`) |

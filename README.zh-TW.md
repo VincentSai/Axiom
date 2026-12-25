@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **狀態**: `v1.0.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **驗證 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **授權**: [MIT](LICENSE)
+> **狀態**: `v1.1.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **驗證 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **授權**: [MIT](LICENSE)
 
 ---
 
@@ -46,20 +46,20 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 | :--- | :--- | :--- | :--- | :--- |
 | **Z3 / SMT 證明** | 內建 SMT-LIB2 + 封存 Z3（`unsat`、空洞前提與溢位檢查） | 基於 CBMC 的有界模型檢測 | 完整 SMT/依賴型別定理證明 | 無（僅離散取樣） |
 | **契約強度檢驗** | 內建 `--check-contract-strength` 與 `--fail-on-weak` 變異檢驗 | 需外部工具 | 需外部工具/人工 | 需手動變異測試 |
-| **Agent `?hole` 與自癒** | 一等 `?hole`、隔離 `HoleTask` JSON、`axiom pool solve`、逐條義務回饋 | 非內建 | 非內建 | 手動重試迴圈 |
+| **Agent `?hole` 與自癒** | 一等 `?hole`、隔離 `HoleTask` JSON、通用 `axiom pool solve`（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）、逐條義務回饋 | 非內建 | 非內建 | 手動重試迴圈 |
 | **顯式副作用** | 模組級 `effect` + `with [...]`，禁止 `std::`/`core::`/`alloc::` | 完整 Rust（預設允許 IO/unsafe） | 視方言而定 | 無約束 |
 | **程式碼生成目標** | Rust、TypeScript `.d.ts`、C `.h`、Rust C-ABI、WIT、Unity C# 雙緩衝橋接 | 原生 Rust | C#/Go/JS/Python/Rust/C | 僅宿主語言 |
-| **成熟度與邊界** | `v1.0.0` 正式發布；純無遞迴子集，Fail-Closed 跳過 `Float` | 活躍且偏生產級 | 成熟、經過廣泛檢驗 | 通用基線 |
+| **成熟度與邊界** | `v1.1.0` 正式發布；純無遞迴子集，Fail-Closed 跳過 `Float` | 活躍且偏生產級 | 成熟、經過廣泛檢驗 | 通用基線 |
 
 > **坦誠定位**：Axiom 與 Dafny、F*、Kani 等成熟驗證框架並列，探索輕量化、面向 LLM 的驗證閉環。形式化證明只能保證程式碼符合**已寫明的契約**，無法自動保證契約等同於人類真實業務意圖。
 
 ---
 
-## 穩定性與範圍 (Stability & Scope 1.0.0)
+## 穩定性與範圍 (Stability & Scope 1.1.0)
 
-Axiom `v1.0.0` 提供穩定的 CLI 工作流、可離線稽核的 `ProofCertificate` 規範（`1.0.0`）、SARIF 2.1.0 CI 輸出（規則 `AX001`–`AX009`）、零依賴 stdio 語言伺服器（`axiom lsp`）、求解器 SHA-256 摘要鎖定（`--pin-solver-sha256`），以及明確的 Rust MSRV `1.82` 與 Z3 `5.x` 依賴。驗證收據嚴格綁定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v11-functional-records-and-enum-datatypes`）——未來若修改 SMT 編碼語義，將按設計遞增 Profile 並使舊收據失效。
+Axiom `v1.1.0` 提供穩定的 CLI 工作流、無損保留註解的格式化（`axiom fmt` 與 `axiom lsp`）、零額外 Rust 依賴的通用 LLM `?hole` 綜合引擎（`axiom pool solve`，原生支援 OpenAI、Anthropic、Gemini、Ollama 與 OpenAI 相容端點）、可離線稽核的 `ProofCertificate` 規範（`1.0.0`）、SARIF 2.1.0 CI 輸出（規則 `AX001`–`AX009`）、零依賴 stdio 語言伺服器（`axiom lsp`）、求解器 SHA-256 摘要鎖定（`--pin-solver-sha256`），以及明確的 Rust MSRV `1.82` 與 Z3 `5.x` 依賴。驗證收據嚴格綁定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v11-functional-records-and-enum-datatypes`）——未來若修改 SMT 編碼語義，將按設計遞增 Profile 並使舊收據失效。
 
-`1.0.0` 有意聚焦於**純函數、無遞迴、無 `Float` 的確定性核心**：IEEE-754 `Float` 與遞迴/暫不支援載荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，宿主 `effect` 實作位於 SMT 證明邊界之外，`axiom fmt` 仍會移除註解。
+`1.1.0` 有意聚焦於**純函數、無遞迴、無 `Float` 的確定性核心**：IEEE-754 `Float` 與遞迴/暫不支援載荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，宿主 `effect` 實作位於 SMT 證明邊界之外。
 
 ---
 
@@ -107,10 +107,31 @@ cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.r
 cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
-# 5. 對新檔案/暫存檔執行規範化 AST 格式化並校驗（現已還原慣用 if/else，但仍會移除註解；
-#    對含註解的範例檔案如 examples/escrow_ledger.ax 執行 --check 會以退出碼 1 返回）
+# 5. 無損格式化 .ax 檔案：100% 保留 // 與 /* ... */ 註解、空行、宣告順序與慣用 if/else
+#    （如明確需要無註解的規範化 AST 投影，可附加 --canonical-ast）
+cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
 cargo run -p axiom-cli -- fmt path/to/my_module.ax
-cargo run -p axiom-cli -- fmt path/to/my_module.ax --check
+```
+
+### 接入任意 LLM (`axiom pool solve`)
+
+Axiom `v1.1.0` 以**零新增 Rust 依賴**直接接入雲端或本地大型語言模型（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）。所有 LLM 產生的表達式均被視為**完全不可信輸入**，必須通過相同的 Z3 形式化證明與 Fail-Closed CAS 門禁（`--strict`）：
+
+```bash
+# OpenAI（預設 gpt-4o-mini，讀取 OPENAI_API_KEY 或 AXIOM_LLM_API_KEY）
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai --strict
+
+# Anthropic（預設 claude-sonnet-4-20250514，讀取 ANTHROPIC_API_KEY）
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine anthropic --strict
+
+# Google Gemini（預設 gemini-2.5-flash，讀取 GEMINI_API_KEY / GOOGLE_API_KEY，嚴格透過 x-goog-api-key 標頭傳遞）
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine gemini --strict
+
+# 本地 Ollama（預設 qwen2.5-coder:7b，位址 http://127.0.0.1:11434/v1/chat/completions，免 API Key）
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine ollama --strict
+
+# 任意 OpenAI 相容服務（vLLM、LM Studio、DeepSeek、Groq 等）
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-compat --base-url https://api.example.com/v1/chat/completions --model my-model --strict
 ```
 
 > **Windows PowerShell 5.1**：多行續行請使用反引號 `` ` ``（或寫成單行），多條指令請用 `;` 配合 `if ($LASTEXITCODE -eq 0) { ... }` 連接，不要使用 `&&`。
@@ -157,8 +178,8 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## IDE 擴充套件與 Agent 技能
 
-- **內建語言伺服器 (`axiom lsp`)**：基於 stdio 的零依賴 JSON-RPC 2.0 服務，支援開啟/編輯時快速靜態診斷、儲存時完整 Z3 驗證、含契約/不變式/效應的懸停提示與規範化格式化。Neovim、Helix、Zed 與 VS Code 的即用設定見 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
-- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝或打包為 `.vsix`（`v1.0.0`，`vsce package --no-dependencies`），內建**零依賴 LSP 用戶端**（`extension.js` + `lsp_client.js`，自動拉起 `axiom lsp` 提供診斷、懸停契約與格式化），並提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
+- **內建語言伺服器 (`axiom lsp`)**：基於 stdio 的零依賴 JSON-RPC 2.0 服務，支援開啟/編輯時快速靜態診斷、儲存時完整 Z3 驗證、含契約/不變式/效應的懸停提示與無損保留註解的文件格式化。Neovim、Helix、Zed 與 VS Code 的即用設定見 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
+- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝或打包為 `.vsix`（`v1.1.0`，`vsce package --no-dependencies`），內建**零依賴 LSP 用戶端**（`extension.js` + `lsp_client.js`，自動拉起 `axiom lsp` 提供診斷、懸停契約與保留註解的格式化），並提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
 - **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向編碼 Agent 的開箱即用工作流：
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水線
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 兩階段人機協同契約評審與填洞
@@ -170,11 +191,11 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## 坦誠邊界與可信計算基 (TCB)
 
-Axiom `v1.0.0` 明確揭露其可信邊界。在依賴證明結果前請清楚以下範圍（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
+Axiom `v1.1.0` 明確揭露其可信邊界。在依賴證明結果前請清楚以下範圍（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
 
 - **Fail-Closed 跳過 `Float`**：IEEE-754 浮點不能由 Z3 的 `Real` 理論健全建模。凡帶契約且傳遞受 `Float` 污染的函數返回 `Skipped`（在 `axiom verify` 中失敗）。請對精確計算使用定點 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 與 `Float` 會報 `TypeError`。
 - **僅支援非遞迴 `Enum` 載荷**：包含遞迴環、`Float`、`String` 或其他暫不支援載荷型別的 `Enum` 會以 Fail-Closed 方式跳過，絕不發出不健全的 SMT 編碼。
-- **`axiom fmt` 不保留註解**：格式化會從解析後的 AST 規範化重新生成原始碼（並將雙分支 `Bool` `match` 還原為慣用的 `if / else if / else`）；原地格式化前請先使用 `--check`。
+- **不可信 LLM 綜合邊界**：所有 LLM 引擎（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`）均嚴格位於 TCB 之外，產生的候選表達式必須通過完整的 Z3 形式化證明與 Fail-Closed CAS 門禁（`--strict`）。API 金鑰僅透過 `stdin`（`curl --config -`）與請求標頭（Gemini 使用 `x-goog-api-key`）傳遞，絕不出現在 `argv` 或 URL 查詢參數中，並在所有錯誤輸出中自動遮罩。
 - **VS Code 擴充套件尚未上架 Marketplace**：隨倉分發的擴充套件（`editors/vscode-axiom/`）已內建零依賴 LSP 用戶端並可透過 `vsce package --no-dependencies` 本地打包 `.vsix`，但尚未發布到 VS Code Marketplace。
 - **規約與意圖差距**：Z3 只證明程式碼符合已寫明的契約，不證明契約本身正確表達了業務意圖；請配合 `--check-contract-strength --fail-on-weak`（現已優先注入 `"swap if/else branches"` 與 `"drop logical negation (!)"` 變異）與人工評審。
 - **宿主 / FFI 邊界**：已宣告 `effect` 的宿主實作以及 FFI/WIT/Unity 邊界之外的外部程式碼不在 SMT 證明範圍內。`ghost fn` 及引用 `ghost fn` 的契約子句會在所有程式碼生成目標中被完全擦除。
@@ -186,5 +207,5 @@ Axiom `v1.0.0` 明確揭露其可信邊界。在依賴證明結果前請清楚�
 
 - **貢獻指南**：本地環境搭建、CI 門禁與契約鎖定規則見 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - **Agent 操作規範**：儲存庫指令、工程硬規則與 Crate 地圖見 [AGENTS.md](AGENTS.md)。
-- **變更日誌**：版本發布記錄（`v1.0.0`，驗證 Profile `v11`）見 [CHANGELOG.md](CHANGELOG.md)。
+- **變更日誌**：版本發布記錄（`v1.1.0`，驗證 Profile `v11`）見 [CHANGELOG.md](CHANGELOG.md)。
 - **開源授權**：採用 [MIT License](LICENSE)。
