@@ -147,3 +147,164 @@ fn record_invariants_and_ghost_functions_round_trip_without_hash_drift() {
         compute_module_hash(&original)
     );
 }
+
+#[test]
+fn simple_if_else_projects_as_if_syntax_and_round_trips() {
+    let source = r#"
+        fn abs_val(x: Int) -> Int {
+            if x < 0 { -x } else { x }
+        }
+    "#;
+
+    let original = parse_module(source).expect("if/else source should parse");
+    let projected = export_module_to_source(&original);
+    assert!(
+        projected.contains("if x < 0 { -x } else { x }"),
+        "expected idiomatic if/else projection, got:\n{projected}"
+    );
+    assert!(!projected.contains("match "));
+
+    let reparsed = parse_module(&projected).expect("projected if/else should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}
+
+#[test]
+fn if_else_if_else_chain_projects_cleanly_and_round_trips() {
+    let source = r#"
+        fn classify(x: Int) -> Int {
+            if x < 0 {
+                -1
+            } else if x == 0 {
+                0
+            } else if x < 10 {
+                1
+            } else {
+                2
+            }
+        }
+    "#;
+
+    let original = parse_module(source).expect("if/else if/else source should parse");
+    let projected = export_module_to_source(&original);
+    assert!(
+        projected.contains("if x < 0 { -1 } else if x == 0 { 0 } else if x < 10 { 1 } else { 2 }"),
+        "expected idiomatic else-if chain projection, got:\n{projected}"
+    );
+    assert!(!projected.contains("match "));
+
+    let reparsed = parse_module(&projected).expect("projected else-if chain should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}
+
+#[test]
+fn nested_if_else_with_blocks_and_record_updates_round_trips() {
+    let source = r#"
+        type Account = { balance: Int, frozen: Bool }
+
+        fn adjust(acc: Account, delta: Int) -> Account {
+            if acc.frozen {
+                if delta > 0 {
+                    let next = delta;
+                    { ...acc, balance: acc.balance + next }
+                } else {
+                    { ...acc, balance: acc.balance }
+                }
+            } else {
+                let next_balance = acc.balance + delta;
+                { ...acc, balance: next_balance }
+            }
+        }
+
+        fn choose(a: Bool, b: Bool) -> Int {
+            if if a { b } else { false } { 1 } else { 0 }
+        }
+    "#;
+
+    let original = parse_module(source).expect("nested if/else source should parse");
+    let projected = export_module_to_source(&original);
+    assert!(
+        projected.contains("if acc.frozen { if delta > 0 {"),
+        "expected nested if projection, got:\n{projected}"
+    );
+    assert!(
+        projected.contains("if if a { b } else { false } { 1 } else { 0 }"),
+        "expected nested condition if projection, got:\n{projected}"
+    );
+    assert!(!projected.contains("match "));
+
+    let reparsed = parse_module(&projected).expect("projected nested if/else should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}
+
+#[test]
+fn reversed_bool_match_arms_project_as_if_else_with_canonical_order() {
+    let reversed_source = r#"
+        fn sign(flag: Bool) -> Int {
+            match flag {
+                false => 0,
+                true => 1,
+            }
+        }
+    "#;
+    let canonical_source = r#"
+        fn sign(flag: Bool) -> Int {
+            if flag { 1 } else { 0 }
+        }
+    "#;
+
+    let reversed = parse_module(reversed_source).expect("reversed bool match should parse");
+    let canonical = parse_module(canonical_source).expect("canonical if/else should parse");
+
+    let projected = export_module_to_source(&reversed);
+    assert!(
+        projected.contains("if flag { 1 } else { 0 }"),
+        "expected reversed bool match to project as if/else, got:\n{projected}"
+    );
+    assert!(!projected.contains("match "));
+
+    let reparsed = parse_module(&projected).expect("projected reversed bool match should reparse");
+    assert_eq!(reparsed, canonical);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&canonical)
+    );
+    assert_eq!(export_module_to_source(&reparsed), projected);
+}
+
+#[test]
+fn wildcard_bool_match_stays_match_syntax() {
+    let source = r#"
+        fn pick(flag: Bool) -> Int {
+            match flag {
+                true => 1,
+                _ => 0,
+            }
+        }
+    "#;
+
+    let original = parse_module(source).expect("wildcard bool match should parse");
+    let projected = export_module_to_source(&original);
+    assert!(
+        projected.contains("match flag { true => 1, _ => 0 }"),
+        "expected wildcard bool match to stay match syntax, got:\n{projected}"
+    );
+
+    let reparsed = parse_module(&projected).expect("projected wildcard match should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}

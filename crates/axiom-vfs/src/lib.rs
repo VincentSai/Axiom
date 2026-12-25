@@ -361,12 +361,16 @@ fn format_expr(expr: &Expr, context_precedence: u8) -> String {
             }
         }
         Expr::Match { target, arms } => {
-            let arms = arms
-                .iter()
-                .map(format_match_arm)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("match {} {{ {arms} }}", format_expr(target, 0))
+            if let Some((cond, then_branch, else_branch)) = as_bool_match(expr) {
+                format_if_expr(cond, then_branch, else_branch)
+            } else {
+                let arms = arms
+                    .iter()
+                    .map(format_match_arm)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("match {} {{ {arms} }}", format_expr(target, 0))
+            }
         }
         Expr::Raw(raw) => raw.clone(),
     };
@@ -375,6 +379,43 @@ fn format_expr(expr: &Expr, context_precedence: u8) -> String {
         result = format!("({result})");
     }
     result
+}
+
+fn as_bool_match(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    let Expr::Match { target, arms } = expr else {
+        return None;
+    };
+    if arms.len() != 2 {
+        return None;
+    }
+    match (&arms[0].pattern, &arms[1].pattern) {
+        (Pattern::Literal(Literal::Bool(true)), Pattern::Literal(Literal::Bool(false))) => {
+            Some((target.as_ref(), &arms[0].body, &arms[1].body))
+        }
+        (Pattern::Literal(Literal::Bool(false)), Pattern::Literal(Literal::Bool(true))) => {
+            Some((target.as_ref(), &arms[1].body, &arms[0].body))
+        }
+        _ => None,
+    }
+}
+
+fn format_if_expr(target: &Expr, then_branch: &Expr, else_branch: &Expr) -> String {
+    let cond = format_expr(target, 0);
+    let then_text = format_if_branch(then_branch);
+    let else_text = if let Some((else_cond, else_then, else_else)) = as_bool_match(else_branch) {
+        format_if_expr(else_cond, else_then, else_else)
+    } else {
+        format_if_branch(else_branch)
+    };
+    format!("if {cond} {then_text} else {else_text}")
+}
+
+fn format_if_branch(expr: &Expr) -> String {
+    match expr {
+        Expr::Block { statements, tail } => format_inline_block(statements, tail.as_deref()),
+        Expr::RecordUpdate { .. } => format_expr(expr, 0),
+        other => format!("{{ {} }}", format_expr(other, 0)),
+    }
 }
 
 fn format_inline_block(statements: &[Expr], tail: Option<&Expr>) -> String {
