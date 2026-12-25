@@ -1,7 +1,7 @@
 //! Bidirectional source projection for content-addressed Axiom modules.
 
 use std::error::Error;
-use std::fmt::{self, Write};
+use std::fmt::{self as std_fmt, Write};
 
 use axiom_ast::{
     BinaryOperator, EffectDecl, Expr, FieldDef, FunctionDecl, FunctionParam, Literal, MatchArm,
@@ -9,6 +9,10 @@ use axiom_ast::{
 };
 use axiom_db::{AstDatabase, DbError, ModuleRecord, NodeHash};
 use axiom_parser::{parse_module, ParseError};
+
+pub mod fmt;
+
+pub use fmt::format_source;
 
 /// The result of parsing source and synchronizing it into the AST database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,8 +48,8 @@ pub enum VfsError {
     ModuleNotFound(NodeHash),
 }
 
-impl fmt::Display for VfsError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std_fmt::Display for VfsError {
+    fn fmt(&self, formatter: &mut std_fmt::Formatter<'_>) -> std_fmt::Result {
         match self {
             Self::Parse(error) => write!(formatter, "invalid Axiom source: {error}"),
             Self::Database(error) => write!(formatter, "AST database error: {error}"),
