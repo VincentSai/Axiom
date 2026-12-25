@@ -37,7 +37,9 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warni
 
 ```text
 axiom check <file>
-axiom verify <file> [--json] [--strict] [--check-contract-strength]
+axiom doctor [--json]
+axiom fmt <paths>... [--check]
+axiom verify <paths>... [--json] [--strict] [--check-contract-strength] [--fail-on-weak]
 axiom export-smt2 <file> [-o <output>]
 axiom extract-holes <file> [--out-dir <dir>]
 axiom emit-rust <file> [-o <output>] [--unsafe-unverified]
