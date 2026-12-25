@@ -1,5 +1,6 @@
 //! Content-addressed storage and Verifiable Change Protocol for Axiom abstract syntax trees.
 
+pub mod certificate;
 pub(crate) mod commit_graph;
 
 use axiom_ast::{EffectDecl, Expr, FunctionDecl, FunctionParam, Module, Type, TypeDef};

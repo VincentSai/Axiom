@@ -61,6 +61,29 @@ pub fn evaluate_emit_gate(unsafe_unverified: bool, has_contracts: bool, is_prove
     generated_gate_policy::emit_gate_allows(unsafe_unverified, has_contracts, is_proved)
 }
 
+/// Evaluate whether an offline proof certificate passes the fail-closed audit gate.
+///
+/// Backed by the Z3-proved self-hosted policy kernel in `ax/gate_policy.ax`.
+pub fn evaluate_cert_audit_gate(
+    integrity_ok: bool,
+    profile_matches: bool,
+    solver_hash_ok: bool,
+    files_match: bool,
+    all_proved: bool,
+    require_strong: bool,
+    all_strong: bool,
+) -> bool {
+    generated_gate_policy::cert_audit_allows(
+        integrity_ok,
+        profile_matches,
+        solver_hash_ok,
+        files_match,
+        all_proved,
+        require_strong,
+        all_strong,
+    )
+}
+
 /// A single actionable compiler diagnostic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticReport {
