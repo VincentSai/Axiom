@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **狀態**: 1.0 之前的工程研究工具 (`v0.1.0`) · **驗證 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **授權**: [MIT](LICENSE)
+> **狀態**: `v1.0.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **驗證 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **授權**: [MIT](LICENSE)
 
 ---
 
@@ -43,40 +43,54 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 | **Agent `?hole` 與自癒** | 一等 `?hole`、隔離 `HoleTask` JSON、`axiom pool solve`、逐條義務回饋 | 非內建 | 非內建 | 手動重試迴圈 |
 | **顯式副作用** | 模組級 `effect` + `with [...]`，禁止 `std::`/`core::`/`alloc::` | 完整 Rust（預設允許 IO/unsafe） | 視方言而定 | 無約束 |
 | **程式碼生成目標** | Rust、TypeScript `.d.ts`、C `.h`、Rust C-ABI、WIT、Unity C# 雙緩衝橋接 | 原生 Rust | C#/Go/JS/Python/Rust/C | 僅宿主語言 |
-| **成熟度與邊界** | pre-1.0 原型；純無遞迴子集，Fail-Closed 跳過 `Float` | 活躍且偏生產級 | 成熟、經過廣泛檢驗 | 通用基線 |
+| **成熟度與邊界** | `v1.0.0` 正式發布；純無遞迴子集，Fail-Closed 跳過 `Float` | 活躍且偏生產級 | 成熟、經過廣泛檢驗 | 通用基線 |
 
 > **坦誠定位**：Axiom 與 Dafny、F*、Kani 等成熟驗證框架並列，探索輕量化、面向 LLM 的驗證閉環。形式化證明只能保證程式碼符合**已寫明的契約**，無法自動保證契約等同於人類真實業務意圖。
 
 ---
 
+## 穩定性與範圍 (Stability & Scope 1.0.0)
+
+Axiom `v1.0.0` 提供穩定的 CLI 工作流、可離線稽核的 `ProofCertificate` 規範（`1.0.0`）、SARIF 2.1.0 CI 輸出（規則 `AX001`–`AX009`）、零依賴 stdio 語言伺服器（`axiom lsp`）、求解器 SHA-256 摘要鎖定（`--pin-solver-sha256`），以及明確的 Rust MSRV `1.82` 與 Z3 `5.x` 依賴。驗證收據嚴格綁定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v11-functional-records-and-enum-datatypes`）——未來若修改 SMT 編碼語義，將按設計遞增 Profile 並使舊收據失效。
+
+`1.0.0` 有意聚焦於**純函數、無遞迴、無 `Float` 的確定性核心**：IEEE-754 `Float` 與遞迴/暫不支援載荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，宿主 `effect` 實作位於 SMT 證明邊界之外，`axiom fmt` 仍會移除註解。
+
+---
+
 ## 自舉驗證證明 (Self-Hosted Gate Policy)
 
-Axiom 使用自身編寫並驗證了 Fail-Closed 驗證門禁與轉譯門禁策略（[`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax)）：
+Axiom 使用自身編寫並驗證了 Fail-Closed 驗證門禁、轉譯門禁與證明憑證稽核門禁策略（[`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax)）：
 
 - 定義 11 變體代數列舉 `GateStatus`（`Proved`、`Tested`、`Sampled`、`ContractViolation`、`VacuousContract`、`Skipped`、`Unknown`、`TypeError`、`EffectViolation`、`ParseError`、`UnresolvedHole`）。
 - `verify_status_passes` — **Z3 形式化證明通過**，變異檢驗擊殺率 **10/10**。
 - `emit_gate_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **2/2**。
-- 原樣轉譯為 [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs)，直接由 `axiom-diagnostics` 與 `axiom verify` 執行。
+- `cert_audit_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **4/4**，並通過 128 種輸入組合窮舉真值表校驗。
+- 原樣轉譯為 [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs)，直接由 `axiom-diagnostics`、`axiom verify` 與 `axiom audit-cert` 執行。
 
 ---
 
 ## 60 秒快速上手
 
-**前置依賴**：Rust（stable）與 `PATH` 中的 Z3（安裝指令見 [CONTRIBUTING.md](CONTRIBUTING.md#installing-z3)）。
+**前置依賴**：Rust（stable，MSRV `1.82`）與 `PATH` 中的 Z3 `5.x`（安裝指令見 [CONTRIBUTING.md](CONTRIBUTING.md#installing-z3)）。
 
 ```bash
-# 1. 診斷工具鏈健康度與封存 Z3 SHA-256 溯源資訊
+# 1. 診斷工具鏈健康度與封存 Z3 SHA-256 溯源資訊（可附加 --pin-solver-sha256 <hex> 鎖定摘要）
 cargo run -p axiom-cli -- doctor
 cargo run -p axiom-cli -- doctor --json
 cargo run -p axiom-cli -- solver-info --json
 
-# 2. 嚴格驗證自舉門禁與範例模組（含變異檢驗，發現弱契約即非零退出）
+# 2. 嚴格驗證自舉門禁與範例模組（含變異檢驗），產生可離線稽核的 ProofCertificate 並校驗
 cargo run -p axiom-cli -- verify \
   crates/axiom-diagnostics/ax/gate_policy.ax \
   examples/escrow_ledger.ax \
   examples/rbac_policy.ax \
   examples/rate_limiter.ax \
-  --strict --check-contract-strength --fail-on-weak
+  --strict --check-contract-strength --fail-on-weak \
+  --emit-cert release_gate.cert.json
+cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
+
+# （可選）輸出 SARIF 2.1.0（規則 AX001–AX009）供 GitHub Code Scanning / CI 使用
+cargo run -p axiom-cli -- verify examples/escrow_ledger.ax --strict --format sarif
 
 # 3. 提取 ?hole 任務並執行內建單步自癒閉環
 cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
@@ -87,7 +101,7 @@ cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.r
 cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
-# 5. 對新檔案/暫存檔執行規範化 AST 格式化並校驗（會移除註解並將 if/else 脫糖為 match；
+# 5. 對新檔案/暫存檔執行規範化 AST 格式化並校驗（現已還原慣用 if/else，但仍會移除註解；
 #    對含註解的範例檔案如 examples/escrow_ledger.ax 執行 --check 會以退出碼 1 返回）
 cargo run -p axiom-cli -- fmt path/to/my_module.ax
 cargo run -p axiom-cli -- fmt path/to/my_module.ax --check
@@ -137,7 +151,8 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## IDE 擴充套件與 Agent 技能
 
-- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝，提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。完整的 LSP 診斷（行內型別/效應/SMT 反例提示）仍在路線圖上；目前可透過終端機或 VS Code 任務呼叫 `axiom check` / `axiom verify`。
+- **內建語言伺服器 (`axiom lsp`)**：基於 stdio 的零依賴 JSON-RPC 2.0 服務，支援開啟/編輯時快速靜態診斷、儲存時完整 Z3 驗證、含契約/不變式/效應的懸停提示與規範化格式化。Neovim、Helix、Zed 與 VS Code 的即用設定見 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
+- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝（`v1.0.0`），提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。說明：該擴充套件目前僅包含宣告式語法/設定/程式碼片段，尚未打包 TypeScript LSP 用戶端封裝。
 - **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向編碼 Agent 的開箱即用工作流：
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水線
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 兩階段人機協同契約評審與填洞
@@ -149,15 +164,15 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## 坦誠邊界與可信計算基 (TCB)
 
-Axiom 是 **pre-1.0 研究與工程工具**。在採用前請清楚其邊界（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
+Axiom `v1.0.0` 明確揭露其可信邊界。在依賴證明結果前請清楚以下範圍（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
 
 - **Fail-Closed 跳過 `Float`**：IEEE-754 浮點不能由 Z3 的 `Real` 理論健全建模。凡帶契約且傳遞受 `Float` 污染的函數返回 `Skipped`（在 `axiom verify` 中失敗）。請對精確計算使用定點 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 與 `Float` 會報 `TypeError`。
 - **僅支援非遞迴 `Enum` 載荷**：包含遞迴環、`Float`、`String` 或其他暫不支援載荷型別的 `Enum` 會以 Fail-Closed 方式跳過，絕不發出不健全的 SMT 編碼。
-- **`axiom fmt` 不保留註解**：格式化會從解析後的 AST 規範化重新生成原始碼；原地格式化前請先使用 `--check`。
-- **暫未內建完整 LSP**：VS Code 擴充套件目前僅包含語法突顯、編輯器設定與程式碼片段，不包含即時診斷、懸停提示或跳轉定義。
-- **規約與意圖差距**：Z3 只證明程式碼符合已寫明的契約，不證明契約本身正確表達了業務意圖；請配合 `--check-contract-strength --fail-on-weak` 與人工評審。
+- **`axiom fmt` 不保留註解**：格式化會從解析後的 AST 規範化重新生成原始碼（並將雙分支 `Bool` `match` 還原為慣用的 `if / else if / else`）；原地格式化前請先使用 `--check`。
+- **VS Code 擴充套件 LSP 用戶端**：CLI 已內建 stdio 語言伺服器（`axiom lsp`），但隨倉分發的 VS Code 擴充套件目前僅包含語法突顯、編輯器設定與程式碼片段，尚未內建 TypeScript LSP 用戶端封裝。
+- **規約與意圖差距**：Z3 只證明程式碼符合已寫明的契約，不證明契約本身正確表達了業務意圖；請配合 `--check-contract-strength --fail-on-weak`（現已優先注入 `"swap if/else branches"` 與 `"drop logical negation (!)"` 變異）與人工評審。
 - **宿主 / FFI 邊界**：已宣告 `effect` 的宿主實作以及 FFI/WIT/Unity 邊界之外的外部程式碼不在 SMT 證明範圍內。`ghost fn` 及引用 `ghost fn` 的契約子句會在所有程式碼生成目標中被完全擦除。
-- **求解器封存**：`SealedSolverBinary` 可防範 TOCTOU 替換並記錄 SHA-256 溯源摘要，但不會校驗透過 `AXIOM_Z3_PATH` 傳入的任意二進位的上游廠商簽章。
+- **求解器封存與摘要鎖定**：`SealedSolverBinary` 可防範 TOCTOU 替換並記錄 SHA-256 溯源摘要，但不會校驗透過 `AXIOM_Z3_PATH` 傳入的任意二進位的上游廠商簽章；在 CI/發布流水線中可透過 `--pin-solver-sha256 <hex>` 在 `axiom doctor`、`axiom verify` 與 `axiom audit-cert` 中鎖定預期 Z3 摘要。
 
 ---
 
@@ -165,5 +180,5 @@ Axiom 是 **pre-1.0 研究與工程工具**。在採用前請清楚其邊界（�
 
 - **貢獻指南**：本地環境搭建、CI 門禁與契約鎖定規則見 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - **Agent 操作規範**：儲存庫指令、工程硬規則與 Crate 地圖見 [AGENTS.md](AGENTS.md)。
-- **變更日誌**：里程碑記錄（`v0.1.0`，驗證 Profile `v11`）見 [CHANGELOG.md](CHANGELOG.md)。
+- **變更日誌**：版本發布記錄（`v1.0.0`，驗證 Profile `v11`）見 [CHANGELOG.md](CHANGELOG.md)。
 - **開源授權**：採用 [MIT License](LICENSE)。

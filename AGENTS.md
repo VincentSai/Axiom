@@ -37,9 +37,11 @@ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warni
 
 ```text
 axiom check <file>
-axiom doctor [--json]
+axiom doctor [--json] [--pin-solver-sha256 <hex>]
 axiom fmt <paths>... [--check]
-axiom verify <paths>... [--json] [--strict] [--check-contract-strength] [--fail-on-weak]
+axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--emit-cert <path>] [--pin-solver-sha256 <hex>]
+axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]
+axiom lsp
 axiom export-smt2 <file> [-o <output>]
 axiom extract-holes <file> [--out-dir <dir>]
 axiom emit-rust <file> [-o <output>] [--unsafe-unverified]
@@ -61,9 +63,11 @@ axiom solver-info [--json]
 
 1. **Contract Lock (No Spec Weakening)**: When fixing a failing proof or counterexample, do **not** weaken `requires`, `ensures`, or `invariant` clauses or alter function signatures unless the user explicitly asks to change the specification. Fix the function body or report the specification conflict.
 2. **Fail-Closed Verification**:
-   - `axiom verify` hard-fails on `ParseError`, `TypeError`, `EffectViolation`, `UnresolvedHole`, `ContractViolation`, `VacuousContract`, `Unknown`, and `Skipped` (when `has_contracts == true`).
+   - `axiom verify` hard-fails on `ParseError`, `TypeError` (including duplicate types across records+enums, duplicate record fields, enum variants, effects, effect ops, functions, and params), `EffectViolation`, `UnresolvedHole`, `ContractViolation`, `VacuousContract`, `Unknown`, and `Skipped` (when `has_contracts == true`).
    - Pass `--strict` to require `Proved` (reject `Sampled`).
-   - Pass `--check-contract-strength` to run contract falsification / mutation testing and catch weak specifications (`FalsificationStatus::WeakContract`).
+   - Pass `--check-contract-strength` (or `--fail-on-weak`) to run contract falsification / mutation testing (prioritizing `"swap if/else branches"` and `"drop logical negation (!)"`) and catch weak specifications (`FalsificationStatus::WeakContract`).
+   - Pass `--format sarif` for SARIF 2.1.0 CI output (rules `AX001`–`AX009`), `--emit-cert <path>` to emit an offline-auditable `ProofCertificate` (schema `1.0.0`), and `--pin-solver-sha256 <hex>` on `doctor`, `verify`, and `audit-cert` to pin the expected Z3 binary digest.
+   - Use `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]` to audit certificates offline via the self-hosted `cert_audit_allows` kernel.
    - Never pass `--unsafe-unverified` to `emit-rust` or `run` in production workflows.
 3. **Fail-Closed Floats & Decimal Isolation**:
    - IEEE-754 `Float` is **not** verified soundly under Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `SmtResult::Skipped` (fail-closed) rather than emitting a false proof.
@@ -105,14 +109,14 @@ axiom solver-info [--json]
 | `crates/axiom-effects` | Effect checking (`UndefinedEffect`, `UndeclaredEffect`, `DisallowedExternalCall`) and handlers |
 | `crates/axiom-hole-extractor` | Extracts `?hole` definitions into isolated `HoleTask` JSON contexts |
 | `crates/axiom-smt` | SMT-LIB2 encoder, `SealedSolverBinary` Z3 runner, process watchdog, internal sampler, cascade verifier |
-| `crates/axiom-diagnostics` | Static `typecheck` + pipeline orchestrator returning `DiagnosticReport` (with `obligations` & `falsification`) |
-| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profiles |
-| `crates/axiom-vfs` | Deterministic sync/export between `.ax` source files and `AstDatabase` |
+| `crates/axiom-diagnostics` | Static `typecheck` (incl. duplicate-declaration checks), 3-function self-hosted `generated_gate_policy.rs`, and pipeline orchestrator returning `DiagnosticReport` (with `obligations` & `falsification`) |
+| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profiles, and `ProofCertificate` (`certificate.rs`) |
+| `crates/axiom-vfs` | Deterministic sync/export between `.ax` source files and `AstDatabase` (with idiomatic `if / else if / else` projection) |
 | `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop |
 | `crates/axiom-transpiler` | Transpiles verified, hole-free Axiom AST to Rust (erases `ghost fn`) |
 | `crates/axiom-ffi-gen` | Generates TypeScript declarations, C headers, and Rust C-ABI glue (erases `ghost fn`) |
 | `crates/axiom-wit` | Generates WebAssembly Component Model (`.wit`) interfaces (erases `ghost fn`) |
-| `crates/axiom-cli` | `axiom` CLI binary and Unity bridge generator (`bridge.rs`) |
+| `crates/axiom-cli` | `axiom` CLI binary, `audit-cert`, SARIF 2.1.0 output, stdio `axiom lsp`, and Unity bridge generator (`bridge.rs`) |
 
 ## 4. Agent Skills (`skills/`)
 
