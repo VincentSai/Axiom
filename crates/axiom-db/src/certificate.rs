@@ -325,6 +325,14 @@ pub fn audit_certificate_with_policy(
             }
         }
 
+        if file.ast_module_hash.is_none() {
+            files_match = false;
+            failures.push(format!(
+                "ast_module_hash is missing for `{}` (fail-closed)",
+                file.path
+            ));
+        }
+
         match axiom_parser::load_module_with_imports(&resolved) {
             Err(err) => {
                 files_match = false;
@@ -351,6 +359,52 @@ pub fn audit_certificate_with_policy(
                             "failed to canonicalize certified file `{}` (resolved `{}`): {err}",
                             file.path,
                             resolved.display()
+                        ));
+                    }
+                }
+
+                if file.functions.is_empty() && !merged_module.functions.is_empty() {
+                    files_match = false;
+                    failures.push(format!(
+                        "certificate functions list is empty for `{}` (expected {} function(s))",
+                        file.path,
+                        merged_module.functions.len()
+                    ));
+                }
+
+                for func in &merged_module.functions {
+                    let has_return_invariant = !merged_module
+                        .expand_record_invariants_for_var("result", &func.return_type)
+                        .is_empty();
+                    let is_uncontracted_ghost =
+                        func.is_ghost && func.ensures.is_empty() && !has_return_invariant;
+                    let expected_has_contracts =
+                        !is_uncontracted_ghost && (func.has_contracts() || has_return_invariant);
+
+                    let matches: Vec<&CertifiedFunction> = file
+                        .functions
+                        .iter()
+                        .filter(|cf| cf.name == func.name)
+                        .collect();
+                    if matches.is_empty() {
+                        files_match = false;
+                        failures.push(format!(
+                            "function `{}` in `{}` is missing from certificate functions",
+                            func.name, file.path
+                        ));
+                    } else if matches.len() > 1 {
+                        files_match = false;
+                        failures.push(format!(
+                            "function `{}` in `{}` appears multiple times ({}) in certificate functions",
+                            func.name,
+                            file.path,
+                            matches.len()
+                        ));
+                    } else if matches[0].has_contracts != expected_has_contracts {
+                        files_match = false;
+                        failures.push(format!(
+                            "has_contracts mismatch for function `{}` in `{}` (recorded {}, expected {expected_has_contracts})",
+                            func.name, file.path, matches[0].has_contracts
                         ));
                     }
                 }
@@ -419,18 +473,25 @@ pub fn audit_certificate_with_policy(
             let killed_ok = tested > 0 && func.mutants_killed == func.mutants_tested;
             let not_truncated = match func.mutants_total_generated {
                 Some(total) => tested.saturating_add(equivalent) >= total,
-                None => true,
+                None => false,
             };
             if !status_ok || !killed_ok || !not_truncated {
                 all_strong = false;
                 if opts.require_strong {
                     if !not_truncated {
-                        failures.push(format!(
-                            "contracted function `{}` in `{}` has truncated mutation coverage (tested={tested}, equivalent={equivalent}, total_generated={:?})",
-                            func.name,
-                            file.path,
-                            func.mutants_total_generated
-                        ));
+                        match func.mutants_total_generated {
+                            Some(total) => failures.push(format!(
+                                "contracted function `{}` in `{}` has truncated mutation coverage (tested={tested}, equivalent={equivalent}, total_generated={:?})",
+                                func.name,
+                                file.path,
+                                Some(total)
+                            )),
+                            None => failures.push(format!(
+                                "contracted function `{}` in `{}` is missing mutants_total_generated (fail-closed for --require-strong)",
+                                func.name,
+                                file.path
+                            )),
+                        }
                     }
                     if !status_ok || !killed_ok {
                         failures.push(format!(
@@ -547,8 +608,8 @@ mod tests {
                     falsification_status: Some("Strong".to_owned()),
                     mutants_killed: Some(3),
                     mutants_tested: Some(3),
-                    mutants_equivalent: None,
-                    mutants_total_generated: None,
+                    mutants_equivalent: Some(0),
+                    mutants_total_generated: Some(3),
                 }],
             }],
             certificate_sha256: String::new(),
@@ -964,17 +1025,30 @@ fn inc_twice(x: Int) -> Int
                     path: "helper.ax".to_owned(),
                     source_sha256: sha256_hex(HELPER_SOURCE.as_bytes()),
                 }],
-                functions: vec![CertifiedFunction {
-                    name: "inc_twice".to_owned(),
-                    status: "Proved".to_owned(),
-                    has_contracts: true,
-                    obligations_checked: 2,
-                    falsification_status: Some("Strong".to_owned()),
-                    mutants_killed: Some(3),
-                    mutants_tested: Some(3),
-                    mutants_equivalent: Some(0),
-                    mutants_total_generated: Some(3),
-                }],
+                functions: vec![
+                    CertifiedFunction {
+                        name: "add_one".to_owned(),
+                        status: "Proved".to_owned(),
+                        has_contracts: true,
+                        obligations_checked: 2,
+                        falsification_status: Some("Strong".to_owned()),
+                        mutants_killed: Some(3),
+                        mutants_tested: Some(3),
+                        mutants_equivalent: Some(0),
+                        mutants_total_generated: Some(3),
+                    },
+                    CertifiedFunction {
+                        name: "inc_twice".to_owned(),
+                        status: "Proved".to_owned(),
+                        has_contracts: true,
+                        obligations_checked: 2,
+                        falsification_status: Some("Strong".to_owned()),
+                        mutants_killed: Some(3),
+                        mutants_tested: Some(3),
+                        mutants_equivalent: Some(0),
+                        mutants_total_generated: Some(3),
+                    },
+                ],
             }],
             certificate_sha256: String::new(),
         }
@@ -1166,6 +1240,142 @@ fn inc_twice(x: Int) -> Int
         );
         assert!(!zero_total_report.passed);
         assert!(!zero_total_report.facts.all_strong);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_functions_list_fails_files_match() {
+        let dir = unique_temp_dir("empty_funcs");
+        let mut cert = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        cert.files[0].functions.clear();
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: false,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("functions list is empty")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_contracted_function_fails_files_match() {
+        let dir = unique_temp_dir("omitted_contracted_func");
+        let mut cert = make_multifile_cert(&dir);
+        cert.files[0].functions.retain(|f| f.name != "add_one");
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: false,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("function `add_one`") && msg.contains("missing")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downgraded_has_contracts_false_fails_files_match() {
+        let dir = unique_temp_dir("downgraded_has_contracts");
+        let mut cert = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        cert.files[0].functions[0].has_contracts = false;
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: false,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("has_contracts mismatch") && msg.contains("inc")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_ast_module_hash_fails_files_match() {
+        let dir = unique_temp_dir("missing_ast_hash");
+        let mut cert = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        cert.files[0].ast_module_hash = None;
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: false,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("ast_module_hash is missing")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_mutants_total_generated_fails_require_strong() {
+        let dir = unique_temp_dir("missing_total_generated");
+        let mut cert = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        cert.files[0].functions[0].mutants_total_generated = None;
+        cert = cert.seal();
+
+        let strict_report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!strict_report.passed);
+        assert!(!strict_report.facts.all_strong);
+        assert!(strict_report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("missing mutants_total_generated")));
+
+        let lenient_report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: false,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(lenient_report.passed);
+        assert!(!lenient_report.facts.all_strong);
 
         let _ = fs::remove_dir_all(&dir);
     }

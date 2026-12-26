@@ -331,3 +331,151 @@ fn from_file_and_open_persisted_support_multi_file_imports() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn advance_db_root_to_module(db_path: &std::path::Path, module_source: &str) -> axiom_db::NodeHash {
+    let module = axiom_parser::parse_module(module_source).expect("latest module should parse");
+    axiom_effects::check_module_effects(&module).expect("latest module itself is effect-clean");
+    axiom_diagnostics::typecheck::check_module_types_skip_holes(&module)
+        .expect("latest module itself is well-typed");
+
+    let mut db = axiom_db::AstDatabase::open(db_path).expect("open shared db");
+    let rec = db.insert_module(&module).expect("insert latest module");
+    drop(db);
+
+    let raw = fs::read_to_string(db_path).expect("read db json");
+    let mut json: serde_json::Value = serde_json::from_str(&raw).expect("parse db json");
+    json["root_ref"] = serde_json::Value::String(rec.module_hash.as_str().to_owned());
+    fs::write(
+        db_path,
+        serde_json::to_string_pretty(&json).expect("serialize db json"),
+    )
+    .expect("write updated db json");
+
+    rec.module_hash
+}
+
+#[test]
+fn stale_root_rebase_rejects_merged_effect_and_type_violations() {
+    // 1. Effect violation arising from clean 3-way merge:
+    //    - base: `helper` is pure, `caller` is pure with `?caller_hole`.
+    //    - candidate (pool): fills `?caller_hole` with `helper(x)` (pure & proved on base).
+    //    - latest (DB root): changes `helper` to declare `with [Logger]`.
+    //    - Both candidate and latest are individually valid, but their merge violates effects.
+    let dir_eff = unique_temp_dir("stale_root_effect");
+    let skel_eff = dir_eff.join("skel.ax");
+    let db_eff = dir_eff.join("astdb.json");
+    let base_eff_source = r#"
+        effect Logger {
+            fn log(msg: String): ()
+        }
+
+        fn helper(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            x + 1
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            ?caller_hole
+        }
+    "#;
+    fs::write(&skel_eff, base_eff_source).expect("write effect skeleton");
+    let mut pool_eff = AgentTaskPool::open_persisted(&skel_eff, &db_eff).expect("open effect pool");
+
+    let latest_eff_source = r#"
+        effect Logger {
+            fn log(msg: String): ()
+        }
+
+        fn helper(x: Int) -> Int with [Logger]
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            let _ = Logger.log("hi");
+            x + 1
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            ?caller_hole
+        }
+    "#;
+    let latest_eff_root = advance_db_root_to_module(&db_eff, latest_eff_source);
+
+    let err_eff = pool_eff
+        .submit_solution("caller_hole", "helper(x)")
+        .expect_err("rebased merge introducing undeclared effect call must be rejected");
+    assert!(
+        matches!(err_eff, PoolError::EffectViolation(ref msg) if msg.contains("Logger")),
+        "expected EffectViolation mentioning Logger, got: {err_eff:?}"
+    );
+    assert_eq!(
+        pool_eff.hole_status("caller_hole"),
+        Some(HoleStatus::Unresolved)
+    );
+    assert_eq!(pool_eff.current_root(), Some(latest_eff_root));
+    let _ = fs::remove_dir_all(&dir_eff);
+
+    // 2. Type error arising from clean 3-way merge:
+    //    - base: `helper` returns `Int`, `caller` returns `Int` with `?caller_hole`.
+    //    - candidate (pool): fills `?caller_hole` with `helper(x)` (well-typed & proved on base).
+    //    - latest (DB root): changes `helper` to return `Bool`.
+    //    - Both candidate and latest are individually valid, but their merge violates types.
+    let dir_ty = unique_temp_dir("stale_root_type");
+    let skel_ty = dir_ty.join("skel.ax");
+    let db_ty = dir_ty.join("astdb.json");
+    let base_ty_source = r#"
+        fn helper(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            x + 1
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            ?caller_hole
+        }
+    "#;
+    fs::write(&skel_ty, base_ty_source).expect("write type skeleton");
+    let mut pool_ty = AgentTaskPool::open_persisted(&skel_ty, &db_ty).expect("open type pool");
+
+    let latest_ty_source = r#"
+        fn helper(x: Int) -> Bool
+            requires { x >= 0, x < 1000 }
+            ensures { result == true }
+        {
+            true
+        }
+
+        fn caller(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            ?caller_hole
+        }
+    "#;
+    let latest_ty_root = advance_db_root_to_module(&db_ty, latest_ty_source);
+
+    let err_ty = pool_ty
+        .submit_solution("caller_hole", "helper(x)")
+        .expect_err("rebased merge introducing return type mismatch must be rejected");
+    assert!(
+        matches!(err_ty, PoolError::TypeError(ref msg) if msg.contains("caller")),
+        "expected TypeError in caller, got: {err_ty:?}"
+    );
+    assert_eq!(
+        pool_ty.hole_status("caller_hole"),
+        Some(HoleStatus::Unresolved)
+    );
+    assert_eq!(pool_ty.current_root(), Some(latest_ty_root));
+    let _ = fs::remove_dir_all(&dir_ty);
+}

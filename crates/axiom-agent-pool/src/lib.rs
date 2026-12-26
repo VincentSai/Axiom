@@ -1016,6 +1016,13 @@ impl AgentTaskPool {
                     }
                 };
 
+                axiom_effects::check_module_effects(&rebased_module)
+                    .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+                axiom_diagnostics::typecheck::check_module_types_skip_holes(&rebased_module)
+                    .map_err(|e| {
+                        PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message))
+                    })?;
+
                 let base_func = rebased_module
                     .functions
                     .iter()
