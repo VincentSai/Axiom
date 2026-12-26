@@ -714,6 +714,39 @@ fn collect_hole_occurrences<'a>(
                 env.pop_scope();
             }
         }
+        Expr::ListLit(elems) => {
+            for elem in elems {
+                collect_hole_occurrences(module, elem, env, scopes, out);
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_hole_occurrences(module, target, env, scopes, out);
+            collect_hole_occurrences(module, index, env, scopes, out);
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            collect_hole_occurrences(module, start, env, scopes, out);
+            collect_hole_occurrences(module, end, env, scopes, out);
+            env.push_scope();
+            env.insert(var.clone(), Type::Int);
+            scopes.push(vec![HoleParameter {
+                name: var.clone(),
+                r#type: "Int".into(),
+            }]);
+            collect_hole_occurrences(module, body, env, scopes, out);
+            scopes.pop();
+            env.pop_scope();
+        }
         Expr::Literal(_) | Expr::Ident(_) | Expr::Raw(_) => {}
     }
 }
@@ -831,6 +864,49 @@ fn format_expr_at_precedence(expression: &Expr, parent_precedence: u8) -> String
                 .join(", ");
             (format!("match {} {{ {arms} }}", format_expr(target)), 8)
         }
+        Expr::ListLit(elems) => (
+            format!(
+                "[{}]",
+                elems.iter().map(format_expr).collect::<Vec<_>>().join(", ")
+            ),
+            8,
+        ),
+        Expr::Index { target, index } => (
+            format!(
+                "{}[{}]",
+                format_expr_at_precedence(target, 7),
+                format_expr(index)
+            ),
+            7,
+        ),
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => (
+            format!(
+                "forall {var} in {}..{} {{ {} }}",
+                format_expr(start),
+                format_expr(end),
+                format_expr(body)
+            ),
+            8,
+        ),
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => (
+            format!(
+                "exists {var} in {}..{} {{ {} }}",
+                format_expr(start),
+                format_expr(end),
+                format_expr(body)
+            ),
+            8,
+        ),
         Expr::Raw(source) => (source.clone(), 8),
     };
 

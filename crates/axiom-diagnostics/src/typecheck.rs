@@ -1165,6 +1165,9 @@ fn infer_expr_type_with_mode(
             Err("invalid call target".into())
         }
         Expr::Raw(_) => Err("Expr::Raw cannot be safely typechecked".into()),
+        Expr::ListLit(_) | Expr::Index { .. } | Expr::Forall { .. } | Expr::Exists { .. } => Err(
+            "list literals, indexing, and quantifiers are not yet supported in typecheck".into(),
+        ),
     }
 }
 

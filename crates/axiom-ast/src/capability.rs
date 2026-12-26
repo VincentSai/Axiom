@@ -67,6 +67,8 @@ impl ModuleCapabilityMap {
                 _ => None,
             })
             .collect();
+        let known_effects: HashSet<&str> =
+            module.effects.iter().map(|eff| eff.name.as_str()).collect();
 
         // 1. 本地特征扫描
         let mut local_summaries = HashMap::new();
@@ -86,7 +88,11 @@ impl ModuleCapabilityMap {
                                     matches!(name.as_str(), "Some" | "Ok" | "Err")
                                         && args.len() == 1
                                         && !func.params.iter().any(|p| p.name == *name);
-                                if !is_builtin_ctor {
+                                let is_builtin_list_op = ((name == "len" && args.len() == 1)
+                                    || (matches!(name.as_str(), "push" | "concat")
+                                        && args.len() == 2))
+                                    && !func.params.iter().any(|p| p.name == *name);
+                                if !is_builtin_ctor && !is_builtin_list_op {
                                     has_unknown_callees = true;
                                 }
                             }
@@ -115,7 +121,16 @@ impl ModuleCapabilityMap {
                                                 && matches!(field.as_str(), "Ok" | "Err")
                                                 && args.len() == 1))
                             );
-                            if !is_enum_ctor && !is_builtin_qualified_ctor {
+                            let target_is_effect_or_enum = matches!(
+                                target.as_ref(),
+                                Expr::Ident(ref id)
+                                    if !func.params.iter().any(|p| p.name == *id)
+                                        && (known_effects.contains(id.as_str())
+                                            || known_enums.contains_key(id.as_str()))
+                            );
+                            let is_list_len_method =
+                                field == "len" && args.is_empty() && !target_is_effect_or_enum;
+                            if !is_enum_ctor && !is_builtin_qualified_ctor && !is_list_len_method {
                                 has_unknown_callees = true;
                             }
                         } else {
@@ -444,6 +459,35 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
                     .any(|(_, v)| expr_contains_float_operation(v, type_env))
         }
         Expr::FieldAccess { target, .. } => expr_contains_float_operation(target, type_env),
+        Expr::ListLit(elems) => elems
+            .iter()
+            .any(|elem| expr_contains_float_operation(elem, type_env)),
+        Expr::Index { target, index } => {
+            expr_contains_float_operation(target, type_env)
+                || expr_contains_float_operation(index, type_env)
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            if expr_contains_float_operation(start, type_env)
+                || expr_contains_float_operation(end, type_env)
+            {
+                return true;
+            }
+            let mut child_env = type_env.clone();
+            child_env.push_scope();
+            child_env.insert(var.clone(), Type::Int);
+            expr_contains_float_operation(body, &mut child_env)
+        }
         _ => false,
     }
 }
@@ -547,6 +591,32 @@ fn expr_contains_decimal(expr: &Expr, type_env: &mut TypeEnv) -> bool {
                     .any(|(_, v)| expr_contains_decimal(v, type_env))
         }
         Expr::FieldAccess { target, .. } => expr_contains_decimal(target, type_env),
+        Expr::ListLit(elems) => elems
+            .iter()
+            .any(|elem| expr_contains_decimal(elem, type_env)),
+        Expr::Index { target, index } => {
+            expr_contains_decimal(target, type_env) || expr_contains_decimal(index, type_env)
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            if expr_contains_decimal(start, type_env) || expr_contains_decimal(end, type_env) {
+                return true;
+            }
+            let mut child_env = type_env.clone();
+            child_env.push_scope();
+            child_env.insert(var.clone(), Type::Int);
+            expr_contains_decimal(body, &mut child_env)
+        }
         _ => false,
     }
 }
@@ -647,6 +717,30 @@ fn expr_may_overflow(expr: &Expr, type_env: &mut TypeEnv) -> bool {
                 || updates.iter().any(|(_, v)| expr_may_overflow(v, type_env))
         }
         Expr::FieldAccess { target, .. } => expr_may_overflow(target, type_env),
+        Expr::ListLit(elems) => elems.iter().any(|elem| expr_may_overflow(elem, type_env)),
+        Expr::Index { target, index } => {
+            expr_may_overflow(target, type_env) || expr_may_overflow(index, type_env)
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            if expr_may_overflow(start, type_env) || expr_may_overflow(end, type_env) {
+                return true;
+            }
+            let mut child_env = type_env.clone();
+            child_env.push_scope();
+            child_env.insert(var.clone(), Type::Int);
+            expr_may_overflow(body, &mut child_env)
+        }
         _ => false,
     }
 }
@@ -1083,5 +1177,97 @@ mod tests {
             &module,
             &mut HashSet::new()
         ));
+    }
+
+    #[test]
+    fn test_list_float_taint_and_pure_list_ops() {
+        let module = Module {
+            types: vec![crate::TypeDef::Record {
+                name: "RecordWithFloat".into(),
+                fields: vec![crate::FieldDef {
+                    name: "x".into(),
+                    ty: Type::Float,
+                }],
+                invariants: vec![],
+            }],
+            effects: vec![],
+            functions: vec![FunctionDecl {
+                name: "list_ops".into(),
+                params: vec![
+                    crate::FunctionParam {
+                        name: "xs".into(),
+                        ty: Type::make_list(Type::Int),
+                    },
+                    crate::FunctionParam {
+                        name: "ys".into(),
+                        ty: Type::make_list(Type::Int),
+                    },
+                ],
+                return_type: Type::Int,
+                effects: vec![],
+                requires: vec![Expr::Forall {
+                    var: "i".into(),
+                    start: Box::new(Expr::Literal(Literal::Int(0))),
+                    end: Box::new(Expr::Call {
+                        callee: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Ident("xs".into())),
+                            field: "len".into(),
+                        }),
+                        args: vec![],
+                    }),
+                    body: Box::new(Expr::BinaryOp {
+                        left: Box::new(Expr::Index {
+                            target: Box::new(Expr::Ident("xs".into())),
+                            index: Box::new(Expr::Ident("i".into())),
+                        }),
+                        op: BinaryOperator::GreaterThanOrEqual,
+                        right: Box::new(Expr::Literal(Literal::Int(0))),
+                    }),
+                }],
+                ensures: vec![],
+                body: Expr::Block {
+                    statements: vec![
+                        Expr::Let {
+                            name: "zs".into(),
+                            value: Box::new(Expr::Call {
+                                callee: Box::new(Expr::Ident("push".into())),
+                                args: vec![
+                                    Expr::Ident("xs".into()),
+                                    Expr::Literal(Literal::Int(1)),
+                                ],
+                            }),
+                        },
+                        Expr::Let {
+                            name: "ws".into(),
+                            value: Box::new(Expr::Call {
+                                callee: Box::new(Expr::Ident("concat".into())),
+                                args: vec![Expr::Ident("zs".into()), Expr::Ident("ys".into())],
+                            }),
+                        },
+                    ],
+                    tail: Some(Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("len".into())),
+                        args: vec![Expr::Ident("ws".into())],
+                    })),
+                },
+                is_ghost: false,
+            }],
+        };
+
+        assert!(type_contains_float(
+            &Type::make_list(Type::Float),
+            &module,
+            &mut HashSet::new()
+        ));
+        assert!(type_contains_float(
+            &Type::make_list(Type::Custom("RecordWithFloat".into())),
+            &module,
+            &mut HashSet::new()
+        ));
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        let summary = cap_map.get("list_ops").unwrap();
+        assert!(!summary.has_unknown_external_callees);
+        assert!(summary.is_pure);
     }
 }

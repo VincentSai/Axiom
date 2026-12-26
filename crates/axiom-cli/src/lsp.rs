@@ -1872,6 +1872,35 @@ fn format_expr(expr: &Expr) -> String {
                 arms_str.join(", ")
             )
         }
+        Expr::ListLit(elems) => format!(
+            "[{}]",
+            elems.iter().map(format_expr).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::Index { target, index } => {
+            format!("{}[{}]", format_expr(target), format_expr(index))
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "forall {var} in {}..{} {{ {} }}",
+            format_expr(start),
+            format_expr(end),
+            format_expr(body)
+        ),
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "exists {var} in {}..{} {{ {} }}",
+            format_expr(start),
+            format_expr(end),
+            format_expr(body)
+        ),
         Expr::Raw(raw) => raw.clone(),
     }
 }

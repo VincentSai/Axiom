@@ -291,26 +291,49 @@ impl<'a> TypeEnv<'a> {
                                 return Some(f.return_type.clone());
                             }
                         }
-                        if args.len() == 1
-                            && self.lookup(func_name).is_none()
-                            && !self.has_user_enum_variant(func_name)
-                        {
-                            let arg_ty = self
-                                .infer_type(&args[0])
-                                .unwrap_or_else(|| Type::Custom("_".into()));
-                            match func_name.as_str() {
-                                "Some" => return Some(Type::make_option(arg_ty)),
-                                "Ok" => {
-                                    return Some(Type::make_result(
-                                        arg_ty,
-                                        Type::Custom("_".into()),
-                                    ))
+                        if self.lookup(func_name).is_none() {
+                            if args.len() == 1 && !self.has_user_enum_variant(func_name) {
+                                let arg_ty = self
+                                    .infer_type(&args[0])
+                                    .unwrap_or_else(|| Type::Custom("_".into()));
+                                match func_name.as_str() {
+                                    "Some" => return Some(Type::make_option(arg_ty)),
+                                    "Ok" => {
+                                        return Some(Type::make_result(
+                                            arg_ty,
+                                            Type::Custom("_".into()),
+                                        ))
+                                    }
+                                    "Err" => {
+                                        return Some(Type::make_result(
+                                            Type::Custom("_".into()),
+                                            arg_ty,
+                                        ))
+                                    }
+                                    _ => {}
                                 }
-                                "Err" => {
-                                    return Some(Type::make_result(
-                                        Type::Custom("_".into()),
-                                        arg_ty,
-                                    ))
+                            }
+                            match func_name.as_str() {
+                                "len" if args.len() == 1 => return Some(Type::Int),
+                                "push" if args.len() == 2 => {
+                                    let list_inner = self
+                                        .infer_type(&args[0])
+                                        .and_then(|t| t.as_list_inner())?;
+                                    let val_ty = self
+                                        .infer_type(&args[1])
+                                        .unwrap_or_else(|| Type::Custom("_".into()));
+                                    let unified =
+                                        crate::unify_inferred_types(&list_inner, &val_ty)?;
+                                    return Some(Type::make_list(unified));
+                                }
+                                "concat" if args.len() == 2 => {
+                                    let t1 = self.infer_type(&args[0])?;
+                                    let t2 = self.infer_type(&args[1])?;
+                                    if t1.as_list_inner().is_none() || t2.as_list_inner().is_none()
+                                    {
+                                        return None;
+                                    }
+                                    return crate::unify_inferred_types(&t1, &t2);
                                 }
                                 _ => {}
                             }
@@ -364,6 +387,18 @@ impl<'a> TypeEnv<'a> {
                                         _ => {}
                                     }
                                 }
+                            }
+                        }
+                        if field == "len" && args.is_empty() {
+                            let is_effect_or_enum = matches!(
+                                target.as_ref(),
+                                Expr::Ident(ref name)
+                                    if self.lookup(name).is_none()
+                                        && (self.has_user_enum(name)
+                                            || self.module.effects.iter().any(|e| &e.name == name))
+                            );
+                            if !is_effect_or_enum {
+                                return Some(Type::Int);
                             }
                         }
                     }
@@ -443,6 +478,22 @@ impl<'a> TypeEnv<'a> {
                 }
                 merged
             }
+            Expr::ListLit(elems) => {
+                if elems.is_empty() {
+                    return Some(Type::make_list(Type::Custom("_".into())));
+                }
+                let mut unified: Option<Type> = None;
+                for elem in elems {
+                    let elem_ty = self.infer_type(elem)?;
+                    unified = Some(match unified {
+                        None => elem_ty,
+                        Some(prev) => crate::unify_inferred_types(&prev, &elem_ty)?,
+                    });
+                }
+                unified.map(Type::make_list)
+            }
+            Expr::Index { target, .. } => self.infer_type(target).and_then(|t| t.as_list_inner()),
+            Expr::Forall { .. } | Expr::Exists { .. } => Some(Type::Bool),
             Expr::Raw(_) => None,
         }
     }
@@ -918,6 +969,106 @@ mod tests {
                 args: vec![Expr::Literal(Literal::Int(1))],
             }),
             None
+        );
+    }
+
+    #[test]
+    fn infers_list_literals_indexing_quantifiers_and_list_ops() {
+        let module = Module::default();
+        let func = FunctionDecl {
+            name: "list_fn".into(),
+            params: vec![
+                FunctionParam {
+                    name: "xs".into(),
+                    ty: Type::make_list(Type::Int),
+                },
+                FunctionParam {
+                    name: "ys".into(),
+                    ty: Type::make_list(Type::Int),
+                },
+            ],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(Literal::Bool(true)),
+            is_ghost: false,
+        };
+        let env = TypeEnv::new(&module, Some(&func));
+
+        assert_eq!(
+            env.infer_type(&Expr::ListLit(vec![])),
+            Some(Type::make_list(Type::Custom("_".into())))
+        );
+        assert_eq!(
+            env.infer_type(&Expr::ListLit(vec![
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Int(2)),
+            ])),
+            Some(Type::make_list(Type::Int))
+        );
+        assert_eq!(
+            env.infer_type(&Expr::ListLit(vec![
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Bool(true)),
+            ])),
+            None
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Index {
+                target: Box::new(Expr::Ident("xs".into())),
+                index: Box::new(Expr::Literal(Literal::Int(0))),
+            }),
+            Some(Type::Int)
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Forall {
+                var: "i".into(),
+                start: Box::new(Expr::Literal(Literal::Int(0))),
+                end: Box::new(Expr::Literal(Literal::Int(1))),
+                body: Box::new(Expr::Literal(Literal::Bool(true))),
+            }),
+            Some(Type::Bool)
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Exists {
+                var: "i".into(),
+                start: Box::new(Expr::Literal(Literal::Int(0))),
+                end: Box::new(Expr::Literal(Literal::Int(1))),
+                body: Box::new(Expr::Literal(Literal::Bool(false))),
+            }),
+            Some(Type::Bool)
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::Ident("len".into())),
+                args: vec![Expr::Ident("xs".into())],
+            }),
+            Some(Type::Int)
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("xs".into())),
+                    field: "len".into(),
+                }),
+                args: vec![],
+            }),
+            Some(Type::Int)
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::Ident("push".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Literal(Literal::Int(3))],
+            }),
+            Some(Type::make_list(Type::Int))
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::Ident("concat".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Ident("ys".into())],
+            }),
+            Some(Type::make_list(Type::Int))
         );
     }
 }

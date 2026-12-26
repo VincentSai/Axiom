@@ -376,6 +376,43 @@ fn format_expr(expr: &Expr, context_precedence: u8) -> String {
                 format!("match {} {{ {arms} }}", format_expr(target, 0))
             }
         }
+        Expr::ListLit(elems) => {
+            let inner = elems
+                .iter()
+                .map(|elem| format_expr(elem, 0))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{inner}]")
+        }
+        Expr::Index { target, index } => {
+            format!(
+                "{}[{}]",
+                format_expr(target, precedence),
+                format_expr(index, 0)
+            )
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "forall {var} in {}..{} {{ {} }}",
+            format_expr(start, 0),
+            format_expr(end, 0),
+            format_expr(body, 0)
+        ),
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "exists {var} in {}..{} {{ {} }}",
+            format_expr(start, 0),
+            format_expr(end, 0),
+            format_expr(body, 0)
+        ),
         Expr::Raw(raw) => raw.clone(),
     };
 
@@ -461,7 +498,7 @@ fn expr_precedence(expr: &Expr) -> u8 {
             BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo => 6,
         },
         Expr::UnaryOp { .. } => 7,
-        Expr::Call { .. } | Expr::FieldAccess { .. } => 8,
+        Expr::Call { .. } | Expr::FieldAccess { .. } | Expr::Index { .. } => 8,
         _ => 9,
     }
 }

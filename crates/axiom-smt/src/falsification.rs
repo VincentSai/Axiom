@@ -1076,6 +1076,41 @@ fn format_expr_compact(expr: &Expr) -> String {
                 .join(", ")
         ),
         Expr::Raw(src) => src.clone(),
+        Expr::ListLit(elems) => format!(
+            "[{}]",
+            elems
+                .iter()
+                .map(format_expr_compact)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Index { target, index } => format!(
+            "{}[{}]",
+            format_expr_compact(target),
+            format_expr_compact(index)
+        ),
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "forall {var} in {}..{} {{ {} }}",
+            format_expr_compact(start),
+            format_expr_compact(end),
+            format_expr_compact(body)
+        ),
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "exists {var} in {}..{} {{ {} }}",
+            format_expr_compact(start),
+            format_expr_compact(end),
+            format_expr_compact(body)
+        ),
     }
 }
 

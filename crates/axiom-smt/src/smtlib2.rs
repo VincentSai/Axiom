@@ -5643,6 +5643,12 @@ fn collect_safety_obligations_recursive(
         Expr::Raw(_) => {
             return Err("Expr::Raw is forbidden in formal safety verification".into());
         }
+        Expr::ListLit(_) | Expr::Index { .. } | Expr::Forall { .. } | Expr::Exists { .. } => {
+            return Err(
+                "list literals, indexing, and quantifiers are not yet supported in SMT verification"
+                    .into(),
+            );
+        }
         Expr::Literal(_) | Expr::Ident(_) | Expr::Hole(_) => {}
     }
     Ok(())

@@ -184,10 +184,7 @@ pub fn unify_inferred_types(t1: &Type, t2: &Type) -> Option<Type> {
         ));
     }
     if let (Some(a), Some(b)) = (t1.as_list_inner(), t2.as_list_inner()) {
-        return Some(Type::Custom(format!(
-            "List<{}>",
-            unify_inferred_types(&a, &b)?.format_canonical()
-        )));
+        return Some(Type::make_list(unify_inferred_types(&a, &b)?));
     }
     None
 }
@@ -264,6 +261,11 @@ impl Type {
             ok.format_canonical(),
             err.format_canonical()
         ))
+    }
+
+    /// Constructs `List<inner>`.
+    pub fn make_list(inner: Type) -> Type {
+        Type::Custom(format!("List<{}>", inner.format_canonical()))
     }
 
     /// Returns an injective, collision-free SMT-LIB2 sort identifier for `Option<T>`
@@ -453,6 +455,23 @@ pub enum Expr {
         target: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    ListLit(Vec<Expr>),
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Forall {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
+    Exists {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
     Raw(String),
 }
 
@@ -516,6 +535,9 @@ impl Module {
         if let Some((ok, err)) = ty.as_result_parts() {
             return self.type_has_record_invariants_inner(&ok, visiting)
                 || self.type_has_record_invariants_inner(&err, visiting);
+        }
+        if let Some(inner) = ty.as_list_inner() {
+            return self.type_has_record_invariants_inner(&inner, visiting);
         }
         let Type::Custom(type_name) = ty else {
             return false;
@@ -814,6 +836,62 @@ fn rewrite_invariant_expr(
                 arms: new_arms,
             }
         }
+        Expr::ListLit(elems) => Expr::ListLit(
+            elems
+                .iter()
+                .map(|elem| rewrite_invariant_expr(elem, target_expr, field_names, shadowed))
+                .collect(),
+        ),
+        Expr::Index { target, index } => Expr::Index {
+            target: Box::new(rewrite_invariant_expr(
+                target,
+                target_expr,
+                field_names,
+                shadowed,
+            )),
+            index: Box::new(rewrite_invariant_expr(
+                index,
+                target_expr,
+                field_names,
+                shadowed,
+            )),
+        },
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let new_start = rewrite_invariant_expr(start, target_expr, field_names, shadowed);
+            let new_end = rewrite_invariant_expr(end, target_expr, field_names, shadowed);
+            let mut body_shadowed = shadowed.clone();
+            body_shadowed.insert(var.clone());
+            let new_body = rewrite_invariant_expr(body, target_expr, field_names, &body_shadowed);
+            Expr::Forall {
+                var: var.clone(),
+                start: Box::new(new_start),
+                end: Box::new(new_end),
+                body: Box::new(new_body),
+            }
+        }
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let new_start = rewrite_invariant_expr(start, target_expr, field_names, shadowed);
+            let new_end = rewrite_invariant_expr(end, target_expr, field_names, shadowed);
+            let mut body_shadowed = shadowed.clone();
+            body_shadowed.insert(var.clone());
+            let new_body = rewrite_invariant_expr(body, target_expr, field_names, &body_shadowed);
+            Expr::Exists {
+                var: var.clone(),
+                start: Box::new(new_start),
+                end: Box::new(new_end),
+                body: Box::new(new_body),
+            }
+        }
     }
 }
 
@@ -865,6 +943,25 @@ pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, f: &mut F) {
             for arm in arms {
                 visit_expr(&arm.body, f);
             }
+        }
+        Expr::ListLit(elems) => {
+            for elem in elems {
+                visit_expr(elem, f);
+            }
+        }
+        Expr::Index { target, index } => {
+            visit_expr(target, f);
+            visit_expr(index, f);
+        }
+        Expr::Forall {
+            start, end, body, ..
+        }
+        | Expr::Exists {
+            start, end, body, ..
+        } => {
+            visit_expr(start, f);
+            visit_expr(end, f);
+            visit_expr(body, f);
         }
     }
 }
@@ -954,6 +1051,34 @@ pub fn visit_expr_mut_control<F: FnMut(&mut Expr) -> VisitControl>(
                 }
             }
             VisitControl::Continue
+        }
+        Expr::ListLit(elems) => {
+            for elem in elems {
+                if visit_expr_mut_control(elem, f) == VisitControl::Break {
+                    return VisitControl::Break;
+                }
+            }
+            VisitControl::Continue
+        }
+        Expr::Index { target, index } => {
+            if visit_expr_mut_control(target, f) == VisitControl::Break {
+                return VisitControl::Break;
+            }
+            visit_expr_mut_control(index, f)
+        }
+        Expr::Forall {
+            start, end, body, ..
+        }
+        | Expr::Exists {
+            start, end, body, ..
+        } => {
+            if visit_expr_mut_control(start, f) == VisitControl::Break {
+                return VisitControl::Break;
+            }
+            if visit_expr_mut_control(end, f) == VisitControl::Break {
+                return VisitControl::Break;
+            }
+            visit_expr_mut_control(body, f)
         }
     }
 }
@@ -1243,6 +1368,10 @@ mod tests {
         )));
         assert!(!module.type_has_record_invariants(&Type::Custom("Cycle".into())));
         assert!(!module.type_has_record_invariants(&Type::make_option(Type::Int)));
+        assert!(
+            module.type_has_record_invariants(&Type::make_list(Type::Custom("Positive".into())))
+        );
+        assert!(!module.type_has_record_invariants(&Type::make_list(Type::Int)));
         assert!(!module.type_has_record_invariants(&Type::Int));
     }
 }

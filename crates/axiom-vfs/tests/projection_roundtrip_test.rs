@@ -308,3 +308,43 @@ fn wildcard_bool_match_stays_match_syntax() {
         compute_module_hash(&original)
     );
 }
+
+#[test]
+fn list_index_and_quantifiers_round_trip() {
+    let source = r#"
+        fn all_nonneg(xs: List<Int>, target: Int) -> Bool
+            requires {
+                len(xs) >= 0,
+            }
+            ensures {
+                forall i in 0..len(xs) { xs[i] >= 0 },
+                exists j in 0..xs.len() { xs[j] == target },
+            }
+        {
+            let sample = [1, 2];
+            let first = sample[0];
+            forall i in 0..len(sample) { sample[i] >= first }
+        }
+    "#;
+
+    let original = parse_module(source).expect("list/quantifier source should parse");
+    let projected = export_module_to_source(&original);
+    assert!(projected.contains("[1, 2]"), "got:\n{projected}");
+    assert!(projected.contains("sample[0]"), "got:\n{projected}");
+    assert!(projected.contains("0..len(xs)"), "got:\n{projected}");
+    assert!(
+        projected.contains("forall i in 0..len(xs) { xs[i] >= 0 }"),
+        "got:\n{projected}"
+    );
+    assert!(
+        projected.contains("exists j in 0..xs.len() { xs[j] == target }"),
+        "got:\n{projected}"
+    );
+
+    let reparsed = parse_module(&projected).expect("projected list/quantifier should reparse");
+    assert_eq!(reparsed, original);
+    assert_eq!(
+        compute_module_hash(&reparsed),
+        compute_module_hash(&original)
+    );
+}

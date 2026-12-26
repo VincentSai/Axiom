@@ -237,6 +237,25 @@ fn collect_calls(expression: &Expr, calls: &mut Vec<Vec<String>>) {
                 collect_calls(&arm.body, calls);
             }
         }
+        Expr::ListLit(elems) => {
+            for elem in elems {
+                collect_calls(elem, calls);
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_calls(target, calls);
+            collect_calls(index, calls);
+        }
+        Expr::Forall {
+            start, end, body, ..
+        }
+        | Expr::Exists {
+            start, end, body, ..
+        } => {
+            collect_calls(start, calls);
+            collect_calls(end, calls);
+            collect_calls(body, calls);
+        }
         Expr::Raw(source) => collect_raw_calls(source, calls),
         Expr::Literal(_) | Expr::Ident(_) | Expr::Hole(_) => {}
     }

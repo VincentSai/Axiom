@@ -605,6 +605,35 @@ fn format_expr(expression: &Expr) -> String {
                 .join(", ")
         ),
         Expr::Match { .. } => "match expression".into(),
+        Expr::ListLit(elems) => format!(
+            "[{}]",
+            elems.iter().map(format_expr).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::Index { target, index } => {
+            format!("{}[{}]", format_expr(target), format_expr(index))
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "forall {var} in {}..{} {{ {} }}",
+            format_expr(start),
+            format_expr(end),
+            format_expr(body)
+        ),
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => format!(
+            "exists {var} in {}..{} {{ {} }}",
+            format_expr(start),
+            format_expr(end),
+            format_expr(body)
+        ),
         Expr::Raw(source) => source.clone(),
     }
 }

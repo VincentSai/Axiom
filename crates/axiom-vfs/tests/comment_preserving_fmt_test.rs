@@ -485,3 +485,45 @@ fn demo(p: Option<A.Point>) -> A.Point
         "formatter must be idempotent"
     );
 }
+
+#[test]
+fn formats_lists_indexing_ranges_and_quantifiers_preserving_comments() {
+    let source = r#"
+fn check(xs: List<Int>, target: Int) -> Bool
+    with [Logger] // keep space before [Logger]
+    requires {
+        // non-empty list
+        forall i in 0 .. len(xs) { xs [i] >= 0 },
+    }
+    ensures {
+        exists j in 0..xs.len() { xs[j] == target },
+    }
+{
+    let ys = [ 1, 2 ]; // keep space after =
+    let z = get(ys) [0]; // tight after )
+    forall i in 0..len(ys) { ys[i] >= z }
+}
+"#;
+
+    let original = parse_file_with_imports(source).expect("original must parse");
+    let formatted = format_source(source).expect("format_source must succeed");
+    let reparsed = parse_file_with_imports(&formatted).expect("formatted must parse");
+
+    assert_eq!(original, reparsed, "ParsedFile mismatch:\n{formatted}");
+    assert_eq!(
+        extract_comments(source),
+        extract_comments(&formatted),
+        "comments mismatch:\n{formatted}"
+    );
+    assert!(formatted.contains("with [Logger]"), "{formatted}");
+    assert!(formatted.contains("let ys = [1, 2];"), "{formatted}");
+    assert!(formatted.contains("get(ys)[0];"), "{formatted}");
+    assert!(formatted.contains("0..len(xs)"), "{formatted}");
+    assert!(formatted.contains("xs[i] >= 0"), "{formatted}");
+    assert!(formatted.contains("exists j in 0..xs.len()"), "{formatted}");
+    assert_eq!(
+        formatted,
+        format_source(&formatted).expect("second format must succeed"),
+        "formatter must be idempotent"
+    );
+}

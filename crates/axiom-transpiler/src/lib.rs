@@ -1032,6 +1032,16 @@ fn transpile_expr_with_prec(
             ))
         }
         Expr::Raw(s) => Ok(wrap_if_needed(s.clone(), PREC_TOP, min_prec)),
+        Expr::ListLit(_) => Err(TranspileError::UnsupportedExpression("list literal".into())),
+        Expr::Index { .. } => Err(TranspileError::UnsupportedExpression(
+            "list indexing".into(),
+        )),
+        Expr::Forall { .. } => Err(TranspileError::UnsupportedExpression(
+            "forall quantifier".into(),
+        )),
+        Expr::Exists { .. } => Err(TranspileError::UnsupportedExpression(
+            "exists quantifier".into(),
+        )),
     }
 }
 

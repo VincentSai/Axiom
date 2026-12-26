@@ -696,9 +696,31 @@ impl Formatter {
                 | TokenKind::RParen
                 | TokenKind::RBracket
                 | TokenKind::Dot
+                | TokenKind::DotDot
                 | TokenKind::DoubleColon
                 | TokenKind::Colon
         ) {
+            return false;
+        }
+
+        // Indexing `[` is tight after expressions/identifiers, spaced after keywords/operators.
+        if curr.kind == TokenKind::LBracket
+            && (matches!(prev_kind, TokenKind::RParen | TokenKind::RBracket)
+                || (prev_kind == TokenKind::Ident
+                    && !matches!(
+                        prev_text,
+                        "with"
+                            | "return"
+                            | "let"
+                            | "if"
+                            | "else"
+                            | "match"
+                            | "is"
+                            | "in"
+                            | "forall"
+                            | "exists"
+                    )))
+        {
             return false;
         }
 

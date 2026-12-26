@@ -243,8 +243,7 @@ impl fmt::Display for ProofLevel {
 /// obligations/erasure, functional Record SMT encoding (`RecordUpdate`/`Match`/local
 /// `let` with parallel shadowing groups and cycle guard), non-recursive Enum datatype
 /// SMT encoding, cross-language micros ABI, and solver requirements.
-pub const CURRENT_VERIFICATION_PROFILE: &str =
-    "axiom-smt-v13-native-option-result-and-strict-generics";
+pub const CURRENT_VERIFICATION_PROFILE: &str = "axiom-smt-v14-bounded-list-seq-and-quantifiers";
 
 /// Current database schema version (Version 5 incorporates typed lexical IR & decimal scale guards).
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
@@ -2119,6 +2118,23 @@ pub fn replace_hole_in_expr(expression: &mut Expr, hole_id: &str, solution: &Exp
                 replace_hole_in_expr(&mut arm.body, hole_id, solution) | changed
             });
             target_changed | arms_changed
+        }
+        Expr::ListLit(elems) => elems.iter_mut().fold(false, |changed, elem| {
+            replace_hole_in_expr(elem, hole_id, solution) | changed
+        }),
+        Expr::Index { target, index } => {
+            replace_hole_in_expr(target, hole_id, solution)
+                | replace_hole_in_expr(index, hole_id, solution)
+        }
+        Expr::Forall {
+            start, end, body, ..
+        }
+        | Expr::Exists {
+            start, end, body, ..
+        } => {
+            replace_hole_in_expr(start, hole_id, solution)
+                | replace_hole_in_expr(end, hole_id, solution)
+                | replace_hole_in_expr(body, hole_id, solution)
         }
         Expr::Literal(_) | Expr::Ident(_) | Expr::Hole(_) | Expr::Raw(_) => false,
     }

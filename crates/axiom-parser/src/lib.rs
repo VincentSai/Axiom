@@ -986,6 +986,52 @@ fn rewrite_expr(
                 })
                 .collect(),
         },
+        Expr::ListLit(elems) => Expr::ListLit(
+            elems
+                .iter()
+                .map(|elem| rewrite_expr(elem, own_prefix, own, aliases, shadowed))
+                .collect(),
+        ),
+        Expr::Index { target, index } => Expr::Index {
+            target: Box::new(rewrite_expr(target, own_prefix, own, aliases, shadowed)),
+            index: Box::new(rewrite_expr(index, own_prefix, own, aliases, shadowed)),
+        },
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let new_start = rewrite_expr(start, own_prefix, own, aliases, shadowed);
+            let new_end = rewrite_expr(end, own_prefix, own, aliases, shadowed);
+            let mut body_shadowed = shadowed.clone();
+            body_shadowed.insert(var.clone());
+            let new_body = rewrite_expr(body, own_prefix, own, aliases, &body_shadowed);
+            Expr::Forall {
+                var: var.clone(),
+                start: Box::new(new_start),
+                end: Box::new(new_end),
+                body: Box::new(new_body),
+            }
+        }
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let new_start = rewrite_expr(start, own_prefix, own, aliases, shadowed);
+            let new_end = rewrite_expr(end, own_prefix, own, aliases, shadowed);
+            let mut body_shadowed = shadowed.clone();
+            body_shadowed.insert(var.clone());
+            let new_body = rewrite_expr(body, own_prefix, own, aliases, &body_shadowed);
+            Expr::Exists {
+                var: var.clone(),
+                start: Box::new(new_start),
+                end: Box::new(new_end),
+                body: Box::new(new_body),
+            }
+        }
     }
 }
 
@@ -1251,6 +1297,9 @@ impl<'a> Parser<'a> {
                     | "true"
                     | "false"
                     | "is"
+                    | "in"
+                    | "forall"
+                    | "exists"
                     | "self"
                     | "result"
             ) {
@@ -1740,6 +1789,7 @@ impl<'a> Parser<'a> {
     fn parse_call(&mut self) -> Result<Expr, ParseError> {
         let mut expr = self.parse_primary()?;
         loop {
+            self.skip_whitespace();
             if self.consume_char('(') {
                 let mut args = Vec::new();
                 if !self.consume_char(')') {
@@ -1755,7 +1805,14 @@ impl<'a> Parser<'a> {
                     callee: Box::new(expr),
                     args,
                 };
-            } else if self.consume_char('.') {
+            } else if self.consume_char('[') {
+                let index = self.parse_expression()?;
+                self.expect_char(']')?;
+                expr = Expr::Index {
+                    target: Box::new(expr),
+                    index: Box::new(index),
+                };
+            } else if !self.source[self.offset..].starts_with("..") && self.consume_char('.') {
                 let field = self.parse_ident()?;
                 if self.allow_record_init
                     && matches!(&expr, Expr::Ident(_))
@@ -1792,6 +1849,28 @@ impl<'a> Parser<'a> {
         }
         if self.starts_word("if") {
             return self.parse_if_expr();
+        }
+        if self.starts_word("forall") {
+            return self.parse_quantifier(true);
+        }
+        if self.starts_word("exists") {
+            return self.parse_quantifier(false);
+        }
+        if self.consume_char('[') {
+            let mut elems = Vec::new();
+            if !self.consume_char(']') {
+                loop {
+                    elems.push(self.parse_expression()?);
+                    if self.consume_char(']') {
+                        break;
+                    }
+                    self.expect_char(',')?;
+                    if self.consume_char(']') {
+                        break;
+                    }
+                }
+            }
+            return Ok(Expr::ListLit(elems));
         }
         if self.consume_char('(') {
             if self.consume_char(')') {
@@ -1857,6 +1936,41 @@ impl<'a> Parser<'a> {
             target: Box::new(target),
             arms,
         })
+    }
+
+    fn parse_quantifier(&mut self, is_forall: bool) -> Result<Expr, ParseError> {
+        let keyword = if is_forall { "forall" } else { "exists" };
+        self.expect_word(keyword)?;
+        let var = self.parse_ident()?;
+        self.expect_word("in")?;
+        let previous_allow_record_init = self.allow_record_init;
+        self.allow_record_init = false;
+        let range_res = (|| {
+            let start = self.parse_expression()?;
+            self.expect_text("..")?;
+            let end = self.parse_expression()?;
+            Ok((start, end))
+        })();
+        self.allow_record_init = previous_allow_record_init;
+        let (start, end) = range_res?;
+        self.expect_char('{')?;
+        let body = self.parse_expression()?;
+        self.expect_char('}')?;
+        if is_forall {
+            Ok(Expr::Forall {
+                var,
+                start: Box::new(start),
+                end: Box::new(end),
+                body: Box::new(body),
+            })
+        } else {
+            Ok(Expr::Exists {
+                var,
+                start: Box::new(start),
+                end: Box::new(end),
+                body: Box::new(body),
+            })
+        }
     }
 
     fn parse_if_expr(&mut self) -> Result<Expr, ParseError> {
@@ -2074,7 +2188,8 @@ impl<'a> Parser<'a> {
         while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
             self.bump_char();
         }
-        let has_decimal_point = self.peek_char() == Some('.');
+        let has_decimal_point =
+            self.peek_char() == Some('.') && !self.source[self.offset..].starts_with("..");
         if has_decimal_point {
             self.bump_char();
             while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
