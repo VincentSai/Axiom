@@ -312,11 +312,17 @@ fn generate_mutants(
         }
     };
 
-    // 1. Top-level constant zero / false / None / unit-enum replacement
+    // 1. Top-level constant zero / false / None / [] / unit-enum replacement
     if func.return_type.as_option_inner().is_some() {
         let none_expr = Expr::Ident("None".into());
         if format_expr_compact(&none_expr) != original_rendered {
             push("constant None replacement".into(), none_expr);
+        }
+    }
+    if func.return_type.as_list_inner().is_some() {
+        let empty_list = Expr::ListLit(vec![]);
+        if format_expr_compact(&empty_list) != original_rendered {
+            push("constant empty list replacement".into(), empty_list);
         }
     }
     match &func.return_type {
@@ -812,6 +818,126 @@ fn collect_structural_mutants(
                     }
                 }
             }
+        }
+        Expr::ListLit(elems) => {
+            for (idx, elem) in elems.iter().enumerate() {
+                if !elems.is_empty() {
+                    let mut dropped = elems.clone();
+                    dropped.remove(idx);
+                    emit(format!("drop list element {idx}"), Expr::ListLit(dropped));
+                }
+                collect_structural_mutants(elem, env, &mut |mutation, new_elem| {
+                    let mut new_elems = elems.clone();
+                    new_elems[idx] = new_elem;
+                    emit(mutation, Expr::ListLit(new_elems));
+                });
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_structural_mutants(target, env, &mut |mutation, new_target| {
+                emit(
+                    mutation,
+                    Expr::Index {
+                        target: Box::new(new_target),
+                        index: index.clone(),
+                    },
+                );
+            });
+            collect_structural_mutants(index, env, &mut |mutation, new_index| {
+                emit(
+                    format!("index: {mutation}"),
+                    Expr::Index {
+                        target: target.clone(),
+                        index: Box::new(new_index),
+                    },
+                );
+            });
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            collect_structural_mutants(start, env, &mut |mutation, new_start| {
+                emit(
+                    format!("forall start: {mutation}"),
+                    Expr::Forall {
+                        var: var.clone(),
+                        start: Box::new(new_start),
+                        end: end.clone(),
+                        body: body.clone(),
+                    },
+                );
+            });
+            collect_structural_mutants(end, env, &mut |mutation, new_end| {
+                emit(
+                    format!("forall end: {mutation}"),
+                    Expr::Forall {
+                        var: var.clone(),
+                        start: start.clone(),
+                        end: Box::new(new_end),
+                        body: body.clone(),
+                    },
+                );
+            });
+            env.push_scope();
+            env.insert(var.clone(), Type::Int);
+            collect_structural_mutants(body, env, &mut |mutation, new_body| {
+                emit(
+                    format!("forall body: {mutation}"),
+                    Expr::Forall {
+                        var: var.clone(),
+                        start: start.clone(),
+                        end: end.clone(),
+                        body: Box::new(new_body),
+                    },
+                );
+            });
+            env.pop_scope();
+        }
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            collect_structural_mutants(start, env, &mut |mutation, new_start| {
+                emit(
+                    format!("exists start: {mutation}"),
+                    Expr::Exists {
+                        var: var.clone(),
+                        start: Box::new(new_start),
+                        end: end.clone(),
+                        body: body.clone(),
+                    },
+                );
+            });
+            collect_structural_mutants(end, env, &mut |mutation, new_end| {
+                emit(
+                    format!("exists end: {mutation}"),
+                    Expr::Exists {
+                        var: var.clone(),
+                        start: start.clone(),
+                        end: Box::new(new_end),
+                        body: body.clone(),
+                    },
+                );
+            });
+            env.push_scope();
+            env.insert(var.clone(), Type::Int);
+            collect_structural_mutants(body, env, &mut |mutation, new_body| {
+                emit(
+                    format!("exists body: {mutation}"),
+                    Expr::Exists {
+                        var: var.clone(),
+                        start: start.clone(),
+                        end: end.clone(),
+                        body: Box::new(new_body),
+                    },
+                );
+            });
+            env.pop_scope();
         }
         _ => {}
     }

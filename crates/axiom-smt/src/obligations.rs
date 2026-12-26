@@ -22,6 +22,7 @@ pub enum ObligationKind {
     PreconditionSatisfiability,
     DivByZero,
     Overflow,
+    IndexOutOfBounds,
     DecimalScale,
     EnsuresClause(usize),
     TypeInvariant(String),

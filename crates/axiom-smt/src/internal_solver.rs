@@ -408,8 +408,12 @@ fn flatten_record_into_env(
 
 fn contains_hole_or_unsupported(expr: &Expr, ctx: Option<&SolverContext>) -> bool {
     match expr {
-        Expr::Hole(_) => true,
-        Expr::Raw(_) => true,
+        Expr::Hole(_)
+        | Expr::Raw(_)
+        | Expr::ListLit(_)
+        | Expr::Index { .. }
+        | Expr::Forall { .. }
+        | Expr::Exists { .. } => true,
         Expr::FieldAccess { target, .. } => contains_hole_or_unsupported(target, ctx),
         Expr::RecordInit { fields, .. } => fields
             .iter()

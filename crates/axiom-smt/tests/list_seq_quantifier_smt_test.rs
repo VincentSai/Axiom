@@ -1,0 +1,448 @@
+use axiom_parser::parse_module;
+use axiom_smt::{
+    check_contract_strength, find_z3_executable, generate_smtlib2_with_module,
+    verify_function_in_module, verify_function_with_obligations, FalsificationStatus,
+    ObligationKind, ObligationOutcome, SmtResult,
+};
+
+fn require_z3() {
+    assert!(
+        find_z3_executable().is_some(),
+        "Z3 executable is required for list_seq_quantifier_smt_test"
+    );
+}
+
+#[test]
+fn first_element_proved_with_requires_and_fails_oob_without() {
+    require_z3();
+    let src = r#"
+        fn first_element(xs: List<Int>) -> Int
+            requires { len(xs) > 0 }
+            ensures { result == xs[0] }
+        {
+            xs[0]
+        }
+    "#;
+    let module = parse_module(src).expect("parse first_element");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(res.is_proved(), "expected Proved, got {res:?}, obs={obs:?}");
+
+    let bad_src = r#"
+        fn first_element_unchecked(xs: List<Int>) -> Int
+            ensures { result == result }
+        {
+            xs[0]
+        }
+    "#;
+    let bad_mod = parse_module(bad_src).expect("parse first_element_unchecked");
+    let (bad_res, bad_obs) = verify_function_with_obligations(&bad_mod.functions[0], &bad_mod);
+    assert!(
+        matches!(bad_res, SmtResult::CounterExample(_)),
+        "expected CounterExample for unchecked index, got {bad_res:?}"
+    );
+    assert!(
+        bad_obs
+            .iter()
+            .any(|ob| ob.kind == ObligationKind::IndexOutOfBounds
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })),
+        "expected failed IndexOutOfBounds obligation, got {bad_obs:?}"
+    );
+}
+
+#[test]
+fn safe_get_option_bounds_proved() {
+    require_z3();
+    let src = r#"
+        fn safe_get(xs: List<Int>, i: Int) -> Option<Int>
+            ensures {
+                (i < 0 || i >= xs.len()) => (result is None),
+                (i >= 0 && i < xs.len()) => (result is Some && match result {
+                    Some(v) => v == xs[i],
+                    None => false,
+                }),
+            }
+        {
+            if i >= 0 && i < xs.len() {
+                Some(xs[i])
+            } else {
+                None
+            }
+        }
+    "#;
+    let module = parse_module(src).expect("parse safe_get");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(res.is_proved(), "expected Proved, got {res:?}, obs={obs:?}");
+}
+
+#[test]
+fn push_nonneg_quantifier_postconditions_proved() {
+    require_z3();
+    let src = r#"
+        fn push_nonneg(xs: List<Int>, v: Int) -> List<Int>
+            requires {
+                len(xs) < 1000000,
+                forall i in 0..len(xs) { xs[i] >= 0 },
+                v >= 0,
+            }
+            ensures {
+                len(result) == len(xs) + 1,
+                result[len(xs)] == v,
+                forall i in 0..len(xs) { result[i] == xs[i] },
+                forall i in 0..len(result) { result[i] >= 0 },
+            }
+        {
+            push(xs, v)
+        }
+    "#;
+    let module = parse_module(src).expect("parse push_nonneg");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(res.is_proved(), "expected Proved, got {res:?}, obs={obs:?}");
+}
+
+#[test]
+fn concat_length_and_element_preservation_proved() {
+    require_z3();
+    let src = r#"
+        fn join_lists(a: List<Int>, b: List<Int>) -> List<Int>
+            requires {
+                len(a) < 1000000,
+                len(b) < 1000000,
+            }
+            ensures {
+                len(result) == len(a) + len(b),
+                forall i in 0..len(a) { result[i] == a[i] },
+                forall j in 0..len(b) { result[len(a) + j] == b[j] },
+            }
+        {
+            concat(a, b)
+        }
+    "#;
+    let module = parse_module(src).expect("parse join_lists");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(res.is_proved(), "expected Proved, got {res:?}, obs={obs:?}");
+}
+
+#[test]
+fn off_by_one_inside_forall_fails_index_out_of_bounds() {
+    require_z3();
+    let src = r#"
+        fn off_by_one(xs: List<Int>) -> Bool
+            ensures { result == result }
+        {
+            forall i in 0..len(xs) { xs[i + 1] >= 0 }
+        }
+    "#;
+    let module = parse_module(src).expect("parse off_by_one");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for off-by-one in forall, got {res:?}"
+    );
+    assert!(
+        obs.iter()
+            .any(|ob| ob.kind == ObligationKind::IndexOutOfBounds
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })),
+        "expected failed IndexOutOfBounds obligation, got {obs:?}"
+    );
+}
+
+#[test]
+fn exists_witness_after_push_proved() {
+    require_z3();
+    let src = r#"
+        fn append_and_contains(xs: List<Int>, target: Int) -> Bool
+            requires { len(xs) < 1000000 }
+            ensures { result == true }
+        {
+            let ys = push(xs, target);
+            exists i in 0..len(ys) { ys[i] == target }
+        }
+    "#;
+    let module = parse_module(src).expect("parse append_and_contains");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(res.is_proved(), "expected Proved, got {res:?}, obs={obs:?}");
+}
+
+#[test]
+fn list_of_record_with_invariants_enforced() {
+    require_z3();
+    let src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn all_nonneg(accounts: List<Account>) -> Bool
+            ensures { result == true }
+        {
+            forall i in 0..len(accounts) { accounts[i].balance >= 0.0d }
+        }
+
+        fn get_balance(accounts: List<Account>, i: Int) -> Decimal
+            requires { i >= 0 && i < len(accounts) }
+            ensures {
+                result == accounts[i].balance,
+                result >= 0.0d,
+            }
+        {
+            accounts[i].balance
+        }
+
+        fn consume_accounts(accounts: List<Account>) -> Int
+            ensures { result == len(accounts) }
+        {
+            len(accounts)
+        }
+    "#;
+    let module = parse_module(src).expect("parse list_of_record module");
+    for f in &module.functions {
+        let (res, obs) = verify_function_with_obligations(f, &module);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+
+    // Returning a list containing a Record violating its invariant must fail with TypeInvariant("Account").
+    let bad_ret_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn bad_accounts() -> List<Account> {
+            [Account { id: 1, balance: -1.0d }]
+        }
+    "#;
+    let bad_ret_mod = parse_module(bad_ret_src).expect("parse bad_accounts");
+    let (res, obs) = verify_function_with_obligations(&bad_ret_mod.functions[0], &bad_ret_mod);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for negative balance in List<Account>, got {res:?}"
+    );
+    assert!(
+        obs.iter().any(
+            |ob| ob.kind == ObligationKind::TypeInvariant("Account".into())
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })
+        ),
+        "expected failed TypeInvariant(Account) obligation, got {obs:?}"
+    );
+
+    // Passing a list literal violating Account invariant to a callee must fail with TypeInvariant("Account").
+    let bad_call_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn count_accounts(accounts: List<Account>) -> Int
+            ensures { result == len(accounts) }
+        {
+            len(accounts)
+        }
+
+        fn caller() -> Int
+            ensures { result == 1 }
+        {
+            count_accounts([Account { id: 1, balance: -1.0d }])
+        }
+    "#;
+    let bad_call_mod = parse_module(bad_call_src).expect("parse bad_call_mod");
+    let caller = bad_call_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "caller")
+        .unwrap();
+    let (res, obs) = verify_function_with_obligations(caller, &bad_call_mod);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for bad Account at call site, got {res:?}"
+    );
+    assert!(
+        obs.iter().any(
+            |ob| ob.kind == ObligationKind::TypeInvariant("Account".into())
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })
+        ),
+        "expected failed TypeInvariant(Account) obligation at call site, got {obs:?}"
+    );
+}
+
+#[test]
+fn empty_list_option_list_and_nested_list_proved() {
+    require_z3();
+    let src = r#"
+        fn empty_ints() -> List<Int>
+            ensures {
+                result == [],
+                len(result) == 0,
+            }
+        {
+            []
+        }
+
+        fn option_pair(x: Int) -> List<Option<Int>>
+            ensures {
+                result == [None, Some(x)],
+                len(result) == 2,
+                result[0] is None,
+                result[1] == Some(x),
+            }
+        {
+            [None, Some(x)]
+        }
+
+        fn first_cell(matrix: List<List<Int>>) -> Int
+            requires {
+                len(matrix) > 0,
+                len(matrix[0]) > 0,
+            }
+            ensures { result == matrix[0][0] }
+        {
+            matrix[0][0]
+        }
+    "#;
+    let module = parse_module(src).expect("parse nested/option list module");
+    for f in &module.functions {
+        let (res, obs) = verify_function_with_obligations(f, &module);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+}
+
+#[test]
+fn unsupported_list_element_types_fail_closed_as_skipped() {
+    require_z3();
+    let cases = [
+        (
+            "list_float",
+            r#"
+                fn id_floats(xs: List<Float>) -> List<Float>
+                    ensures { len(result) == len(xs) }
+                { xs }
+            "#,
+        ),
+        (
+            "list_string",
+            r#"
+                fn id_strings(xs: List<String>) -> List<String>
+                    ensures { len(result) == len(xs) }
+                { xs }
+            "#,
+        ),
+        (
+            "list_wildcard",
+            r#"
+                fn id_wild(xs: List<_>) -> List<_>
+                    ensures { len(result) == len(xs) }
+                { xs }
+            "#,
+        ),
+        (
+            "list_unknown",
+            r#"
+                fn id_unknown(xs: List<NoSuchType>) -> List<NoSuchType>
+                    ensures { len(result) == len(xs) }
+                { xs }
+            "#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let module = parse_module(src).unwrap_or_else(|e| panic!("parse {name}: {e:?}"));
+        let func = &module.functions[0];
+        let query_res = generate_smtlib2_with_module(func, Some(&module));
+        if name != "list_float" {
+            assert!(
+                query_res.is_err(),
+                "expected SMT encoding Err for {name}, got {query_res:?}"
+            );
+        }
+        let res = verify_function_in_module(func, &module);
+        assert!(
+            matches!(res, SmtResult::Skipped(_)),
+            "expected SmtResult::Skipped for {name}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_list_length_precondition_is_vacuous() {
+    require_z3();
+    let src = r#"
+        fn impossible(xs: List<Int>) -> Int
+            requires { len(xs) < 0 }
+            ensures { result == 42 }
+        {
+            0
+        }
+    "#;
+    let module = parse_module(src).expect("parse impossible");
+    let res = verify_function_in_module(&module.functions[0], &module);
+    assert!(
+        matches!(res, SmtResult::VacuousContract { .. }),
+        "expected VacuousContract for len(xs) < 0, got {res:?}"
+    );
+}
+
+#[test]
+fn empty_list_mutant_catches_weak_contract() {
+    require_z3();
+    let src = r#"
+        fn wrap_one(x: Int) -> List<Int>
+            ensures { len(result) >= 0 }
+        {
+            [x]
+        }
+    "#;
+    let module = parse_module(src).expect("parse wrap_one");
+    let report = check_contract_strength(&module.functions[0], &module);
+    assert_eq!(
+        report.status,
+        FalsificationStatus::WeakContract,
+        "expected WeakContract, got {report:?}"
+    );
+    assert!(
+        report
+            .surviving_mutants
+            .iter()
+            .any(|m| m.mutation == "constant empty list replacement"),
+        "expected constant empty list replacement mutant to survive, got {report:?}"
+    );
+}
+
+#[test]
+fn list_quantifier_demo_example_all_proved_and_strong() {
+    require_z3();
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/list_quantifier_demo.ax"
+    ))
+    .expect("read examples/list_quantifier_demo.ax");
+    let module = parse_module(&src).expect("parse examples/list_quantifier_demo.ax");
+    assert!(!module.functions.is_empty());
+    for func in &module.functions {
+        let (res, obs) = verify_function_with_obligations(func, &module);
+        assert!(
+            res.is_proved(),
+            "expected `{}` in list_quantifier_demo.ax Proved, got {res:?}, obs={obs:?}",
+            func.name
+        );
+        let fals = check_contract_strength(func, &module);
+        assert_eq!(
+            fals.status,
+            FalsificationStatus::Strong,
+            "expected `{}` in list_quantifier_demo.ax Strong, got {fals:?}",
+            func.name
+        );
+    }
+}
