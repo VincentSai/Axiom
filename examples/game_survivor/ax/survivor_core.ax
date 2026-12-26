@@ -94,17 +94,19 @@ fn check_collision(p1: Vec2, r1: Float, p2: Vec2, r2: Float) -> Bool {
 // This scalar helper makes the bounded addition contract independently
 // verifiable before clamp_hp performs its piecewise selection.
 fn hp_after_delta_unclamped(current: Int, delta: Int) -> Int
-    requires {
-        current >= -1000000000,
-        current <= 1000000000,
-        delta >= -1000000000,
-        delta <= 1000000000,
-    }
-    ensures {
-        result == current + delta,
-        result >= -2000000000,
-        result <= 2000000000,
-    }
+    requires
+{
+    current >= -1000000000,
+    current <= 1000000000,
+    delta >= -1000000000,
+    delta <= 1000000000,
+}
+    ensures
+{
+    result == current + delta,
+    result >= -2000000000,
+    result <= 2000000000,
+}
 {
     current + delta
 }
@@ -112,21 +114,23 @@ fn hp_after_delta_unclamped(current: Int, delta: Int) -> Int
 // Apply a signed HP delta and clamp the result to the closed interval
 // [0, max_hp].
 fn clamp_hp(current: Int, delta: Int, max_hp: Int) -> Int
-    requires {
-        current >= -1000000000,
-        current <= 1000000000,
-        delta >= -1000000000,
-        delta <= 1000000000,
-        max_hp >= 0,
-        max_hp <= 1000000000,
-    }
-    ensures {
-        result >= 0,
-        result <= max_hp,
-        current + delta < 0 || current + delta > max_hp || result == current + delta,
-        current + delta >= 0 || result == 0,
-        current + delta <= max_hp || result == max_hp,
-    }
+    requires
+{
+    current >= -1000000000,
+    current <= 1000000000,
+    delta >= -1000000000,
+    delta <= 1000000000,
+    max_hp >= 0,
+    max_hp <= 1000000000,
+}
+    ensures
+{
+    result >= 0,
+    result <= max_hp,
+    current + delta < 0 || current + delta > max_hp || result == current + delta,
+    current + delta >= 0 || result == 0,
+    current + delta <= max_hp || result == max_hp,
+}
 {
     let candidate = hp_after_delta_unclamped(current, delta);
     match candidate < 0 {
@@ -141,19 +145,21 @@ fn clamp_hp(current: Int, delta: Int, max_hp: Int) -> Int
 // Armor subtracts damage point-for-point. A positive hit always deals at least
 // one point; a zero-damage hit remains zero.
 fn calc_damage_reduction(armor: Int, raw_damage: Int) -> Int
-    requires {
-        armor >= 0,
-        armor <= 1000000000,
-        raw_damage >= 0,
-        raw_damage <= 1000000000,
-    }
-    ensures {
-        result >= 0,
-        result <= raw_damage,
-        raw_damage != 0 || result == 0,
-        raw_damage == 0 || result >= 1,
-        armor != 0 || result == raw_damage,
-    }
+    requires
+{
+    armor >= 0,
+    armor <= 1000000000,
+    raw_damage >= 0,
+    raw_damage <= 1000000000,
+}
+    ensures
+{
+    result >= 0,
+    result <= raw_damage,
+    raw_damage != 0 || result == 0,
+    raw_damage == 0 || result >= 1,
+    armor != 0 || result == raw_damage,
+}
 {
     let reduced = clamp_hp(raw_damage, -armor, raw_damage);
     match raw_damage == 0 {
@@ -176,29 +182,33 @@ fn move_position(pos: Vec2, dir_x: Float, dir_y: Float, speed: Float, dt: Float)
 
 // Linear progression: reaching level N requires 100 * N experience points.
 fn exp_for_next_level(current_level: Int) -> Int
-    requires {
-        current_level >= 1,
-        current_level <= 10000000,
-    }
-    ensures {
-        result == current_level * 100,
-        result >= 100,
-        result <= 1000000000,
-    }
+    requires
+{
+    current_level >= 1,
+    current_level <= 10000000,
+}
+    ensures
+{
+    result == current_level * 100,
+    result >= 100,
+    result <= 1000000000,
+}
 {
     current_level * 100
 }
 
 fn can_level_up(current_exp: Int, level: Int) -> Bool
-    requires {
-        current_exp >= 0,
-        current_exp <= 1000000000,
-        level >= 1,
-        level <= 10000000,
-    }
-    ensures {
-        result == (current_exp >= level * 100),
-    }
+    requires
+{
+    current_exp >= 0,
+    current_exp <= 1000000000,
+    level >= 1,
+    level <= 10000000,
+}
+    ensures
+{
+    result == (current_exp >= level * 100),
+}
 {
     current_exp >= level * 100
 }
@@ -245,18 +255,25 @@ type PlayerStats = {
 
 // Pure integer kernel for monster damage with armor reduction.
 fn apply_monster_damage_hp(hp: Int, raw_damage: Int, armor: Int) -> Int
-    requires {
-        hp >= 0,
-        hp <= 1000000000,
-        raw_damage >= 0,
-        raw_damage <= 1000000000,
-        armor >= 0,
-        armor <= 1000000000,
-    }
-    ensures {
-        result <= hp,
-        result >= 0,
-    }
+    requires
+{
+    hp >= 0,
+    hp <= 1000000000,
+    raw_damage >= 0,
+    raw_damage <= 1000000000,
+    armor >= 0,
+    armor <= 1000000000,
+}
+    ensures
+{
+    result <= hp,
+    result >= 0,
+    (raw_damage == 0) => (result == hp),
+    (raw_damage > 0 && raw_damage > armor && hp >= raw_damage - armor) => (result == hp - (raw_damage - armor)),
+    (raw_damage > 0 && raw_damage > armor && hp < raw_damage - armor) => (result == 0),
+    (raw_damage > 0 && raw_damage <= armor && hp >= 1) => (result == hp - 1),
+    (raw_damage > 0 && raw_damage <= armor && hp < 1) => (result == 0),
+}
 {
     let eff_damage = calc_damage_reduction(armor, raw_damage);
     clamp_hp(hp, -eff_damage, hp)
@@ -276,18 +293,22 @@ fn apply_damage_to_monster(monster: Monster, raw_damage: Int, armor: Int) -> Mon
 
 // Pure integer kernel for player damage clamped to [0, max_hp].
 fn apply_player_damage_hp(hp: Int, max_hp: Int, raw_damage: Int) -> Int
-    requires {
-        hp >= 0,
-        hp <= max_hp,
-        max_hp >= 0,
-        max_hp <= 1000000000,
-        raw_damage >= 0,
-        raw_damage <= 1000000000,
-    }
-    ensures {
-        result >= 0,
-        result <= max_hp,
-    }
+    requires
+{
+    hp >= 0,
+    hp <= max_hp,
+    max_hp >= 0,
+    max_hp <= 1000000000,
+    raw_damage >= 0,
+    raw_damage <= 1000000000,
+}
+    ensures
+{
+    result >= 0,
+    result <= max_hp,
+    (hp >= raw_damage) => (result == hp - raw_damage),
+    (hp < raw_damage) => (result == 0),
+}
 {
     clamp_hp(hp, -raw_damage, max_hp)
 }
@@ -307,24 +328,28 @@ fn apply_damage_to_player(player: Player, raw_damage: Int) -> Player {
 
 // Pure integer kernel for experience gain and level-up transitions.
 fn apply_gem_pickup_stats(stats: PlayerStats, exp_gain: Int) -> PlayerStats
-    requires {
-        stats.hp >= 0,
-        stats.hp <= stats.max_hp,
-        stats.max_hp >= 0,
-        stats.max_hp <= 1000000000,
-        stats.exp >= 0,
-        stats.exp <= 1000000000,
-        stats.level >= 1,
-        stats.level <= 10000000,
-        exp_gain >= 0,
-        exp_gain <= 1000000000,
-    }
-    ensures {
-        result.exp == stats.exp + exp_gain,
-        result.level >= stats.level,
-        result.hp >= 0,
-        result.hp <= result.max_hp,
-    }
+    requires
+{
+    stats.hp >= 0,
+    stats.hp <= stats.max_hp,
+    stats.max_hp >= 0,
+    stats.max_hp <= 1000000000,
+    stats.exp >= 0,
+    stats.exp <= 1000000000,
+    stats.level >= 1,
+    stats.level <= 10000000,
+    exp_gain >= 0,
+    exp_gain <= 1000000000,
+}
+    ensures
+{
+    result.exp == stats.exp + exp_gain,
+    result.level >= stats.level,
+    result.hp >= 0,
+    result.hp <= result.max_hp,
+    (stats.exp + exp_gain >= stats.level * 100) => (result.level == stats.level + 1 && result.max_hp == stats.max_hp + 20 && result.hp == stats.max_hp + 20),
+    (stats.exp + exp_gain < stats.level * 100) => (result.level == stats.level && result.max_hp == stats.max_hp && result.hp == stats.hp),
+}
 {
     let total_exp = stats.exp + exp_gain;
     let upgraded = match total_exp <= 1000000000 {
@@ -376,13 +401,15 @@ fn apply_gem_pickup(player: Player, exp_gain: Int) -> Player {
 }
 
 fn is_hp_depleted(hp: Int) -> Bool
-    requires {
-        hp >= -1000000000,
-        hp <= 1000000000,
-    }
-    ensures {
-        result == (hp <= 0),
-    }
+    requires
+{
+    hp >= -1000000000,
+    hp <= 1000000000,
+}
+    ensures
+{
+    result == (hp <= 0),
+}
 {
     hp <= 0
 }
