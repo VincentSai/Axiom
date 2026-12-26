@@ -16,10 +16,12 @@ use std::collections::HashMap;
 
 use axiom_ast::{FunctionDecl, Module};
 pub use falsification::{
-    check_contract_strength, FalsificationReport, FalsificationStatus, SurvivingMutant,
+    check_contract_strength, check_contract_strength_with_limit, FalsificationReport,
+    FalsificationStatus, SurvivingMutant, DEFAULT_MAX_MUTANTS,
 };
 pub use obligations::{
-    verify_function_with_obligations, ObligationKind, ObligationOutcome, ObligationReport,
+    verify_function_with_obligations, verify_module_with_obligations, ObligationKind,
+    ObligationOutcome, ObligationReport,
 };
 pub use process_supervisor::{
     execute_process_until_deadline, execute_supervised_command, ProcessExecutionOutput,
@@ -33,7 +35,7 @@ pub use smtlib2::{
 };
 pub use z3_solver::{
     compute_file_sha256, find_z3_executable, get_z3_version, resolve_solver_identity, run_z3_query,
-    SealedSolverBinary, SolverIdentity, Z3Result,
+    SealedSolverBinary, SolverIdentity, Z3PersistentWorker, Z3Result,
 };
 
 /// Concrete numeric parameter assignments that demonstrate a contract violation.
