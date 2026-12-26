@@ -2,7 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axiom_parser::{load_module_with_imports, parse_file_with_imports, parse_module, LoadError};
+use axiom_parser::{
+    load_module_with_imports, load_module_with_imports_from_source, parse_file_with_imports,
+    parse_module, LoadError,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -207,4 +210,122 @@ import "c.ax";
 
     let module_only = parse_module(source).expect("parse_module should accept imports");
     assert_eq!(module_only, parsed.module);
+}
+
+#[test]
+fn path_traversal_parent_escape_is_rejected() {
+    let outer = TempDir::new("traversal_outer");
+    let _secret = outer.write("outside.ax", "type Secret = { x: Int }\n");
+    let entry = outer.write(
+        "proj/entry.ax",
+        "import \"../outside.ax\";\nfn ok() -> Int { 1 }\n",
+    );
+
+    let err = load_module_with_imports(&entry).expect_err("parent traversal must be rejected");
+    match &err {
+        LoadError::PathTraversal { path, root } => {
+            assert!(
+                path.ends_with("outside.ax"),
+                "unexpected path: {}",
+                path.display()
+            );
+            assert_eq!(root, &fs::canonicalize(entry.parent().unwrap()).unwrap());
+        }
+        other => panic!("expected LoadError::PathTraversal, got {other:?}"),
+    }
+    assert!(std::error::Error::source(&err).is_none());
+    assert!(err.to_string().contains("escapes root directory"));
+}
+
+#[test]
+fn absolute_unix_and_windows_import_paths_are_rejected() {
+    let dir = TempDir::new("abs_imports");
+    let entry_unix = dir.write("unix.ax", "import \"/etc/passwd\";\nfn ok() -> Int { 1 }\n");
+    let err_unix = load_module_with_imports(&entry_unix).expect_err("unix abs path must fail");
+    match err_unix {
+        LoadError::PathTraversal { path, .. } => {
+            assert_eq!(path, PathBuf::from("/etc/passwd"));
+        }
+        other => panic!("expected LoadError::PathTraversal, got {other:?}"),
+    }
+
+    let entry_win = dir.write(
+        "win.ax",
+        "import \"C:\\\\Windows\\\\win.ini\";\nfn ok() -> Int { 1 }\n",
+    );
+    let err_win = load_module_with_imports(&entry_win).expect_err("windows drive path must fail");
+    match err_win {
+        LoadError::PathTraversal { path, .. } => {
+            assert_eq!(path, PathBuf::from(r"C:\Windows\win.ini"));
+        }
+        other => panic!("expected LoadError::PathTraversal, got {other:?}"),
+    }
+}
+
+#[test]
+fn valid_sibling_and_subdir_imports_succeed() {
+    let dir = TempDir::new("valid_rel");
+    let _helper = dir.write("nested/helper.ax", "fn helper(x: Int) -> Int { x + 1 }\n");
+    let _sibling = dir.write("sibling.ax", "type Pair = { a: Int, b: Int }\n");
+    let entry = dir.write(
+        "main.ax",
+        "import \"sibling.ax\";\nimport \"nested/helper.ax\";\nfn run(p: Pair) -> Int { helper(p.a) }\n",
+    );
+
+    let (module, loaded) = load_module_with_imports(&entry).expect("valid imports should succeed");
+    assert_eq!(module.types.len(), 1);
+    assert_eq!(module.functions.len(), 2);
+    assert_eq!(loaded.len(), 3);
+}
+
+#[test]
+fn load_from_source_resolves_imports_and_enforces_root_boundary() {
+    let outer = TempDir::new("from_source");
+    let _outside = outer.write("outside.ax", "type Outside = { z: Int }\n");
+    let sibling = outer.write("proj/defs.ax", "type Item = { v: Int }\n");
+    let virtual_entry = outer.path.join("proj").join("unsaved.ax");
+
+    let (module, loaded) = load_module_with_imports_from_source(
+        &virtual_entry,
+        "import \"defs.ax\";\nfn get_v(i: Item) -> Int { i.v }\n",
+    )
+    .expect("in-memory loader should resolve sibling import");
+    assert_eq!(module.types.len(), 1);
+    assert_eq!(module.functions.len(), 1);
+    assert_eq!(loaded[0], fs::canonicalize(&sibling).unwrap());
+    assert_eq!(
+        loaded[1],
+        fs::canonicalize(virtual_entry.parent().unwrap())
+            .unwrap()
+            .join("unsaved.ax")
+    );
+
+    let err_escape = load_module_with_imports_from_source(
+        &virtual_entry,
+        "import \"../outside.ax\";\nfn bad() -> Int { 0 }\n",
+    )
+    .expect_err("in-memory loader must reject parent traversal");
+    assert!(matches!(err_escape, LoadError::PathTraversal { .. }));
+
+    let err_abs = load_module_with_imports_from_source(
+        &virtual_entry,
+        "import \"/etc/passwd\";\nfn bad() -> Int { 0 }\n",
+    )
+    .expect_err("in-memory loader must reject absolute import");
+    assert!(matches!(err_abs, LoadError::PathTraversal { .. }));
+
+    let existing_entry = outer.write(
+        "proj/existing.ax",
+        "import \"back.ax\";\nfn e() -> Int { 1 }\n",
+    );
+    let _back = outer.write(
+        "proj/back.ax",
+        "import \"existing.ax\";\nfn b() -> Int { 2 }\n",
+    );
+    let err_cycle = load_module_with_imports_from_source(
+        &existing_entry,
+        "import \"back.ax\";\nfn e() -> Int { 1 }\n",
+    )
+    .expect_err("in-memory loader must detect circular imports");
+    assert!(matches!(err_cycle, LoadError::CircularImport { .. }));
 }

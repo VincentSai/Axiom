@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use axiom_ast::{
     BinaryOperator, EffectDecl, EffectOp, Expr, FieldDef, FunctionDecl, FunctionParam, Literal,
@@ -21,6 +21,7 @@ pub enum LoadError {
     Io { path: PathBuf, message: String },
     Parse { path: PathBuf, error: ParseError },
     CircularImport { chain: Vec<PathBuf> },
+    PathTraversal { path: PathBuf, root: PathBuf },
 }
 
 impl fmt::Display for LoadError {
@@ -40,6 +41,14 @@ impl fmt::Display for LoadError {
                     .join(" -> ");
                 write!(formatter, "circular import detected: {rendered}")
             }
+            Self::PathTraversal { path, root } => {
+                write!(
+                    formatter,
+                    "import path `{}` escapes root directory `{}`",
+                    path.display(),
+                    root.display()
+                )
+            }
         }
     }
 }
@@ -48,7 +57,7 @@ impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Parse { error, .. } => Some(error),
-            Self::Io { .. } | Self::CircularImport { .. } => None,
+            Self::Io { .. } | Self::CircularImport { .. } | Self::PathTraversal { .. } => None,
         }
     }
 }
@@ -115,6 +124,10 @@ pub fn load_module_with_imports(entry_path: &Path) -> Result<(Module, Vec<PathBu
         path: entry_path.to_path_buf(),
         message: error.to_string(),
     })?;
+    let root_dir = canonical_entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
 
     let mut visited = HashSet::new();
     let mut in_progress = Vec::new();
@@ -127,6 +140,7 @@ pub fn load_module_with_imports(entry_path: &Path) -> Result<(Module, Vec<PathBu
 
     load_module_recursive(
         &canonical_entry,
+        &root_dir,
         &mut visited,
         &mut in_progress,
         &mut loaded_paths,
@@ -136,8 +150,80 @@ pub fn load_module_with_imports(entry_path: &Path) -> Result<(Module, Vec<PathBu
     Ok((merged, loaded_paths))
 }
 
+pub fn load_module_with_imports_from_source(
+    entry_path: &Path,
+    entry_source: &str,
+) -> Result<(Module, Vec<PathBuf>), LoadError> {
+    let canonical_entry = if entry_path.exists() {
+        fs::canonicalize(entry_path).map_err(|error| LoadError::Io {
+            path: entry_path.to_path_buf(),
+            message: error.to_string(),
+        })?
+    } else {
+        let raw_parent = entry_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_parent = fs::canonicalize(raw_parent).map_err(|error| LoadError::Io {
+            path: raw_parent.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        match entry_path.file_name() {
+            Some(name) => canon_parent.join(name),
+            None => canon_parent,
+        }
+    };
+    let root_dir = canonical_entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut visited = HashSet::new();
+    let mut in_progress = Vec::new();
+    let mut loaded_paths = Vec::new();
+    let mut merged = Module {
+        types: Vec::new(),
+        functions: Vec::new(),
+        effects: Vec::new(),
+    };
+
+    let parsed = parse_file_with_imports(entry_source).map_err(|error| LoadError::Parse {
+        path: canonical_entry.clone(),
+        error,
+    })?;
+
+    load_parsed_module_recursive(
+        &canonical_entry,
+        parsed,
+        &root_dir,
+        &mut visited,
+        &mut in_progress,
+        &mut loaded_paths,
+        &mut merged,
+    )?;
+
+    Ok((merged, loaded_paths))
+}
+
+fn is_disallowed_import_path(import_path: &str) -> bool {
+    if import_path.starts_with('/') || import_path.starts_with('\\') {
+        return true;
+    }
+    let bytes = import_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let p = Path::new(import_path);
+    if p.is_absolute() {
+        return true;
+    }
+    p.components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
 fn load_module_recursive(
     canonical_path: &Path,
+    root_dir: &Path,
     visited: &mut HashSet<PathBuf>,
     in_progress: &mut Vec<PathBuf>,
     loaded_paths: &mut Vec<PathBuf>,
@@ -153,8 +239,6 @@ fn load_module_recursive(
         return Ok(());
     }
 
-    in_progress.push(canonical_path.to_path_buf());
-
     let source = fs::read_to_string(canonical_path).map_err(|error| LoadError::Io {
         path: canonical_path.to_path_buf(),
         message: error.to_string(),
@@ -164,15 +248,50 @@ fn load_module_recursive(
         error,
     })?;
 
+    load_parsed_module_recursive(
+        canonical_path,
+        parsed,
+        root_dir,
+        visited,
+        in_progress,
+        loaded_paths,
+        merged,
+    )
+}
+
+fn load_parsed_module_recursive(
+    canonical_path: &Path,
+    parsed: ParsedFile,
+    root_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    in_progress: &mut Vec<PathBuf>,
+    loaded_paths: &mut Vec<PathBuf>,
+    merged: &mut Module,
+) -> Result<(), LoadError> {
+    in_progress.push(canonical_path.to_path_buf());
+
     let base_dir = canonical_path.parent().unwrap_or_else(|| Path::new("."));
     for import_path in parsed.imports {
+        if is_disallowed_import_path(&import_path) {
+            return Err(LoadError::PathTraversal {
+                path: PathBuf::from(&import_path),
+                root: root_dir.to_path_buf(),
+            });
+        }
         let candidate = base_dir.join(&import_path);
         let canonical_import = fs::canonicalize(&candidate).map_err(|error| LoadError::Io {
             path: candidate,
             message: error.to_string(),
         })?;
+        if !canonical_import.starts_with(root_dir) {
+            return Err(LoadError::PathTraversal {
+                path: canonical_import,
+                root: root_dir.to_path_buf(),
+            });
+        }
         load_module_recursive(
             &canonical_import,
+            root_dir,
             visited,
             in_progress,
             loaded_paths,

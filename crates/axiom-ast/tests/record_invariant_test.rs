@@ -190,8 +190,77 @@ fn does_not_rewrite_call_targets_shadowed_lets_non_fields_or_record_keys() {
     assert_eq!(
         expanded[4],
         Expr::RecordUpdate {
-            base: Box::new(Expr::Ident("self".into())),
+            base: Box::new(Expr::Ident("a".into())),
             updates: vec![("balance".into(), acc_balance)],
+        }
+    );
+}
+
+#[test]
+fn rewrites_bare_self_but_not_shadowed_self() {
+    let module = account_module(vec![
+        // is_valid(self) -> is_valid(acc)
+        Expr::Call {
+            callee: Box::new(Expr::Ident("is_valid".into())),
+            args: vec![Expr::Ident("self".into())],
+        },
+        // { let self = self; self } -> { let self = acc; self }
+        Expr::Block {
+            statements: vec![Expr::Let {
+                name: "self".into(),
+                value: Box::new(Expr::Ident("self".into())),
+            }],
+            tail: Some(Box::new(Expr::Ident("self".into()))),
+        },
+        // match self { self => self, _ => self } -> match acc { self => self, _ => acc }
+        Expr::Match {
+            target: Box::new(Expr::Ident("self".into())),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Ident("self".into()),
+                    body: Expr::Ident("self".into()),
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: Expr::Ident("self".into()),
+                },
+            ],
+        },
+    ]);
+
+    let expanded = module.expand_record_invariants_for_var("acc", &Type::Custom("Account".into()));
+
+    assert_eq!(
+        expanded[0],
+        Expr::Call {
+            callee: Box::new(Expr::Ident("is_valid".into())),
+            args: vec![Expr::Ident("acc".into())],
+        }
+    );
+    assert_eq!(
+        expanded[1],
+        Expr::Block {
+            statements: vec![Expr::Let {
+                name: "self".into(),
+                value: Box::new(Expr::Ident("acc".into())),
+            }],
+            tail: Some(Box::new(Expr::Ident("self".into()))),
+        }
+    );
+    assert_eq!(
+        expanded[2],
+        Expr::Match {
+            target: Box::new(Expr::Ident("acc".into())),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Ident("self".into()),
+                    body: Expr::Ident("self".into()),
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    body: Expr::Ident("acc".into()),
+                },
+            ],
         }
     );
 }

@@ -328,7 +328,9 @@ fn rewrite_invariant_expr(
     match expr {
         Expr::Literal(_) | Expr::Hole(_) | Expr::Raw(_) => expr.clone(),
         Expr::Ident(name) => {
-            if !shadowed.contains(name.as_str()) && field_names.contains(name.as_str()) {
+            if name == "self" && !shadowed.contains("self") {
+                target_expr.clone()
+            } else if !shadowed.contains(name.as_str()) && field_names.contains(name.as_str()) {
                 Expr::FieldAccess {
                     target: Box::new(target_expr.clone()),
                     field: name.clone(),

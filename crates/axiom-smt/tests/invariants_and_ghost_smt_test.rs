@@ -675,3 +675,123 @@ fn record_let_shadowing_swap_avoids_symbol_collision_and_field_capture() {
         );
     }
 }
+
+#[test]
+fn bare_self_in_record_invariant_calls_ghost_predicate() {
+    let source = r#"
+        ghost fn is_valid(a: Account) -> Bool {
+            a.balance >= 0.0d
+        }
+
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            is_valid(self),
+        }
+
+        fn make_valid(id: Int) -> Account
+            ensures { result.id == id }
+        {
+            Account { id: id, balance: 10.0d }
+        }
+
+        fn make_invalid(id: Int) -> Account
+            ensures { result.id == id }
+        {
+            Account { id: id, balance: -5.0d }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let valid_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "make_valid")
+        .unwrap();
+    let invalid_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "make_invalid")
+        .unwrap();
+
+    if find_z3_executable().is_some() {
+        let (valid_res, valid_obs) = verify_function_with_obligations(valid_fn, &module);
+        assert!(
+            matches!(valid_res, SmtResult::Proved { .. }),
+            "expected make_valid to be Proved, got: {valid_res:?} (obs: {valid_obs:?})"
+        );
+        assert!(
+            valid_obs
+                .iter()
+                .all(|ob| ob.outcome == ObligationOutcome::Proved),
+            "expected all obligations for make_valid to be Proved: {valid_obs:?}"
+        );
+
+        let (invalid_res, invalid_obs) = verify_function_with_obligations(invalid_fn, &module);
+        assert!(
+            matches!(invalid_res, SmtResult::CounterExample(_)),
+            "expected make_invalid to produce CounterExample, got: {invalid_res:?}"
+        );
+        let inv_ob = invalid_obs
+            .iter()
+            .find(|ob| ob.kind == ObligationKind::TypeInvariant("Account".into()))
+            .expect("expected TypeInvariant(Account) obligation");
+        assert!(
+            matches!(inv_ob.outcome, ObligationOutcome::Failed { .. }),
+            "expected TypeInvariant(Account) to fail on make_invalid, got: {inv_ob:?}"
+        );
+    }
+}
+
+#[test]
+fn local_record_init_and_update_check_invariant_div_by_zero() {
+    let source = r#"
+        type Rec = {
+            d: Int,
+        } invariant {
+            100 / d > 0,
+        }
+
+        fn bad_local_init() -> Int
+            ensures { result == 1 }
+        {
+            let r = Rec { d: 0 };
+            1
+        }
+
+        fn bad_local_update() -> Int
+            ensures { result == 1 }
+        {
+            let base = Rec { d: 1 };
+            let r = { ...base, d: 0 };
+            1
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    for name in ["bad_local_init", "bad_local_update"] {
+        let func = module
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function `{name}`"));
+        let (res, obs) = verify_function_with_obligations(func, &module);
+        let has_div_ob = obs.iter().any(|ob| ob.kind == ObligationKind::DivByZero);
+        assert!(
+            has_div_ob,
+            "expected DivByZero obligation for `{name}`, got: {obs:?}"
+        );
+        if find_z3_executable().is_some() {
+            assert!(
+                matches!(res, SmtResult::CounterExample(_)),
+                "expected `{name}` to fail with CounterExample, got: {res:?}"
+            );
+            assert!(
+                obs.iter().any(|ob| ob.kind == ObligationKind::DivByZero
+                    && matches!(ob.outcome, ObligationOutcome::Failed { .. })),
+                "expected a failing DivByZero obligation for `{name}`, got: {obs:?}"
+            );
+        }
+    }
+}

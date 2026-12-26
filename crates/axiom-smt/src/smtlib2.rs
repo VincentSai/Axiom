@@ -1139,9 +1139,10 @@ pub fn generate_structured_smtlib2_with_module(
         0,
     )?;
     for (_, inv) in &param_invariants {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
         let mut inv_subs = HashMap::new();
         collect_safety_obligations_recursive(
-            inv,
+            &inlined_inv,
             &var_types,
             &mut inv_subs,
             &[],
@@ -1175,9 +1176,10 @@ pub fn generate_structured_smtlib2_with_module(
         )?;
     }
     for (_, inv) in &return_invariants {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
         let mut inv_subs = HashMap::new();
         collect_safety_obligations_recursive(
-            inv,
+            &inlined_inv,
             &var_types,
             &mut inv_subs,
             &[],
@@ -2604,6 +2606,19 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                 if let Some((_, f_expr)) = fields.iter().find(|(k, _)| k == field) {
                     return Ok(f_expr.clone());
                 }
+            }
+            if let Expr::RecordUpdate { base, updates } = &inlined_target {
+                if let Some((_, f_expr)) = updates.iter().rev().find(|(k, _)| k == field) {
+                    return Ok(f_expr.clone());
+                }
+                return inline_calls(
+                    &Expr::FieldAccess {
+                        target: base.clone(),
+                        field: field.clone(),
+                    },
+                    ctx,
+                    depth + 1,
+                );
             }
             Ok(Expr::FieldAccess {
                 target: Box::new(inlined_target),
@@ -4648,8 +4663,9 @@ fn collect_safety_obligations_recursive(
                             for (rec_name, inv_expr) in
                                 module.expand_record_invariants_for_expr(&arg_expanded, &param.ty)
                             {
+                                let inlined_inv = inline_calls(&inv_expr, ctx, depth + 1)?;
                                 collect_safety_obligations_recursive(
-                                    &inv_expr,
+                                    &inlined_inv,
                                     var_types,
                                     subs,
                                     path_conditions,
@@ -4657,7 +4673,6 @@ fn collect_safety_obligations_recursive(
                                     ctx,
                                     depth + 1,
                                 )?;
-                                let inlined_inv = inline_calls(&inv_expr, ctx, depth + 1)?;
                                 let inv_smt = expr_to_smt(&inlined_inv, var_types, ctx)?;
                                 emit_safety_obligation(
                                     inv_smt.clone(),
@@ -4757,6 +4772,15 @@ fn collect_safety_obligations_recursive(
                 );
                 for (rec_name, inv_expr) in invs {
                     let inlined_inv = inline_calls(&inv_expr, ctx, depth + 1)?;
+                    collect_safety_obligations_recursive(
+                        &inlined_inv,
+                        var_types,
+                        subs,
+                        path_conditions,
+                        obligations,
+                        ctx,
+                        depth + 1,
+                    )?;
                     let inv_smt = expr_to_smt(&inlined_inv, var_types, ctx)?;
                     emit_safety_obligation(
                         inv_smt,
@@ -4802,6 +4826,15 @@ fn collect_safety_obligations_recursive(
                     );
                     for (rec_name, inv_expr) in invs {
                         let inlined_inv = inline_calls(&inv_expr, ctx, depth + 1)?;
+                        collect_safety_obligations_recursive(
+                            &inlined_inv,
+                            var_types,
+                            subs,
+                            path_conditions,
+                            obligations,
+                            ctx,
+                            depth + 1,
+                        )?;
                         let inv_smt = expr_to_smt(&inlined_inv, var_types, ctx)?;
                         emit_safety_obligation(
                             inv_smt,

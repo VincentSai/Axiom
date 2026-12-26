@@ -817,6 +817,14 @@ impl ActiveZ3Process {
         })
     }
 
+    fn drain_stderr(&self) -> String {
+        if let Ok(mut guard) = self.stderr_buf.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            String::new()
+        }
+    }
+
     fn shutdown_with_exit_detail(mut self) -> String {
         self.stdin.take();
         let mut exit_detail = String::new();
@@ -975,6 +983,7 @@ impl Z3PersistentWorker {
 
         let write_res = (|| {
             let proc = self.active.as_mut().expect("active worker present");
+            let _ = proc.drain_stderr();
             let stdin = proc
                 .stdin
                 .as_mut()
@@ -990,28 +999,49 @@ impl Z3PersistentWorker {
             return Err(self.kill_active_with_context(err));
         }
 
-        let sat_lines = {
+        let (sat_lines, sat_stderr) = {
             let proc = self.active.as_ref().expect("active worker present");
-            read_lines_until_sentinel(&proc.stdout_rx, SAT_SENTINEL, deadline)
+            let lines = read_lines_until_sentinel(&proc.stdout_rx, SAT_SENTINEL, deadline);
+            let stderr = proc.drain_stderr();
+            (lines, stderr)
         };
         let sat_lines = match sat_lines {
             Ok(lines) => lines,
             Err(err) => return Err(self.kill_active_with_context(err)),
         };
+        if sat_stderr.to_ascii_lowercase().contains("error") {
+            return Err(
+                self.kill_active_with_context(format!("z3 stderr error: {}", sat_stderr.trim()))
+            );
+        }
 
         let sat_output = sat_lines.join("");
         let trimmed = sat_output.trim();
-        if trimmed.contains("(error ") || trimmed.starts_with("(error") {
-            return Err(self.kill_active_with_context(format!("z3 error: {trimmed}")));
+        let mut status_token: Option<&str> = None;
+        for line in &sat_lines {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            if l.contains("(error ") || l.starts_with("(error") {
+                return Err(self.kill_active_with_context(format!("z3 error: {trimmed}")));
+            }
+            if l.starts_with("(warning") {
+                continue;
+            }
+            if status_token.is_none() {
+                status_token = Some(l);
+            }
         }
 
-        if trimmed.starts_with("unsat") {
+        let status = status_token.unwrap_or(trimmed);
+        if status.starts_with("unsat") {
             return Ok(Z3Result::Unsat);
         }
-        if trimmed.starts_with("unknown") || trimmed.starts_with("timeout") {
+        if status.starts_with("unknown") || status.starts_with("timeout") {
             return Ok(Z3Result::Unknown(trimmed.to_string()));
         }
-        if trimmed.starts_with("sat") {
+        if status.starts_with("sat") {
             let model_payload = format!("(get-model)\n(echo \"{MODEL_SENTINEL}\")\n");
             let model_write_res = (|| {
                 let proc = self.active.as_mut().expect("active worker present");
@@ -1030,16 +1060,24 @@ impl Z3PersistentWorker {
                 return Err(self.kill_active_with_context(err));
             }
 
-            let model_lines = {
+            let (model_lines, model_stderr) = {
                 let proc = self.active.as_ref().expect("active worker present");
-                read_lines_until_sentinel(&proc.stdout_rx, MODEL_SENTINEL, deadline)
+                let lines = read_lines_until_sentinel(&proc.stdout_rx, MODEL_SENTINEL, deadline);
+                let stderr = proc.drain_stderr();
+                (lines, stderr)
             };
             let model_lines = match model_lines {
                 Ok(lines) => lines,
                 Err(err) => return Err(self.kill_active_with_context(err)),
             };
+            if model_stderr.to_ascii_lowercase().contains("error") {
+                return Err(self.kill_active_with_context(format!(
+                    "z3 stderr error: {}",
+                    model_stderr.trim()
+                )));
+            }
             let model_output = model_lines.join("");
-            if model_output.contains("(error ") {
+            if model_output.contains("(error ") || model_output.trim_start().starts_with("(error") {
                 return Err(self
                     .kill_active_with_context(format!("z3 model error: {}", model_output.trim())));
             }
@@ -1370,6 +1408,102 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_persistent_worker_stderr_error_fails_closed_even_with_unsat() {
+        let temp_dir = std::env::temp_dir();
+        let unique = format!(
+            "axiom_mock_stderr_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        #[cfg(windows)]
+        let script_path = temp_dir.join(format!("{unique}.cmd"));
+        #[cfg(not(windows))]
+        let script_path = temp_dir.join(format!("{unique}.sh"));
+
+        #[cfg(windows)]
+        std::fs::write(
+            &script_path,
+            "@powershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { if ($l -like '*__AXIOM_SAT_END__*') { [Console]::Error.WriteLine('error: solver internal failure'); [Console]::Error.Flush(); Start-Sleep -Milliseconds 50; [Console]::Out.WriteLine('unsat'); [Console]::Out.WriteLine('__AXIOM_SAT_END__'); [Console]::Out.Flush() } }\"\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &script_path,
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *__AXIOM_SAT_END__*)\n      echo 'error: solver internal failure' >&2\n      sleep 0.05\n      echo 'unsat'\n      echo '__AXIOM_SAT_END__'\n      ;;\n  esac\ndone\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        let mut worker =
+            Z3PersistentWorker::spawn(&script_path, 5000).expect("spawn mock stderr worker");
+        let res = worker.run_query("(check-sat)");
+        drop(worker);
+        let _ = std::fs::remove_file(&script_path);
+
+        assert!(
+            res.is_err(),
+            "stderr containing error must fail closed even when stdout says unsat, got: {res:?}"
+        );
+        let err = res.unwrap_err();
+        assert!(
+            err.contains("z3 stderr error"),
+            "expected stderr error message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_persistent_worker_skips_warning_lines_before_unsat() {
+        let temp_dir = std::env::temp_dir();
+        let unique = format!(
+            "axiom_mock_warn_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        #[cfg(windows)]
+        let script_path = temp_dir.join(format!("{unique}.cmd"));
+        #[cfg(not(windows))]
+        let script_path = temp_dir.join(format!("{unique}.sh"));
+
+        #[cfg(windows)]
+        std::fs::write(
+            &script_path,
+            "@powershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { if ($l -like '*__AXIOM_SAT_END__*') { [Console]::Out.WriteLine('(warning \"deprecated option\")'); [Console]::Out.WriteLine(''); [Console]::Out.WriteLine('unsat'); [Console]::Out.WriteLine('__AXIOM_SAT_END__'); [Console]::Out.Flush() } }\"\r\n",
+        )
+        .unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &script_path,
+                "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *__AXIOM_SAT_END__*)\n      printf '(warning \"deprecated option\")\\n\\nunsat\\n__AXIOM_SAT_END__\\n'\n      ;;\n  esac\ndone\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
+
+        let mut worker =
+            Z3PersistentWorker::spawn(&script_path, 5000).expect("spawn mock warning worker");
+        let res = worker.run_query("(check-sat)");
+        drop(worker);
+        let _ = std::fs::remove_file(&script_path);
+
+        assert_eq!(res, Ok(Z3Result::Unsat));
     }
 
     #[test]
