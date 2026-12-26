@@ -13,7 +13,7 @@ pub use axiom_smt::{
     SurvivingMutant,
 };
 use serde::{Deserialize, Serialize};
-use typecheck::check_module_types;
+use typecheck::{check_function_types_with_ctx, validate_module_declarations_and_invariants};
 
 /// Stable machine-readable outcomes produced by the diagnostics pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,197 +185,225 @@ pub fn diagnose_module_with_options(
         return vec![effect_report(error)];
     }
 
-    let holes = extract_holes(module);
-    if !holes.is_empty() {
-        return holes
-            .into_iter()
-            .map(|hole| DiagnosticReport {
-                status: DiagnosticStatus::UnresolvedHole,
-                function_name: Some(hole.target_function),
-                hole_id: Some(hole.hole_id.clone()),
+    let ctx = match validate_module_declarations_and_invariants(module) {
+        Ok(ctx) => ctx,
+        Err(type_err) => {
+            return vec![DiagnosticReport {
+                status: DiagnosticStatus::TypeError,
+                function_name: Some(type_err.function_name),
+                hole_id: None,
                 violated_clause: None,
                 counter_example: None,
-                diagnosis: format!("Implementation hole `?{}` is unresolved.", hole.hole_id),
-                suggested_action: format!(
-                    "Fill `?{}` with an implementation satisfying the function contracts.",
-                    hole.hole_id
-                ),
+                diagnosis: type_err.message,
+                suggested_action:
+                    "Ensure module declarations and record invariants are valid and well-typed."
+                        .into(),
                 has_contracts: false,
                 ..Default::default()
-            })
-            .collect();
+            }];
+        }
+    };
+
+    let mut holes_by_fn: HashMap<String, Vec<_>> = HashMap::new();
+    for hole in extract_holes(module) {
+        holes_by_fn
+            .entry(hole.target_function.clone())
+            .or_default()
+            .push(hole);
     }
 
-    if let Err(type_err) = check_module_types(module) {
-        return vec![DiagnosticReport {
-            status: DiagnosticStatus::TypeError,
-            function_name: Some(type_err.function_name),
-            hole_id: None,
-            violated_clause: None,
-            counter_example: None,
-            diagnosis: type_err.message,
-            suggested_action:
-                "Ensure the function return expression matches its declared type signature.".into(),
-            has_contracts: false,
-            ..Default::default()
-        }];
-    }
+    let mut reports = Vec::new();
+    for function in &module.functions {
+        if let Some(fn_holes) = holes_by_fn.remove(&function.name) {
+            for hole in fn_holes {
+                reports.push(DiagnosticReport {
+                    status: DiagnosticStatus::UnresolvedHole,
+                    function_name: Some(hole.target_function),
+                    hole_id: Some(hole.hole_id.clone()),
+                    violated_clause: None,
+                    counter_example: None,
+                    diagnosis: format!("Implementation hole `?{}` is unresolved.", hole.hole_id),
+                    suggested_action: format!(
+                        "Fill `?{}` with an implementation satisfying the function contracts.",
+                        hole.hole_id
+                    ),
+                    has_contracts: false,
+                    ..Default::default()
+                });
+            }
+            continue;
+        }
 
-    let reports = module
-        .functions
-        .iter()
-        .map(|function| {
-            let has_return_invariant = !module
-                .expand_record_invariants_for_var("result", &function.return_type)
-                .is_empty();
-            let is_uncontracted_ghost =
-                function.is_ghost && function.ensures.is_empty() && !has_return_invariant;
-            let has_contracts = !is_uncontracted_ghost
-                && (!function.requires.is_empty()
-                    || !function.ensures.is_empty()
-                    || has_return_invariant);
-            let (smt_result, obligations) = verify_function_with_obligations(function, module);
-            let falsification = if check_contract_strength_flag
-                && has_contracts
-                && matches!(smt_result, SmtResult::Proved { .. } | SmtResult::Sampled { .. })
-            {
-                Some(check_contract_strength(function, module))
-            } else {
-                None
-            };
-            match smt_result {
-                SmtResult::Proved {
-                    solver,
-                    solver_path,
-                    solver_sha256,
-                    version,
-                    obligations_checked,
-                } => DiagnosticReport {
-                    status: DiagnosticStatus::Proved,
+        if let Err(type_err) = check_function_types_with_ctx(function, &ctx) {
+            reports.push(DiagnosticReport {
+                status: DiagnosticStatus::TypeError,
+                function_name: Some(type_err.function_name),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: type_err.message,
+                suggested_action:
+                    "Ensure the function return expression matches its declared type signature."
+                        .into(),
+                has_contracts: false,
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let has_return_invariant = !module
+            .expand_record_invariants_for_var("result", &function.return_type)
+            .is_empty();
+        let is_uncontracted_ghost =
+            function.is_ghost && function.ensures.is_empty() && !has_return_invariant;
+        let has_contracts = !is_uncontracted_ghost
+            && (!function.requires.is_empty()
+                || !function.ensures.is_empty()
+                || has_return_invariant);
+        let (smt_result, obligations) = verify_function_with_obligations(function, module);
+        let falsification = if check_contract_strength_flag
+            && has_contracts
+            && matches!(
+                smt_result,
+                SmtResult::Proved { .. } | SmtResult::Sampled { .. }
+            ) {
+            Some(check_contract_strength(function, module))
+        } else {
+            None
+        };
+        let report = match smt_result {
+            SmtResult::Proved {
+                solver,
+                solver_path,
+                solver_sha256,
+                version,
+                obligations_checked,
+            } => DiagnosticReport {
+                status: DiagnosticStatus::Proved,
+                function_name: Some(function.name.clone()),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: format!(
+                    "Function `{}` formally proved by {} (version {}). Obligations checked: {}.",
+                    function.name, solver, version, obligations_checked
+                ),
+                suggested_action: "No action required.".into(),
+                has_contracts,
+                obligations_checked,
+                solver_version: Some(version),
+                solver_path,
+                solver_sha256,
+                obligations,
+                falsification,
+            },
+            SmtResult::VacuousContract { reason } => DiagnosticReport {
+                status: DiagnosticStatus::VacuousContract,
+                function_name: Some(function.name.clone()),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: reason,
+                suggested_action: "Correct or relax the preconditions so that they are mathematically satisfiable.".into(),
+                has_contracts,
+                obligations_checked: 0,
+                solver_version: None,
+                solver_path: None,
+                solver_sha256: None,
+                obligations,
+                falsification,
+            },
+            SmtResult::Sampled { points_checked } => DiagnosticReport {
+                status: DiagnosticStatus::Sampled,
+                function_name: Some(function.name.clone()),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: format!(
+                    "Function `{}` passed discrete grid test across {} points (heuristic test, not a mathematical proof).",
+                    function.name, points_checked
+                ),
+                suggested_action: "Install Microsoft Z3 for full first-order SMT theorem proving.".into(),
+                has_contracts,
+                obligations_checked: points_checked,
+                solver_version: None,
+                solver_path: None,
+                solver_sha256: None,
+                obligations,
+                falsification,
+            },
+            SmtResult::CounterExample(counter_example) => {
+                let violated_clause = obligations
+                    .iter()
+                    .find(|ob| matches!(ob.outcome, ObligationOutcome::Failed { .. }))
+                    .and_then(|ob| match &ob.kind {
+                        ObligationKind::EnsuresClause(idx) => function
+                            .ensures
+                            .get(*idx)
+                            .map(|clause| format!("ensures: {}", format_expr(clause))),
+                        _ => Some(ob.description.clone()),
+                    })
+                    .or_else(|| {
+                        function
+                            .ensures
+                            .first()
+                            .map(|clause| format!("ensures: {}", format_expr(clause)))
+                    });
+                DiagnosticReport {
+                    status: DiagnosticStatus::ContractViolation,
                     function_name: Some(function.name.clone()),
                     hole_id: None,
-                    violated_clause: None,
-                    counter_example: None,
+                    violated_clause,
+                    counter_example: Some(counter_example),
                     diagnosis: format!(
-                        "Function `{}` formally proved by {} (version {}). Obligations checked: {}.",
-                        function.name, solver, version, obligations_checked
-                    ),
-                    suggested_action: "No action required.".into(),
-                    has_contracts,
-                    obligations_checked,
-                    solver_version: Some(version),
-                    solver_path,
-                    solver_sha256,
-                    obligations,
-                    falsification,
-                },
-                SmtResult::VacuousContract { reason } => DiagnosticReport {
-                    status: DiagnosticStatus::VacuousContract,
-                    function_name: Some(function.name.clone()),
-                    hole_id: None,
-                    violated_clause: None,
-                    counter_example: None,
-                    diagnosis: reason,
-                    suggested_action: "Correct or relax the preconditions so that they are mathematically satisfiable.".into(),
-                    has_contracts,
-                    obligations_checked: 0,
-                    solver_version: None,
-                    solver_path: None,
-                    solver_sha256: None,
-                    obligations,
-                    falsification,
-                },
-                SmtResult::Sampled { points_checked } => DiagnosticReport {
-                    status: DiagnosticStatus::Sampled,
-                    function_name: Some(function.name.clone()),
-                    hole_id: None,
-                    violated_clause: None,
-                    counter_example: None,
-                    diagnosis: format!(
-                        "Function `{}` passed discrete grid test across {} points (heuristic test, not a mathematical proof).",
-                        function.name, points_checked
-                    ),
-                    suggested_action: "Install Microsoft Z3 for full first-order SMT theorem proving.".into(),
-                    has_contracts,
-                    obligations_checked: points_checked,
-                    solver_version: None,
-                    solver_path: None,
-                    solver_sha256: None,
-                    obligations,
-                    falsification,
-                },
-                SmtResult::CounterExample(counter_example) => {
-                    let violated_clause = obligations
-                        .iter()
-                        .find(|ob| matches!(ob.outcome, ObligationOutcome::Failed { .. }))
-                        .and_then(|ob| match &ob.kind {
-                            ObligationKind::EnsuresClause(idx) => function
-                                .ensures
-                                .get(*idx)
-                                .map(|clause| format!("ensures: {}", format_expr(clause))),
-                            _ => Some(ob.description.clone()),
-                        })
-                        .or_else(|| {
-                            function
-                                .ensures
-                                .first()
-                                .map(|clause| format!("ensures: {}", format_expr(clause)))
-                        });
-                    DiagnosticReport {
-                        status: DiagnosticStatus::ContractViolation,
-                        function_name: Some(function.name.clone()),
-                        hole_id: None,
-                        violated_clause,
-                        counter_example: Some(counter_example),
-                        diagnosis: format!(
-                            "Function `{}` violates a postcondition for the reported input.",
-                            function.name
-                        ),
-                        suggested_action:
-                            "Adjust the implementation or strengthen its preconditions, then verify again."
-                                .into(),
-                        has_contracts,
-                        obligations,
-                        falsification,
-                        ..Default::default()
-                    }
-                }
-                SmtResult::Skipped(reason) => DiagnosticReport {
-                    status: DiagnosticStatus::Skipped,
-                    function_name: Some(function.name.clone()),
-                    hole_id: None,
-                    violated_clause: None,
-                    counter_example: None,
-                    diagnosis: format!(
-                        "Function `{}` SMT verification was skipped: {reason}.",
+                        "Function `{}` violates a postcondition for the reported input.",
                         function.name
                     ),
                     suggested_action:
-                        "Add supported contracts if formal postcondition verification is required.".into(),
+                        "Adjust the implementation or strengthen its preconditions, then verify again."
+                            .into(),
                     has_contracts,
                     obligations,
                     falsification,
                     ..Default::default()
-                },
-                SmtResult::Unknown(reason) => DiagnosticReport {
-                    status: DiagnosticStatus::Unknown,
-                    function_name: Some(function.name.clone()),
-                    hole_id: None,
-                    violated_clause: None,
-                    counter_example: None,
-                    diagnosis: format!(
-                        "Function `{}` SMT solver returned unknown: {reason}.",
-                        function.name
-                    ),
-                    suggested_action: "Check solver timeouts or simplify non-linear constraints.".into(),
-                    has_contracts,
-                    obligations,
-                    falsification,
-                    ..Default::default()
-                },
+                }
             }
-        })
-        .collect::<Vec<_>>();
+            SmtResult::Skipped(reason) => DiagnosticReport {
+                status: DiagnosticStatus::Skipped,
+                function_name: Some(function.name.clone()),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: format!(
+                    "Function `{}` SMT verification was skipped: {reason}.",
+                    function.name
+                ),
+                suggested_action:
+                    "Add supported contracts if formal postcondition verification is required.".into(),
+                has_contracts,
+                obligations,
+                falsification,
+                ..Default::default()
+            },
+            SmtResult::Unknown(reason) => DiagnosticReport {
+                status: DiagnosticStatus::Unknown,
+                function_name: Some(function.name.clone()),
+                hole_id: None,
+                violated_clause: None,
+                counter_example: None,
+                diagnosis: format!(
+                    "Function `{}` SMT solver returned unknown: {reason}.",
+                    function.name
+                ),
+                suggested_action: "Check solver timeouts or simplify non-linear constraints.".into(),
+                has_contracts,
+                obligations,
+                falsification,
+                ..Default::default()
+            },
+        };
+        reports.push(report);
+    }
 
     if reports.is_empty() {
         vec![DiagnosticReport {

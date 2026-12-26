@@ -191,14 +191,16 @@ fn int_literal_returned_for_decimal_produces_type_error_diagnostic() {
         }
     "#;
     let reports = diagnose_source(src);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].status, DiagnosticStatus::TypeError);
-    assert_eq!(reports[0].function_name.as_deref(), Some("helper"));
+    let helper_report = reports
+        .iter()
+        .find(|r| r.function_name.as_deref() == Some("helper"))
+        .expect("expected diagnostic report for helper");
+    assert_eq!(helper_report.status, DiagnosticStatus::TypeError);
     assert!(
-        reports[0]
+        helper_report
             .diagnosis
             .contains("declared return type `Decimal`, but body evaluates to `Int`"),
         "Expected return type mismatch diagnostic, got: {}",
-        reports[0].diagnosis
+        helper_report.diagnosis
     );
 }

@@ -15,6 +15,7 @@ pub struct TypeError {
 #[derive(Debug, Clone, Default)]
 pub struct ModuleContext {
     pub records: HashMap<String, HashMap<String, Type>>,
+    pub records_with_invariants: HashSet<String>,
     pub enums: HashMap<String, HashMap<String, Vec<Type>>>,
     pub functions: HashMap<String, (Vec<Type>, Type)>,
     pub ghost_functions: HashSet<String>,
@@ -24,14 +25,22 @@ pub struct ModuleContext {
 impl ModuleContext {
     pub fn from_module(module: &Module) -> Self {
         let mut ctx = ModuleContext::default();
+        let mut inv_records = HashSet::new();
         for ty_def in &module.types {
             match ty_def {
-                TypeDef::Record { name, fields, .. } => {
+                TypeDef::Record {
+                    name,
+                    fields,
+                    invariants,
+                } => {
                     let mut field_map = HashMap::new();
                     for f in fields {
                         field_map.insert(f.name.clone(), f.ty.clone());
                     }
                     ctx.records.insert(name.clone(), field_map);
+                    if !invariants.is_empty() {
+                        inv_records.insert(name.clone());
+                    }
                 }
                 TypeDef::Enum { name, variants } => {
                     let mut var_map = HashMap::new();
@@ -43,6 +52,26 @@ impl ModuleContext {
                 }
             }
         }
+        // Propagate invariant presence transitively to enclosing records (cycle-safe fixed point).
+        loop {
+            let mut changed = false;
+            for (rec_name, fields) in &ctx.records {
+                if inv_records.contains(rec_name) {
+                    continue;
+                }
+                if fields
+                    .values()
+                    .any(|fty| matches!(fty, Type::Custom(inner) if inv_records.contains(inner)))
+                {
+                    inv_records.insert(rec_name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ctx.records_with_invariants = inv_records;
         for eff in &module.effects {
             let mut op_map = HashMap::new();
             for op in &eff.operations {
@@ -60,6 +89,15 @@ impl ModuleContext {
             }
         }
         ctx
+    }
+
+    pub fn type_has_invariants(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Custom(name) if self.records_with_invariants.contains(name))
+    }
+
+    pub fn function_has_invariants(&self, func: &FunctionDecl) -> bool {
+        self.type_has_invariants(&func.return_type)
+            || func.params.iter().any(|p| self.type_has_invariants(&p.ty))
     }
 }
 
@@ -166,7 +204,9 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
     Ok(())
 }
 
-pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
+pub fn validate_module_declarations_and_invariants(
+    module: &Module,
+) -> Result<ModuleContext, TypeError> {
     validate_module_declarations(module)?;
     let ctx = ModuleContext::from_module(module);
     for ty_def in &module.types {
@@ -212,6 +252,11 @@ pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
             }
         }
     }
+    Ok(ctx)
+}
+
+pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
+    let ctx = validate_module_declarations_and_invariants(module)?;
     for func in &module.functions {
         check_function_types_with_ctx(func, &ctx)?;
     }
@@ -233,13 +278,22 @@ pub fn check_function_types_with_ctx(
         &format!("function `{}`", func.name),
     )?;
 
-    if func.has_contracts() && func.contains_raw() {
-        return Err(TypeError {
-            function_name: func.name.clone(),
-            message: format!(
+    let has_invariants = ctx.function_has_invariants(func);
+    if (func.has_contracts() || has_invariants) && func.contains_raw() {
+        let message = if func.has_contracts() {
+            format!(
                 "Expr::Raw is forbidden in contracted functions to ensure formal verification integrity: `{}`",
                 func.name
-            ),
+            )
+        } else {
+            format!(
+                "Expr::Raw is forbidden in invariant-bearing functions to ensure formal verification integrity: `{}`",
+                func.name
+            )
+        };
+        return Err(TypeError {
+            function_name: func.name.clone(),
+            message,
         });
     }
 
@@ -369,11 +423,12 @@ fn infer_expr_type_with_mode(
             Ok(ty)
         }
         Expr::Block { statements, tail } => {
+            let mut block_env = env.clone();
             for s in statements {
-                infer_expr_type_with_mode(s, env, ctx, allow_ghost)?;
+                infer_expr_type_with_mode(s, &mut block_env, ctx, allow_ghost)?;
             }
             if let Some(t) = tail {
-                infer_expr_type_with_mode(t, env, ctx, allow_ghost)
+                infer_expr_type_with_mode(t, &mut block_env, ctx, allow_ghost)
             } else {
                 Ok(Type::Unit)
             }
@@ -470,6 +525,15 @@ fn infer_expr_type_with_mode(
                 return Err(format!(
                     "cannot operate between incompatible types `{:?}` and `{:?}`: Decimal (fixed-point) cannot be mixed with Float (IEEE-754)",
                     l, r
+                ));
+            }
+
+            // Strict Decimal/Int discipline: only Multiply and Divide are allowed
+            if ((l == Type::Decimal && r == Type::Int) || (l == Type::Int && r == Type::Decimal))
+                && !matches!(op, BinaryOperator::Multiply | BinaryOperator::Divide)
+            {
+                return Err(format!(
+                    "cannot apply `{op:?}` between `{l:?}` and `{r:?}`: Decimal and Int may only be mixed with Multiply or Divide"
                 ));
             }
 
@@ -577,24 +641,47 @@ fn infer_expr_type_with_mode(
             Ok(first_ty.unwrap_or(Type::Unit))
         }
         Expr::RecordInit { ty_name, fields } => {
-            for (_, expr) in fields {
-                infer_expr_type_with_mode(expr, env, ctx, allow_ghost)?;
+            let mut seen_fields = HashSet::new();
+            let mut inferred_fields = Vec::with_capacity(fields.len());
+            for (fname, fexpr) in fields {
+                if !seen_fields.insert(fname.as_str()) {
+                    return Err(match ty_name {
+                        Some(name) => {
+                            format!("duplicate field `{fname}` in record `{name}` initializer")
+                        }
+                        None => format!("duplicate field `{fname}` in record initializer"),
+                    });
+                }
+                let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
+                inferred_fields.push((fname, fty));
             }
             if let Some(ref name) = ty_name {
-                if let Some(expected_fields) = ctx.records.get(name) {
-                    for (fname, fexpr) in fields {
-                        let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
-                        if let Some(expected_ty) = expected_fields.get(fname) {
-                            if !is_type_compatible(expected_ty, &fty) {
-                                return Err(format!(
-                                    "field `{}` of `{}` expects `{:?}`, got `{:?}`",
-                                    fname, name, expected_ty, fty
-                                ));
-                            }
-                        } else {
-                            return Err(format!("record type `{}` has no field `{}`", name, fname));
+                let Some(expected_fields) = ctx.records.get(name) else {
+                    return Err(format!("unknown record type `{name}`"));
+                };
+                for (fname, fty) in inferred_fields {
+                    if let Some(expected_ty) = expected_fields.get(fname) {
+                        if !is_type_compatible(expected_ty, &fty) {
+                            return Err(format!(
+                                "field `{}` of `{}` expects `{:?}`, got `{:?}`",
+                                fname, name, expected_ty, fty
+                            ));
                         }
+                    } else {
+                        return Err(format!("record type `{}` has no field `{}`", name, fname));
                     }
+                }
+                let mut missing: Vec<&str> = expected_fields
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !seen_fields.contains(k))
+                    .collect();
+                if !missing.is_empty() {
+                    missing.sort_unstable();
+                    return Err(format!(
+                        "missing required field(s) in record `{name}`: {}",
+                        missing.join(", ")
+                    ));
                 }
                 Ok(Type::Custom(name.clone()))
             } else {
@@ -603,10 +690,16 @@ fn infer_expr_type_with_mode(
         }
         Expr::RecordUpdate { base, updates } => {
             let mut base_ty = infer_expr_type_with_mode(base, env, ctx, allow_ghost)?;
-            for (_, expr) in updates {
-                infer_expr_type_with_mode(expr, env, ctx, allow_ghost)?;
+            let mut seen_updates = HashSet::new();
+            let mut update_types = Vec::with_capacity(updates.len());
+            for (fname, fexpr) in updates {
+                if !seen_updates.insert(fname.as_str()) {
+                    return Err(format!("duplicate field `{fname}` in record update"));
+                }
+                let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
+                update_types.push((fname, fty));
             }
-            if !matches!(base_ty, Type::Custom(_)) {
+            if matches!(base.as_ref(), Expr::Hole(_)) {
                 let update_field_names: Vec<&str> =
                     updates.iter().map(|(f, _)| f.as_str()).collect();
                 for (rec_name, rec_fields) in &ctx.records {
@@ -618,22 +711,28 @@ fn infer_expr_type_with_mode(
                         break;
                     }
                 }
+                if matches!(base_ty, Type::Unit) {
+                    return Ok(base_ty);
+                }
             }
-            if let Type::Custom(ref name) = base_ty {
-                if let Some(expected_fields) = ctx.records.get(name) {
-                    for (fname, fexpr) in updates {
-                        let fty = infer_expr_type_with_mode(fexpr, env, ctx, allow_ghost)?;
-                        if let Some(expected_ty) = expected_fields.get(fname) {
-                            if !is_type_compatible(expected_ty, &fty) {
-                                return Err(format!(
-                                    "update field `{}` of `{}` expects `{:?}`, got `{:?}`",
-                                    fname, name, expected_ty, fty
-                                ));
-                            }
-                        } else {
-                            return Err(format!("record type `{}` has no field `{}`", name, fname));
-                        }
+            let Type::Custom(ref name) = base_ty else {
+                return Err(format!(
+                    "cannot perform record update on non-record type `{base_ty:?}`"
+                ));
+            };
+            let Some(expected_fields) = ctx.records.get(name) else {
+                return Err(format!("unknown record type `{name}` in record update"));
+            };
+            for (fname, fty) in update_types {
+                if let Some(expected_ty) = expected_fields.get(fname) {
+                    if !is_type_compatible(expected_ty, &fty) {
+                        return Err(format!(
+                            "update field `{}` of `{}` expects `{:?}`, got `{:?}`",
+                            fname, name, expected_ty, fty
+                        ));
                     }
+                } else {
+                    return Err(format!("record type `{}` has no field `{}`", name, fname));
                 }
             }
             Ok(base_ty)
@@ -661,8 +760,9 @@ fn infer_expr_type_with_mode(
                     }
                 }
             }
-            // Fallback for types not registered or opaque types
-            Ok(Type::Float)
+            Err(format!(
+                "cannot access field `{field}` on type `{target_ty:?}`"
+            ))
         }
         Expr::Call { callee, args } => {
             let mut arg_types = Vec::new();
@@ -683,57 +783,79 @@ fn infer_expr_type_with_mode(
                     return Ok(Type::Custom("Option".to_string()));
                 }
                 for (enum_name, variants) in &ctx.enums {
-                    if variants.contains_key(callee_name) {
+                    if let Some(field_tys) = variants.get(callee_name) {
+                        check_call_args("enum variant", callee_name, field_tys, &arg_types)?;
                         return Ok(Type::Custom(enum_name.clone()));
                     }
                 }
                 if let Some((param_tys, ret_ty)) = ctx.functions.get(callee_name) {
-                    if args.len() != param_tys.len() {
-                        return Err(format!(
-                            "function `{}` expects {} arguments, got {}",
-                            callee_name,
-                            param_tys.len(),
-                            args.len()
-                        ));
-                    }
-                    for (i, (expected_arg, actual_arg)) in
-                        param_tys.iter().zip(arg_types.iter()).enumerate()
-                    {
-                        if !is_type_compatible(expected_arg, actual_arg) {
-                            return Err(format!(
-                                "argument #{} to `{}` expects `{:?}`, got `{:?}`",
-                                i + 1,
-                                callee_name,
-                                expected_arg,
-                                actual_arg
-                            ));
-                        }
-                    }
+                    check_call_args("function", callee_name, param_tys, &arg_types)?;
                     return Ok(ret_ty.clone());
                 }
+                return Err(format!("undefined function `{callee_name}`"));
             }
             if let Expr::FieldAccess { target, field } = callee.as_ref() {
                 if field == "to_string" {
+                    infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
                     return Ok(Type::String);
                 }
                 if let Expr::Ident(ref target_name) = **target {
                     if let Some(ops) = ctx.effects.get(target_name) {
-                        if let Some((_, ret_ty)) = ops.get(field) {
+                        if let Some((param_tys, ret_ty)) = ops.get(field) {
+                            check_call_args(
+                                "effect operation",
+                                &format!("{target_name}.{field}"),
+                                param_tys,
+                                &arg_types,
+                            )?;
                             return Ok(ret_ty.clone());
                         }
+                        return Err(format!("effect `{target_name}` has no operation `{field}`"));
                     }
                     if let Some(variants) = ctx.enums.get(target_name) {
-                        if variants.contains_key(field) {
+                        if let Some(field_tys) = variants.get(field) {
+                            check_call_args(
+                                "enum variant",
+                                &format!("{target_name}.{field}"),
+                                field_tys,
+                                &arg_types,
+                            )?;
                             return Ok(Type::Custom(target_name.clone()));
                         }
+                        return Err(format!("enum `{target_name}` has no variant `{field}`"));
                     }
+                    return Err(format!("undefined callee `{target_name}.{field}`"));
                 }
+                return Err(format!("cannot call unknown method `{field}`"));
             }
-            // If callee is unknown function in external/runtime scope, default to Int
-            Ok(Type::Int)
+            Err("invalid call target".into())
         }
         Expr::Raw(_) => Err("Expr::Raw cannot be safely typechecked".into()),
     }
+}
+
+fn check_call_args(
+    kind: &str,
+    callee_name: &str,
+    expected_tys: &[Type],
+    arg_types: &[Type],
+) -> Result<(), String> {
+    if arg_types.len() != expected_tys.len() {
+        return Err(format!(
+            "{kind} `{callee_name}` expects {} arguments, got {}",
+            expected_tys.len(),
+            arg_types.len()
+        ));
+    }
+    for (i, (expected_arg, actual_arg)) in expected_tys.iter().zip(arg_types.iter()).enumerate() {
+        if !is_type_compatible(expected_arg, actual_arg) {
+            return Err(format!(
+                "argument #{} to `{callee_name}` expects `{expected_arg:?}`, got `{actual_arg:?}`",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_type_str(s: &str) -> Type {
