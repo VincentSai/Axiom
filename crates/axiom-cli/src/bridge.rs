@@ -289,6 +289,16 @@ namespace Axiom.Generated
 "#,
     );
 
+    let type_map: BTreeMap<&str, &TypeDef> = module
+        .types
+        .iter()
+        .map(|def| {
+            let name = match def {
+                TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name.as_str(),
+            };
+            (name, def)
+        })
+        .collect();
     let convertible = compute_convertible_bridge_types(&module.types);
     let mut has_snapshot = false;
     let mut has_input = false;
@@ -299,11 +309,11 @@ namespace Axiom.Generated
                 has_snapshot |= name == "EntitySnapshot";
                 has_input |= name == "PlayerInput";
                 has_visual_event |= name == "VisualEvent";
-                render_record(&mut output, name, fields);
+                render_record(&mut output, name, fields, &type_map, &convertible);
             }
             TypeDef::Enum { name, variants } if enum_has_payload(variants) => {
                 if convertible.contains(name.as_str()) {
-                    render_tagged_enum(&mut output, name, variants);
+                    render_tagged_enum(&mut output, name, variants, &type_map, &convertible);
                 } else {
                     output.push_str(&format!(
                         "    // skipped tagged enum `{name}`: contains non-blittable C-ABI field type\n\n"
@@ -314,13 +324,13 @@ namespace Axiom.Generated
         }
     }
     if !has_snapshot {
-        render_record(&mut output, "EntitySnapshot", &[]);
+        render_record(&mut output, "EntitySnapshot", &[], &type_map, &convertible);
     }
     if !has_input {
-        render_record(&mut output, "PlayerInput", &[]);
+        render_record(&mut output, "PlayerInput", &[], &type_map, &convertible);
     }
     if !has_visual_event {
-        render_record(&mut output, "VisualEvent", &[]);
+        render_record(&mut output, "VisualEvent", &[], &type_map, &convertible);
     }
 
     output.push_str(
@@ -399,7 +409,13 @@ namespace Axiom.Generated
     output
 }
 
-fn render_record(output: &mut String, name: &str, fields: &[FieldDef]) {
+fn render_record(
+    output: &mut String,
+    name: &str,
+    fields: &[FieldDef],
+    type_map: &BTreeMap<&str, &TypeDef>,
+    convertible: &BTreeSet<String>,
+) {
     output.push_str("    [StructLayout(LayoutKind.Sequential)]\n");
     output.push_str(&format!("    public struct {name}\n    {{\n"));
     if fields.is_empty() {
@@ -408,10 +424,21 @@ fn render_record(output: &mut String, name: &str, fields: &[FieldDef]) {
         for field in fields {
             if field.ty == Type::Bool {
                 output.push_str("        [MarshalAs(UnmanagedType.I1)]\n");
+            } else if let Type::Custom(field_ty_name) = &field.ty {
+                if !convertible.contains(field_ty_name.as_str())
+                    && matches!(
+                        type_map.get(field_ty_name.as_str()),
+                        Some(TypeDef::Enum { variants, .. }) if enum_has_payload(variants)
+                    )
+                {
+                    output.push_str(&format!(
+                        "        // note: `{field_ty_name}` is non-blittable; `{field_ty_name}Tagged` was skipped\n"
+                    ));
+                }
             }
             output.push_str(&format!(
                 "        public {} {};\n",
-                csharp_type(&field.ty),
+                csharp_field_type(&field.ty, type_map, convertible),
                 field.name
             ));
         }
@@ -419,7 +446,13 @@ fn render_record(output: &mut String, name: &str, fields: &[FieldDef]) {
     output.push_str("    }\n\n");
 }
 
-fn render_tagged_enum(output: &mut String, name: &str, variants: &[VariantDef]) {
+fn render_tagged_enum(
+    output: &mut String,
+    name: &str,
+    variants: &[VariantDef],
+    type_map: &BTreeMap<&str, &TypeDef>,
+    convertible: &BTreeSet<String>,
+) {
     output.push_str(&format!("    public enum {name}Tag : uint\n    {{\n"));
     for (index, variant) in variants.iter().enumerate() {
         output.push_str(&format!("        {} = {index},\n", variant.name));
@@ -428,7 +461,13 @@ fn render_tagged_enum(output: &mut String, name: &str, variants: &[VariantDef]) 
 
     for variant in variants.iter().filter(|v| !v.fields.is_empty()) {
         let variant_struct = format!("{name}{}", variant.name);
-        render_record(output, &variant_struct, &variant.fields);
+        render_record(
+            output,
+            &variant_struct,
+            &variant.fields,
+            type_map,
+            convertible,
+        );
     }
 
     output.push_str("    [StructLayout(LayoutKind.Explicit)]\n");
@@ -762,7 +801,11 @@ fn legacy_input_statement(field: &FieldDef) -> Option<String> {
     }
 }
 
-fn csharp_type(ty: &Type) -> String {
+fn csharp_field_type(
+    ty: &Type,
+    type_map: &BTreeMap<&str, &TypeDef>,
+    convertible: &BTreeSet<String>,
+) -> String {
     match ty {
         Type::Int | Type::Decimal => "long".into(),
         Type::Float => "double".into(),
@@ -771,7 +814,18 @@ fn csharp_type(ty: &Type) -> String {
         Type::Unit => "byte".into(),
         Type::Custom(name) if generic_constructor(name) == Some("List") => "AxiomSlice".into(),
         Type::Custom(name) if name.contains('<') => "IntPtr".into(),
-        Type::Custom(name) => name.clone(),
+        Type::Custom(name) => {
+            if convertible.contains(name.as_str())
+                && matches!(
+                    type_map.get(name.as_str()),
+                    Some(TypeDef::Enum { variants, .. }) if enum_has_payload(variants)
+                )
+            {
+                format!("{name}Tagged")
+            } else {
+                name.clone()
+            }
+        }
     }
 }
 
@@ -813,4 +867,171 @@ fn escape_csharp_string(value: &str) -> String {
         .replace('"', "\\\"")
         .replace('\r', "\\r")
         .replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &str) -> Module {
+        axiom_parser::parse_module(source).expect("parse Axiom test module")
+    }
+
+    #[test]
+    fn record_with_payload_enum_field_uses_tagged_struct() {
+        let module = parse(
+            r#"
+            type Outcome =
+                | Ok(value: Int)
+                | Err(code: Int)
+
+            type Envelope = {
+                status: Outcome,
+                ok: Bool,
+                tag_name: String,
+                items: List<Int>,
+                other: Option<Int>,
+            }
+            "#,
+        );
+        let files = generate_unity_bridge(&module, "test_lib");
+        assert!(
+            files.double_buffer.contains("public OutcomeTagged status;"),
+            "expected OutcomeTagged field, got:\n{}",
+            files.double_buffer
+        );
+        assert!(
+            !files.double_buffer.contains("public Outcome status;"),
+            "must not emit bare payload enum type, got:\n{}",
+            files.double_buffer
+        );
+        assert!(files
+            .double_buffer
+            .contains("[MarshalAs(UnmanagedType.I1)]\n        public bool ok;"));
+        assert!(files.double_buffer.contains("public AxiomString tag_name;"));
+        assert!(files.double_buffer.contains("public AxiomSlice items;"));
+        assert!(files.double_buffer.contains("public IntPtr other;"));
+        // Missing runtime structs still get empty fallback records.
+        assert!(files.double_buffer.contains("public struct EntitySnapshot"));
+        assert!(files.double_buffer.contains("public struct PlayerInput"));
+        assert!(files.double_buffer.contains("public struct VisualEvent"));
+    }
+
+    #[test]
+    fn nested_payload_enum_variant_uses_inner_tagged_struct() {
+        let module = parse(
+            r#"
+            type Inner =
+                | Value(n: Int)
+                | Empty
+
+            type Outer =
+                | Wrapped(inner: Inner)
+                | None
+            "#,
+        );
+        let files = generate_unity_bridge(&module, "test_lib");
+        assert!(
+            files.double_buffer.contains("public InnerTagged inner;"),
+            "expected InnerTagged field inside OuterWrapped, got:\n{}",
+            files.double_buffer
+        );
+        assert!(
+            !files.double_buffer.contains("public Inner inner;"),
+            "must not emit bare Inner field, got:\n{}",
+            files.double_buffer
+        );
+    }
+
+    #[test]
+    fn unit_only_enum_field_stays_plain_enum_type() {
+        let module = parse(
+            r#"
+            type UnitEnum =
+                | Idle
+                | Running
+
+            type RecordWithUnitEnum = {
+                field: UnitEnum,
+            }
+            "#,
+        );
+        let files = generate_unity_bridge(&module, "test_lib");
+        assert!(
+            files.double_buffer.contains("public UnitEnum field;"),
+            "expected plain UnitEnum field, got:\n{}",
+            files.double_buffer
+        );
+        assert!(!files.double_buffer.contains("UnitEnumTagged"));
+    }
+
+    #[test]
+    fn non_convertible_payload_enum_field_does_not_emit_dangling_tagged_ref() {
+        let module = parse(
+            r#"
+            type BadEnum =
+                | Message(text: String)
+                | Empty
+
+            type OuterBad =
+                | Wrap(bad: BadEnum)
+                | Nothing
+
+            type Holder = {
+                bad: BadEnum,
+                label: String,
+            }
+            "#,
+        );
+        let files = generate_unity_bridge(&module, "test_lib");
+        assert!(files
+            .double_buffer
+            .contains("// skipped tagged enum `BadEnum`: contains non-blittable C-ABI field type"));
+        assert!(files.double_buffer.contains(
+            "// skipped tagged enum `OuterBad`: contains non-blittable C-ABI field type"
+        ));
+        assert!(
+            files.double_buffer.contains("public BadEnum bad;"),
+            "expected fallback type name for non-convertible payload enum, got:\n{}",
+            files.double_buffer
+        );
+        assert!(
+            files
+                .double_buffer
+                .contains("// note: `BadEnum` is non-blittable; `BadEnumTagged` was skipped"),
+            "expected non-blittable note comment, got:\n{}",
+            files.double_buffer
+        );
+        assert!(
+            !files.double_buffer.contains("public BadEnumTagged"),
+            "must not emit dangling BadEnumTagged field reference, got:\n{}",
+            files.double_buffer
+        );
+        assert!(
+            !files.double_buffer.contains("public OuterBadTagged"),
+            "must not emit dangling OuterBadTagged field reference, got:\n{}",
+            files.double_buffer
+        );
+    }
+
+    #[test]
+    fn record_with_nested_record_and_payload_enum_preserves_record_name() {
+        let module = parse(
+            r#"
+            type Point = { x: Int, y: Int }
+            type Outcome =
+                | Hit(pos: Point)
+                | Miss
+
+            type Envelope = {
+                origin: Point,
+                status: Outcome,
+            }
+            "#,
+        );
+        let files = generate_unity_bridge(&module, "test_lib");
+        assert!(files.double_buffer.contains("public Point origin;"));
+        assert!(files.double_buffer.contains("public Point pos;"));
+        assert!(files.double_buffer.contains("public OutcomeTagged status;"));
+    }
 }
