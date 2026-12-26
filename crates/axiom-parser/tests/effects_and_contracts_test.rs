@@ -104,12 +104,31 @@ fn parses_effects_and_contracts_from_transfer_example() {
             .collect::<Vec<_>>(),
         vec!["Database", "Clock", "AuditLog"]
     );
-    assert_eq!(module.functions.len(), 1);
-    let transfer = &module.functions[0];
-    assert_eq!(transfer.name, "execute_transfer");
+    assert_eq!(module.functions.len(), 3);
+    let total_balance = module
+        .functions
+        .iter()
+        .find(|f| f.name == "total_balance")
+        .expect("total_balance ghost fn should exist");
+    assert!(total_balance.is_ghost);
+
+    let compute = module
+        .functions
+        .iter()
+        .find(|f| f.name == "compute_transfer")
+        .expect("compute_transfer should exist");
+    assert!(compute.effects.is_empty());
+    assert_eq!(compute.requires.len(), 4);
+    assert_eq!(compute.ensures.len(), 5);
+
+    let transfer = module
+        .functions
+        .iter()
+        .find(|f| f.name == "execute_transfer")
+        .expect("execute_transfer should exist");
     assert_eq!(transfer.effects, vec!["Database", "Clock", "AuditLog"]);
-    assert_eq!(transfer.requires.len(), 2);
-    assert_eq!(transfer.ensures.len(), 1);
+    assert!(transfer.requires.is_empty());
+    assert!(transfer.ensures.is_empty());
 }
 
 #[test]

@@ -358,7 +358,7 @@ fn dogfood_all_repo_ax_files() {
         ("examples/rate_limiter.ax", true),
         ("examples/hole_quickstart.ax", true),
         ("examples/game_loop.ax", true),
-        ("examples/transfer.ax", false), // legacy `if`-without-`else` parses as `Expr::Raw`
+        ("examples/transfer.ax", true),
         ("examples/game_survivor/ax/survivor_core.ax", true),
     ];
 

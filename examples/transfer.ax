@@ -1,13 +1,33 @@
 ﻿// ==========================================
-// 示例 1: 银行账户转账服务 (transfer.ax)
-// 展示纯函数、ADT、代数效应、契约与打洞协作
+// Example 1: Bank Account Transfer Service (transfer.ax)
+// Demonstrates pure Z3-proved core logic, Record invariants, ghost conservation
+// laws, algebraic effects, and pure if/else + match control flow (zero Expr::Raw).
 // ==========================================
 
-// 1. 不可变领域模型
+// 1. Immutable domain models
 type Account = {
     id: Int,
     owner: String,
     balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+// Pure numeric projection for SMT/Z3 verification (no String fields).
+type AccountState = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+type TransferPair = {
+    from_acc: AccountState,
+    to_acc: AccountState,
 }
 
 type TransferReceipt = {
@@ -23,7 +43,12 @@ type TransferError =
     | InsufficientBalance(required: Decimal, available: Decimal)
     | SameAccountTransfer
 
-// 2. 外部副作用声明 (代数效应)
+// Ghost conservation law: erased during Rust/C/TS/WIT/Unity codegen.
+ghost fn total_balance(a: AccountState, b: AccountState) -> Decimal {
+    a.balance + b.balance
+}
+
+// 2. Explicit external side effects (algebraic effects)
 effect Database {
     fn find_account(id: Int): Option<Account>
     fn update_account(account: Account): Result<(), String>
@@ -37,58 +62,72 @@ effect AuditLog {
     fn info(msg: String): ()
 }
 
-// 3. 业务转账逻辑 (架构师定义带契约骨架)
+// 3. Z3-proved pure transfer core with Record invariants & ghost conservation law.
+fn compute_transfer(
+    from_acc: AccountState,
+    to_acc: AccountState,
+    amount: Decimal
+) -> TransferPair
+    requires {
+        from_acc.id != to_acc.id,
+        amount > 0.0d,
+        from_acc.balance >= amount,
+        to_acc.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        total_balance(result.from_acc, result.to_acc) == total_balance(from_acc, to_acc),
+        result.from_acc.id == from_acc.id,
+        result.to_acc.id == to_acc.id,
+        result.from_acc.balance == from_acc.balance - amount,
+        result.to_acc.balance == to_acc.balance + amount,
+    }
+{
+    let new_from = { ...from_acc, balance: from_acc.balance - amount };
+    let new_to = { ...to_acc, balance: to_acc.balance + amount };
+    TransferPair {
+        from_acc: new_from,
+        to_acc: new_to,
+    }
+}
+
+// 4. Effectful shell delegating balance math to the proved core.
 fn execute_transfer(
-    from_id: Int, 
-    to_id: Int, 
+    from_id: Int,
+    to_id: Int,
     amount: Decimal
 ) -> Result<TransferReceipt, TransferError>
     with [Database, Clock, AuditLog]
-    requires {
-        amount > 0.0,
-        from_id != to_id,
-    }
-    ensures {
-        // 确保转账成功后返回值有效
-        result is Ok => true
-    }
 {
-    // 读取转出账户
-    let from_acc = match Database.find_account(from_id) {
-        Some(acc) => acc,
-        None => return Err(TransferError.AccountNotFound(from_id)),
-    };
-
-    // 读取转入账户
-    let to_acc = match Database.find_account(to_id) {
-        Some(acc) => acc,
-        None => return Err(TransferError.AccountNotFound(to_id)),
-    };
-
-    // 余额检查
-    if from_acc.balance < amount {
-        return Err(TransferError.InsufficientBalance(
-            required: amount, 
-            available: from_acc.balance
-        ));
+    if from_id == to_id {
+        Err(TransferError.SameAccountTransfer)
+    } else {
+        match Database.find_account(from_id) {
+            None => Err(TransferError.AccountNotFound(from_id)),
+            Some(from_acc) => {
+                match Database.find_account(to_id) {
+                    None => Err(TransferError.AccountNotFound(to_id)),
+                    Some(to_acc) => {
+                        if from_acc.balance < amount {
+                            Err(TransferError.InsufficientBalance(amount, from_acc.balance))
+                        } else {
+                            let from_state = AccountState { id: from_acc.id, balance: from_acc.balance };
+                            let to_state = AccountState { id: to_acc.id, balance: to_acc.balance };
+                            let updated = compute_transfer(from_state, to_state, amount);
+                            let _u1 = Database.update_account({ ...from_acc, balance: updated.from_acc.balance });
+                            let _u2 = Database.update_account({ ...to_acc, balance: updated.to_acc.balance });
+                            let ts = Clock.now_timestamp();
+                            let _log = AuditLog.info("Transfer completed successfully");
+                            Ok(TransferReceipt {
+                                tx_id: "TX_" + ts.to_string(),
+                                from_id: from_id,
+                                to_id: to_id,
+                                amount: amount,
+                                timestamp: ts,
+                            })
+                        }
+                    },
+                }
+            },
+        }
     }
-
-    // 不可变更新 (纯数据变换)
-    let new_from = { ...from_acc, balance: from_acc.balance - amount };
-    let new_to = { ...to_acc, balance: to_acc.balance + amount };
-
-    // 提交副作用
-    Database.update_account(new_from);
-    Database.update_account(new_to);
-
-    let ts = Clock.now_timestamp();
-    AuditLog.info("Transfer completed successfully");
-
-    Ok(TransferReceipt {
-        tx_id: "TX_" + ts.to_string(),
-        from_id: from_id,
-        to_id: to_id,
-        amount: amount,
-        timestamp: ts,
-    })
 }

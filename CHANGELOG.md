@@ -2,11 +2,32 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.1.0` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.2.0` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
 
 No unreleased changes yet.
+
+## [1.2.0] - 2026-12-26
+
+### Added
+- **Multi-File `import` Resolution & Lossless Formatting**: Added `import "path/to/file.ax";` support in `axiom_parser::load_module_with_imports` (topological deduplication, diamond imports, cycle and path-traversal rejection) and comment-preserving import formatting in `axiom_vfs::format_source`. Added `examples/multi_file_ledger/` (`types.ax` + `ledger.ax`).
+- **Recursive / Nested / Call-Site / Local Record Invariants, `Enum(Record)` Payloads & Structural Equality**: `axiom-smt` and `axiom-ast` propagate Record invariants recursively across nested Record fields, pure callee call sites, and local `let` bindings (`RecordInit` / `RecordUpdate`), encode `Enum` variants carrying `Record` payloads, and support structural `Record == Record` equality.
+- **Persistent Parallel Z3 Execution (~14x Speedup)**: Added persistent Z3 interactive worker batching with parallel execution and mandatory `verify_post_integrity()` SHA-256 checks after batch completion (`crates/axiom-smt/src/z3_solver.rs`).
+- **`HoleTask` v2 Context & Comment-Preserving `--apply`**: Extended `HoleTask` with `type_definitions`, `effect_signatures`, `available_helpers`, and `local_bindings`, enriched auto-heal prompts, and added comment-preserving hole patching (`--apply`).
+- **`if`-Condition Falsification & `--max-mutants`**: Added high-priority `condition:` boundary/comparison flip mutants in `crates/axiom-smt/src/falsification.rs`, configurable `max_mutants` (`DEFAULT_MAX_MUTANTS = 10`), and explicit `mutants_total_generated` truncation notices in `summary`.
+- **Zero-Shim Standalone C-ABI Adapter, `--ts-bigint` & WIT Guest Glue**: Added `generate_standalone_c_abi_rust_adapter`, `--ts-bigint` (`bigint` micros + `AXIOM_DECIMAL_SCALE = 1_000_000n`), WIT `type decimal = s64;` alias, and `generate_wit_guest_rust_glue`.
+- **Async LSP Upgrades**: Extended `axiom lsp` with `textDocument/definition`, `textDocument/completion`, `textDocument/documentSymbol`, and live `AX003` effect-violation diagnostics.
+
+### Changed
+- Bumped `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v12-sound-records-invariants-and-decimal-discipline` (invalidating `v11` receipts by design).
+- Rewrote `examples/transfer.ax` cleanly with zero `Expr::Raw`, splitting a Z3-proved pure core (`compute_transfer`) with `Account` invariants and ghost conservation law from the effectful `execute_transfer` shell.
+- Added honest historical accuracy notices to `examples/benchmark_200/Benchmark_ax.md` and `examples/benchmark_eval/EVALUATION_REPORT.md` clarifying that `engine_200.ax` is an early-stage stress fixture (171 boilerplate + 29 distinct formulas under pre-v11/v12 discrete sampling), not a 200-function Z3 business benchmark.
+- Synced `docs/SPECIFICATION.md`, `docs/THREAT_MODEL.md`, `README*.md`, `AGENTS.md`, and `skills/` to `v1.2.0` (fixing `0.0` → `0.0d`, `Float` contract examples → `Decimal`, and removing unsupported generic `type Option<T>` declarations).
+
+### Fixed
+- **TCB Soundness Fixes**: Fixed recursive `Pattern::Variant` typing and scoped `RecordUpdate` in `axiom-transpiler`, rejected mixed `Decimal`/`Int` `+`/`-`/`%` (allowing `*`/`/` scaling only), enforced effect+typecheck gates before `emit-rust`/`run`, and rejected effect/external host calls inside `requires`, `ensures`, and `invariant` clauses.
+- Strict typecheck soundness and incremental diagnostics in `axiom-diagnostics`.
 
 ## [1.1.0] - 2026-12-25
 

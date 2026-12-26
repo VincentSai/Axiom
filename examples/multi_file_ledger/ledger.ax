@@ -1,0 +1,72 @@
+// ============================================================================
+// Axiom Showcase: Multi-File Ledger (examples/multi_file_ledger/ledger.ax)
+// Demonstrates `import "types.ax";`, nested Record invariants, Enum with
+// Decimal payload, structural `Record == Record` equality, and strong
+// contracts killing 100% of mutants (including `if`-condition boundary flips).
+//
+// Verify:
+//   axiom verify --strict --check-contract-strength --fail-on-weak examples/multi_file_ledger/ledger.ax
+// ============================================================================
+
+import "types.ax";
+
+ghost fn wallet_total(w: Wallet) -> Decimal {
+    w.primary.balance + w.reserve.balance
+}
+
+fn fee_amount(fee: Fee) -> Decimal
+    requires {
+        match fee {
+            Fee.Flat(a) => a >= 0.0d && a <= 500000000.0d,
+            Fee.Free => true,
+        },
+    }
+    ensures {
+        match fee {
+            Fee.Flat(a) => result == a * 2.0d,
+            Fee.Free => result == 0.0d,
+        },
+    }
+{
+    match fee {
+        Fee.Flat(a) => a * 2.0d,
+        Fee.Free => 0.0d,
+    }
+}
+
+fn sweep_to_reserve(w: Wallet, amount: Decimal) -> Wallet
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+        w.reserve.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        wallet_total(result) == wallet_total(w),
+        result.primary.id == w.primary.id,
+        result.reserve.id == w.reserve.id,
+        (w.primary.balance >= amount) => (
+            result.primary.balance == w.primary.balance - amount
+                && result.reserve.balance == w.reserve.balance + amount
+        ),
+        (w.primary.balance < amount) => (result == w),
+    }
+{
+    if w.primary.balance >= amount {
+        let next_primary = { ...w.primary, balance: w.primary.balance - amount };
+        let next_reserve = { ...w.reserve, balance: w.reserve.balance + amount };
+        Wallet {
+            primary: next_primary,
+            reserve: next_reserve,
+        }
+    } else {
+        w
+    }
+}
+
+fn same_account(a: Account, b: Account) -> Bool
+    ensures {
+        result == (a == b),
+    }
+{
+    a == b
+}

@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> *This file mirrors [`README.md`](README.md).* · **Status**: `v1.1.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **License**: [MIT](LICENSE)
+> *This file mirrors [`README.md`](README.md).* · **Status**: `v1.2.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **Profile**: `axiom-smt-v12-sound-records-invariants-and-decimal-discipline` · **License**: [MIT](LICENSE)
 
 ---
 
@@ -49,17 +49,17 @@ In 17 lines, Axiom enforces immutable records, exact fixed-point `Decimal` (`0.0
 | **Agent `?hole` synthesis & self-healing** | First-class `?hole`, isolated `HoleTask` JSON, universal `axiom pool solve` (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`), per-obligation feedback | Not built in | Not built in | Manual retry loop |
 | **Explicit side effects** | Module `effect` declarations + `with [...]`; forbids `std::`/`core::`/`alloc::` | Full Rust (unsafe/IO allowed unless restricted) | Pure / effectful depending on dialect | Unconstrained |
 | **Codegen targets** | Rust, TypeScript `.d.ts`, C `.h`, Rust C-ABI, WIT, Unity C# double-buffer bridge | Native Rust binary/crate | C#/Go/JS/Python/Rust/C extraction | Host language only |
-| **Maturity & caveats** | `v1.1.0` release; pure non-recursive subset, fail-closed `Float` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
+| **Maturity & caveats** | `v1.2.0` release; pure non-recursive subset, fail-closed `Float` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
 
 > **Honest framing**: Axiom explores a lightweight, LLM-friendly verification loop alongside mature verifiers like Dafny, F*, and Kani. Formal proof only guarantees compliance with the **written** contract — not that the contract matches human intent.
 
 ---
 
-## Stability & Scope (1.1.0)
+## Stability & Scope (1.2.0)
 
-Axiom `v1.1.0` ships a stable CLI workflow, lossless comment-preserving formatting (`axiom fmt` & `axiom lsp`), universal zero-dependency LLM `?hole` synthesis (`axiom pool solve` for OpenAI, Anthropic, Gemini, Ollama, and OpenAI-compatible endpoints), offline-auditable `ProofCertificate` schema (`1.0.0`), SARIF 2.1.0 CI output (`AX001`–`AX009`), a zero-dependency stdio Language Server (`axiom lsp`), solver SHA-256 pinning (`--pin-solver-sha256`), and explicit Rust MSRV `1.82` with Z3 `5.x`. Verification receipts remain strictly bound to `CURRENT_VERIFICATION_PROFILE` (`axiom-smt-v11-functional-records-and-enum-datatypes`) — future SMT encoding changes will bump the profile and invalidate stale receipts by design.
+Axiom `v1.2.0` ships a stable CLI workflow, multi-file `import "path.ax";` resolution, recursive/nested/call-site/local Record invariants, `Enum(Record)` payloads, structural `Record == Record` equality, persistent parallel Z3 batch verification (~14x speedup with post-batch SHA-256 integrity checks), `HoleTask` v2 with comment-preserving `pool solve --apply`, `if`-condition falsification (`--max-mutants`), standalone zero-shim C-ABI adapters (`--lang rust-adapter`) and `--ts-bigint` TypeScript bindings, lossless comment-preserving formatting (`axiom fmt` & `axiom lsp`), async LSP (`definition`, `completion`, `documentSymbol`, live `AX003`), offline-auditable `ProofCertificate` schema (`1.0.0`), SARIF 2.1.0 CI output (`AX001`–`AX009`), solver SHA-256 pinning (`--pin-solver-sha256`), and explicit Rust MSRV `1.82` with Z3 `5.x`. Verification receipts remain strictly bound to `CURRENT_VERIFICATION_PROFILE` (`axiom-smt-v12-sound-records-invariants-and-decimal-discipline`) — future SMT encoding changes will bump the profile and invalidate stale receipts by design.
 
-By design, `1.1.0` intentionally targets a **pure, non-recursive, `Float`-free core**: IEEE-754 `Float` and recursive/unsupported `Enum` payloads fail closed as `Skipped`, and host `effect` implementations stay outside the SMT proof boundary.
+By design, `1.2.0` intentionally targets a **pure, non-recursive, `Float`-free core**: IEEE-754 `Float` and recursive/unsupported `Enum` payloads fail closed as `Skipped`, and host `effect` implementations stay outside the SMT proof boundary.
 
 ---
 
@@ -90,22 +90,24 @@ cargo run -p axiom-cli -- solver-info --json
 cargo run -p axiom-cli -- verify \
   crates/axiom-diagnostics/ax/gate_policy.ax \
   examples/escrow_ledger.ax \
+  examples/multi_file_ledger/ledger.ax \
   examples/rbac_policy.ax \
   examples/rate_limiter.ax \
-  --strict --check-contract-strength --fail-on-weak \
+  --strict --check-contract-strength --fail-on-weak --max-mutants 10 \
   --emit-cert release_gate.cert.json
 cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 
 # (Optional) Emit SARIF 2.1.0 (rules AX001–AX009) for GitHub Code Scanning / CI
 cargo run -p axiom-cli -- verify examples/escrow_ledger.ax --strict --format sarif
 
-# 3. Extract a ?hole task and run the built-in self-healing loop
+# 3. Extract a ?hole task (HoleTask v2) and run the built-in self-healing loop (use --apply to patch in place)
 cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
-cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3
+cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --apply
 
-# 4. Emit verified Rust, TypeScript FFI declarations, and WebAssembly Component WIT
+# 4. Emit verified Rust, TypeScript FFI declarations (--ts-bigint), standalone C-ABI adapter, and WIT
 cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
-cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts --ts-bigint
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang rust-adapter
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
 # 5. Format .ax files while preserving 100% of // and /* ... */ comments, blank lines,
@@ -144,14 +146,15 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | Example | Domain | Highlights |
 | :--- | :--- | :--- |
 | [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | Financial escrow | `Decimal`, Record `invariant`, `Enum`, `ghost fn`, `if / else` |
+| [`examples/multi_file_ledger/ledger.ax`](examples/multi_file_ledger/ledger.ax) | Multi-file ledger | `import "types.ax";`, nested Record invariants, `Enum(Decimal)`, `Record == Record`, condition flips |
 | [`examples/rbac_policy.ax`](examples/rbac_policy.ax) | Access control (RBAC) | Non-recursive `Enum`, Record `invariant`, `match` / `if / else` |
 | [`examples/rate_limiter.ax`](examples/rate_limiter.ax) | Token-bucket rate limiter | Record `invariant`, `ghost fn`, `if / else` |
 | [`examples/hole_quickstart.ax`](examples/hole_quickstart.ax) | Hole synthesis quickstart | `safe_abs(x: Int) -> Int` with `?abs_hole`, solved via `pool solve --engine mock` |
 | [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | Self-hosted gate policy | 11-variant `GateStatus`, proved + mutation-tested compiler gate |
-| [`examples/transfer.ax`](examples/transfer.ax) | Account transfer service | Explicit `effect` declarations (`Database`, `Clock`, `AuditLog`) |
+| [`examples/transfer.ax`](examples/transfer.ax) | Account transfer service | Z3-proved `compute_transfer` core + effectful `execute_transfer` shell (`Database`, `Clock`, `AuditLog`, zero `Expr::Raw`) |
 | [`examples/game_loop.ax`](examples/game_loop.ax) | Frame-stepping game loop | Immutable state updates + `Render` / `Input` effects |
 | [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15-function game core + zero-GC double-buffer C# bridge ([README](examples/game_survivor/README.md)) |
-| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 200-function stress suite | Large-module verification & hole-pool benchmark ([report](examples/benchmark_200/Benchmark_ax.md)) |
+| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | Historical stress fixture | 171 boilerplate + 29 distinct RPG formulas from pre-v11/v12 sampling ([accuracy notice](examples/benchmark_200/Benchmark_ax.md)) |
 
 ---
 
@@ -208,5 +211,5 @@ Axiom `v1.1.0` is explicit about its trust boundaries. Know them before relying 
 
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI gates, and contract-lock rules.
 - **Agent operating rules**: See [AGENTS.md](AGENTS.md) for repository commands, hard engineering rules, and the workspace crate map.
-- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history (`v1.1.0`, verification profile `v11`).
+- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history (`v1.2.0`, verification profile `v12`).
 - **License**: Released under the [MIT License](LICENSE).

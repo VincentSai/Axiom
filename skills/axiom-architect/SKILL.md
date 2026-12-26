@@ -101,6 +101,6 @@ fn process_transfer(from_acc: Account, to_acc: Account, amount: Decimal) -> Tran
 
 - ❌ **严禁在架构师阶段写出具体算法实现**：函数体必须使用具名打洞（如 `?calculate_tax_impl`），留给 Worker Agent 并发求解。
 - ❌ **严禁隐式副作用**：任何 I/O、数据库、网络、日志操作必须先声明 `effect`，并在函数签名后使用 `with [EffectName]` 显式挂载。
-- ❌ **严禁混用 `Decimal` 与 `Float`**：资金与精确计算统一使用 `Decimal`；`Float` 在契约验证下会触发 fail-closed `Skipped`。
-- ❌ **严禁弱契约 / 空洞契约**：除法运算必须在 `requires` 声明除数非零；整数运算声明合理防溢出上界；验收阶段必须通过 `axiom verify <file> --strict --check-contract-strength` 检测 `WeakContract`（出现 `WEAK CONTRACT WARNING` 时需补强 `ensures` 或 `invariant`）。
+- ❌ **严禁混用 `Decimal` 与 `Float`，或对 `Decimal`/`Int` 使用 `+`/`-`/`%`**：资金与精确计算统一使用 `Decimal`（`0.0d` 字面量）；`Decimal` 与 `Int` 仅允许 `*`/`/` 缩放；`Float` 在契约验证下会触发 fail-closed `Skipped`。多文件共享类型请使用 `import "types.ax";`。
+- ❌ **严禁弱契约 / 空洞契约**：除法运算必须在 `requires` 声明除数非零；整数与微元运算声明合理防溢出上界（如 `<= 1000000000.0d`）；验收阶段必须通过 `axiom verify <file> --strict --check-contract-strength [--max-mutants <n>]` 检测 `WeakContract`（含 `if`-条件边界翻转变异；出现 `WEAK CONTRACT WARNING` 时需补强 `ensures` 或 `invariant`）。
 - 故障分类与修复规范见 [../axiom-healer/errors.md](../axiom-healer/errors.md)。

@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **状态**: `v1.1.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v11-functional-records-and-enum-datatypes` · **许可**: [MIT](LICENSE)
+> **状态**: `v1.2.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v12-sound-records-invariants-and-decimal-discipline` · **许可**: [MIT](LICENSE)
 
 ---
 
@@ -49,17 +49,17 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 | **Agent `?hole` 与自愈** | 一等 `?hole`、隔离 `HoleTask` JSON、通用 `axiom pool solve`（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）、逐条义务反馈 | 非内置 | 非内置 | 手动重试循环 |
 | **显式副作用** | 模块级 `effect` + `with [...]`，禁止 `std::`/`core::`/`alloc::` | 完整 Rust（默认允许 IO/unsafe） | 视方言而定 | 无约束 |
 | **代码生成目标** | Rust、TypeScript `.d.ts`、C `.h`、Rust C-ABI、WIT、Unity C# 双缓冲桥接 | 原生 Rust | C#/Go/JS/Python/Rust/C | 仅宿主语言 |
-| **成熟度与边界** | `v1.1.0` 正式发布；纯无递归子集，Fail-Closed 跳过 `Float` | 活跃且偏生产级 | 成熟、经过广泛检验 | 通用基线 |
+| **成熟度与边界** | `v1.2.0` 正式发布；纯无递归子集，Fail-Closed 跳过 `Float` | 活跃且偏生产级 | 成熟、经过广泛检验 | 通用基线 |
 
 > **坦诚定位**：Axiom 与 Dafny、F*、Kani 等成熟验证框架并立，探索轻量化、面向 LLM 的验证闭环。形式化证明只能保证代码满足**已写明的契约**，无法自动保证契约等同于人类真实业务意图。
 
 ---
 
-## 稳定性与范围 (Stability & Scope 1.1.0)
+## 稳定性与范围 (Stability & Scope 1.2.0)
 
-Axiom `v1.1.0` 提供稳定的 CLI 工作流、无损保留注释的格式化（`axiom fmt` 与 `axiom lsp`）、零额外 Rust 依赖的通用 LLM `?hole` 综合引擎（`axiom pool solve`，原生支持 OpenAI、Anthropic、Gemini、Ollama 与 OpenAI 兼容端点）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、零依赖 stdio 语言服务器（`axiom lsp`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v11-functional-records-and-enum-datatypes`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
+Axiom `v1.2.0` 提供多文件 `import "path.ax";` 解析、递归/嵌套/调用点/局部 Record 不变式、`Enum(Record)` 载荷、结构相等 `Record == Record`、持久并行 Z3 批处理验证（~14x 加速，批后执行 SHA-256 完整性校验）、`HoleTask` v2 与保留注释的 `pool solve --apply`、`if`-条件边界翻转变异检验（`--max-mutants`）、零 shim 独立 C-ABI 适配器（`--lang rust-adapter`）与 `--ts-bigint` TypeScript 绑定、无损注释保留格式化（`axiom fmt` 与 `axiom lsp`）、异步 LSP（`definition`、`completion`、`documentSymbol`、实时 `AX003`）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v12-sound-records-invariants-and-decimal-discipline`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
 
-`1.1.0` 有意聚焦于**纯函数、无递归、无 `Float` 的确定性核心**：IEEE-754 `Float` 与递归/暂不支持载荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，宿主 `effect` 实现位于 SMT 证明边界之外。
+`1.2.0` 有意聚焦于**纯函数、无递归、无 `Float` 的确定性核心**：IEEE-754 `Float` 与递归/暂不支持载荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，宿主 `effect` 实现位于 SMT 证明边界之外。
 
 ---
 
@@ -89,22 +89,24 @@ cargo run -p axiom-cli -- solver-info --json
 cargo run -p axiom-cli -- verify \
   crates/axiom-diagnostics/ax/gate_policy.ax \
   examples/escrow_ledger.ax \
+  examples/multi_file_ledger/ledger.ax \
   examples/rbac_policy.ax \
   examples/rate_limiter.ax \
-  --strict --check-contract-strength --fail-on-weak \
+  --strict --check-contract-strength --fail-on-weak --max-mutants 10 \
   --emit-cert release_gate.cert.json
 cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 
 # （可选）输出 SARIF 2.1.0（规则 AX001–AX009）供 GitHub Code Scanning / CI 使用
 cargo run -p axiom-cli -- verify examples/escrow_ledger.ax --strict --format sarif
 
-# 3. 提取 ?hole 任务并运行内置单步自愈闭环
+# 3. 提取 ?hole 任务（HoleTask v2）并运行内置单步自愈闭环（加 --apply 原地保留注释回填）
 cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
-cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3
+cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --apply
 
-# 4. 输出已验证的 Rust、TypeScript FFI 声明与 WebAssembly Component WIT
+# 4. 输出已验证的 Rust、TypeScript FFI（--ts-bigint）、独立 C-ABI 适配器与 WebAssembly Component WIT
 cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
-cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang ts --ts-bigint
+cargo run -p axiom-cli -- export-ffi examples/escrow_ledger.ax --lang rust-adapter
 cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 
 # 5. 无损格式化 .ax 文件：100% 保留 // 与 /* ... */ 注释、空行、声明顺序与惯用 if/else
@@ -143,14 +145,15 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | 示例文件 | 业务域 | 涵盖特性 |
 | :--- | :--- | :--- |
 | [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | 金融托管账本 | `Decimal`、Record `invariant`、`Enum`、`ghost fn`、`if / else` |
+| [`examples/multi_file_ledger/ledger.ax`](examples/multi_file_ledger/ledger.ax) | 多文件账本 | `import "types.ax";`、嵌套 Record 不变式、`Enum(Decimal)`、`Record == Record`、条件翻转变异 |
 | [`examples/rbac_policy.ax`](examples/rbac_policy.ax) | 访问控制 (RBAC) | 非递归 `Enum`、Record `invariant`、`match` / `if / else` |
 | [`examples/rate_limiter.ax`](examples/rate_limiter.ax) | 令牌桶限流器 | Record `invariant`、`ghost fn`、`if / else` |
 | [`examples/hole_quickstart.ax`](examples/hole_quickstart.ax) | 打洞自愈入门 | `safe_abs(x: Int) -> Int` 含 `?abs_hole`，可通过 `pool solve --engine mock` 求解 |
 | [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | 自举门禁策略 | 11 变体 `GateStatus`，Z3 证明 + 变异检验 |
-| [`examples/transfer.ax`](examples/transfer.ax) | 账户转账服务 | 显式 `effect`（`Database`、`Clock`、`AuditLog`） |
+| [`examples/transfer.ax`](examples/transfer.ax) | 账户转账服务 | Z3 证明核心 `compute_transfer` + 效应外壳 `execute_transfer`（`Database`、`Clock`、`AuditLog`，零 `Expr::Raw`） |
 | [`examples/game_loop.ax`](examples/game_loop.ax) | 单帧游戏主循环 | 不可变状态更新 + `Render` / `Input` 效应 |
 | [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15 函数游戏内核 + 零 GC 双缓冲 C# 桥接（[说明](examples/game_survivor/README.md)） |
-| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 200 函数压力测试 | 大规模模块验证与打洞池基准（[报告](examples/benchmark_200/Benchmark_ax.md)） |
+| [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 历史压力测试夹具 | v11/v12 前采样阶段的 171 样板 + 29 独立公式夹具（[准确性说明](examples/benchmark_200/Benchmark_ax.md)） |
 
 ---
 
@@ -207,5 +210,5 @@ Axiom `v1.1.0` 明确披露其可信边界。在依赖证明结果前请清楚�
 
 - **贡献指南**：本地环境搭建、CI 门禁与契约锁定规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - **Agent 操作规范**：仓库命令、工程硬规则与 Crate 地图见 [AGENTS.md](AGENTS.md)。
-- **变更日志**：版本发布记录（`v1.1.0`，验证 Profile `v11`）见 [CHANGELOG.md](CHANGELOG.md)。
+- **变更日志**：版本发布记录（`v1.2.0`，验证 Profile `v12`）见 [CHANGELOG.md](CHANGELOG.md)。
 - **开源许可**：采用 [MIT License](LICENSE)。

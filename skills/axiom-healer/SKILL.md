@@ -53,7 +53,8 @@ description: Axiom SMT 反例自愈 Agent 指南。用于解析 DiagnosticReport
 ```
 
 - `obligations`（空时省略）：逐条证明义务诊断，包含 `RequiresWellFormedness`、`PreconditionSatisfiability`、`DivByZero`、`Overflow`、`DecimalScale`、`EnsuresClause(usize)`、`TypeInvariant(String)`。
-- `falsification`（未开启 `--check-contract-strength` 时省略）：契约强度/变异测试结果，`status` 为 `Strong`、`WeakContract` 或 `Skipped`。
+- `falsification`（未开启 `--check-contract-strength` 时省略）：契约强度/变异测试结果，`status` 为 `Strong`、`WeakContract` 或 `Skipped`，`v1.2.0` 新增 `if`-条件边界翻转变异（`condition: ...`）与 `mutants_total_generated`（截断时在 `summary` 标注）。
+- 使用 `axiom pool solve --apply` 可在修复验证通过后保留注释原地回填；遇到 `Decimal`/`Int` 混用报错时仅允许 `*`/`/`，加减取模需统一类型（`0.0d`）。
 
 ---
 

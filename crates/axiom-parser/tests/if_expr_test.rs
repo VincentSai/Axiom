@@ -286,8 +286,14 @@ fn legacy_if_without_else_and_invalid_else_fall_back_to_raw() {
     let transfer_source = include_str!("../../../examples/transfer.ax");
     let transfer_module =
         parse_module(transfer_source).expect("examples/transfer.ax must continue to parse");
-    assert_eq!(transfer_module.functions.len(), 1);
-    assert!(matches!(transfer_module.functions[0].body, Expr::Raw(_)));
+    assert_eq!(transfer_module.functions.len(), 3);
+    assert!(
+        transfer_module
+            .functions
+            .iter()
+            .all(|f| !matches!(f.body, Expr::Raw(_))),
+        "rewritten examples/transfer.ax must contain zero Expr::Raw bodies"
+    );
 }
 
 #[test]

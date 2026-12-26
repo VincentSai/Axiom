@@ -2,7 +2,7 @@
 
 ---
 
-# Axiom 语言语法与语义规范 (Language Specification v1.1.0)
+# Axiom 语言语法与语义规范 (Language Specification v1.2.0)
 
 ---
 
@@ -11,6 +11,7 @@
 - **注释**：单行 `//`，多行 `/* ... */`
 - **标识符**：小写驼峰或蛇形命名 `variable_name`，类型与 Effect 采用大驼峰 `TypeName`
 - **代码块**：强制使用大括号 `{ ... }`，分号 `;` 为语句分隔符（代码块最后一个表达式自动作为返回值）。
+- **多文件模块导入 (`import`)**：文件顶层或声明之间支持 `import "path/to/types.ax";`（分号可选），由 `axiom_parser::load_module_with_imports` 按拓扑顺序递归解析并去重（支持菱形依赖），自动检测循环导入与路径越界并 Fail-Closed 报错；无损格式化器 `axiom fmt` 会完整保留 `import` 行及其周围注释。
 
 ---
 
@@ -20,56 +21,69 @@ Axiom 拥有严格的静态类型系统，所有数据均为**不可变（Immuta
 
 ### 2.1 原生类型 (Primitive Types)
 - `Int` (64位有符号整数)
-- `Float` (64位浮点数)
-- `Decimal` (高精度定点/货币数)
+- `Float` (64位浮点数；在契约验证下 Fail-Closed 跳过，不可与 `Decimal` 混用)
+- `Decimal` (高精度定点/货币数，底层为 `i64` 微元，`scale = 1_000_000`；字面量使用 `d` / `m` 后缀，如 `0.0d`、`10.5d`)
 - `Bool` (`true` | `false`)
 - `String` (UTF-8 不可变文本)
 - `()` (Unit 类型)
 
+#### 严格的 `Decimal` / `Int` 运算纪律 (`v1.2.0`)
+- **禁止混用 `Decimal` 与 `Float`**：任何运算、比较或赋值混用都会被静态类型检查拒绝（`TypeError`）。
+- **禁止混用 `Decimal` 与 `Int` 的加/减/取模**：`+`、`-`、`%` 以及比较运算符要求两侧同为 `Decimal` 或同为 `Int`。
+- **仅允许 `Decimal` 与 `Int` 的 `*` / `/`（缩放/除权）**：乘法与除法允许 `Decimal * Int`、`Int * Decimal` 与 `Decimal / Int`（转译器与 SMT 编码器严格保持 `i64` 微元缩放语义与防溢出检查）。
+
 ### 2.2 代数数据类型 (ADT)
 
-#### 记录类型 (Product Type / Record) 与类型不变式 (`invariant`)
+#### 记录类型 (Product Type / Record)、嵌套不变式与结构相等
 ```rust
 type Point = {
-    x: Float,
-    y: Float,
+    x: Decimal,
+    y: Decimal,
 }
 
 // 不可变更新 (Record Update)
-let p1 = Point { x: 1.0, y: 2.0 };
-let p2 = { ...p1, x: 3.0 }; // 生成新对象，不修改 p1
+let p1 = Point { x: 1.0d, y: 2.0d };
+let p2 = { ...p1, x: 3.0d }; // 生成新对象，不修改 p1
 
 // 带类型不变式 (Record Invariant)
 type Account = {
     id: Int,
     balance: Decimal,
 } invariant {
-    balance >= 0.0,
-    self.id >= 0,
+    balance >= 0.0d,
+    self.id > 0,
+}
+
+// 嵌套 Record：Wallet 自动继承 primary 与 reserve 各自的 Account invariant
+type Wallet = {
+    primary: Account,
+    reserve: Account,
+} invariant {
+    primary.id != reserve.id,
 }
 ```
 - `invariant { ... }` 子句求值类型必须为 `Bool`，字段支持裸写（`balance`）或通过 `self.` 引用（`self.id`）。
-- 在形式化验证中，Record 参数的 `invariant` 自动注入为前置假设（`requires`），Record 返回值的 `invariant` 自动注入为后置证明义务（`ObligationKind::TypeInvariant(type_name)`）。
+- **递归 / 嵌套 / 调用点 / 局部不变式 (`v1.2.0`)**：
+  - Record 参数与嵌套字段的 `invariant` 自动递归注入为前置假设（`requires`）。
+  - Record 返回值、局部 `let` 绑定（`RecordInit` 与 `RecordUpdate`）以及纯函数调用点传入的 Record 实参，均会生成 `ObligationKind::TypeInvariant(type_name)` 证明义务。
+- **结构相等 (`Record == Record`)**：`v1.2.0` 的 SMT 编码器与类型检查器支持相同 Record 类型的结构化 `==` / `!=` 比较（递归展开到所有支持字段）。
 - 在 Rust 转译（`axiom-transpiler`）中，不含 `ghost fn` 调用的参数与返回值 Record 不变式会生成对应的运行时 `debug_assert!` 断言；含 `ghost fn` 调用的子句在代码生成阶段被擦除。
 
-#### 和类型 (Sum Type / Enum)
+#### 和类型 (Sum Type / Enum) 与 Record 载荷
 ```rust
-type Shape =
-    | Circle(radius: Float)
-    | Rectangle(width: Float, height: Float)
-    | Point
-```
+type Fee =
+    | Flat(amount: Decimal)
+    | Free
 
-#### 泛型标准库类型
-```rust
-type Option<T> =
-    | Some(value: T)
-    | None
-
-type Result<T, E> =
-    | Ok(data: T)
-    | Err(error: E)
+type Event =
+    | Transfer(pair: Account)
+    | Cancelled
 ```
+- 支持无递归、载荷为 `Int`、`Decimal`、`Bool`、其他受支持 `Enum` 或受支持 **`Record`** 的代数枚举（`declare-datatype` 拓扑序编码）。
+- 递归定义或包含 `Float` / `String` 等不支持载荷的 `Enum` 一律 Fail-Closed 跳过。
+
+#### 内置泛型容器类型
+语言内置 `Option<T>`（`Some(value)` / `None`）、`Result<T, E>`（`Ok(value)` / `Err(error)`）与 `List<T>` 泛型容器类型供签名、字段与 `effect` 操作使用。用户源码**不支持**声明自定义泛型类型（例如暂不支持 `type MyOption<T> = ...` 语法）。
 
 ### 2.3 重复声明检查 (Duplicate-Declaration Rules)
 静态类型检查器（`crates/axiom-diagnostics/src/typecheck.rs`）在验证前强制拒绝模块内的重复声明（返回 `TypeError`）：
@@ -115,18 +129,23 @@ fn load_config(path: String): Result<Config, ConfigError>
 - `ensures { ... }`：后置条件，函数实现必须保证，可访问特殊变量 `result`。
 
 ```rust
-fn divide(numerator: Float, denominator: Float) -> Float
+fn divide_decimal(numerator: Decimal, denominator: Decimal) -> Decimal
     requires {
-        denominator != 0.0,
+        denominator != 0.0d,
+        numerator >= -1000000000.0d,
+        numerator <= 1000000000.0d,
+        denominator >= -1000000000.0d,
+        denominator <= 1000000000.0d,
     }
     ensures {
-        // 后置检查
         result * denominator == numerator
     }
 {
     numerator / denominator
 }
 ```
+
+> 注：IEEE-754 `Float` 在契约验证下会触发 Fail-Closed `Skipped`；需要 Z3 形式化证明的精确算术与货币计算请统一使用定点 `Decimal`（`0.0d`）。
 
 ### 4.1 幽灵辅助函数 (`ghost fn`)
 `ghost fn` 用于封装仅在规约验证中使用的纯逻辑（如守恒关系或抽象状态计算）：
@@ -138,8 +157,9 @@ ghost fn total_balance(a: Account, b: Account) -> Decimal {
 
 fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
     requires {
-        amount > 0.0,
+        amount > 0.0d,
         from.balance >= amount,
+        to.balance + amount <= 1000000000.0d,
     }
     ensures {
         total_balance(result.from, result.to) == total_balance(from, to),
@@ -165,10 +185,10 @@ fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
 - `HealStepRecord.failed_obligations`
 - `CascadeFailure.failed_obligations`
 
-### 4.3 契约强度检查 (`--check-contract-strength`)
-运行 `axiom verify <file> --check-contract-strength`（可与 `--json`、`--strict` 组合）会对函数体执行确定性 AST 变异检验（Contract Falsification），防止过于宽松的契约（如 `ensures { true }`）伪装成有效证明：
-- **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零、`RecordInit`、`RecordUpdate` 与 `Call` 参数表达式变异，并优先调度 `"swap if/else branches"`（脱糖后的 `Bool` `match` 分支互换）与 `"drop logical negation (!)"` 高信号变异（排在 `MAX_MUTANTS` 截断之前）。
-- **报告结构 (`FalsificationReport`)**：包含 `status`（`Strong` | `WeakContract` | `Skipped`）、`mutants_tested`、`mutants_killed`、`surviving_mutants`（`{ mutation, mutated_expr, proof_level }`）与 `summary`。
+### 4.3 契约强度检查 (`--check-contract-strength` / `--max-mutants`)
+运行 `axiom verify <file> --check-contract-strength [--max-mutants <n>]`（可与 `--json`、`--strict`、`--fail-on-weak` 组合）会对函数体执行确定性 AST 变异检验（Contract Falsification），防止过于宽松的契约（如 `ensures { true }`）伪装成有效证明：
+- **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零、单位 `Enum` 变体替换、`RecordInit`、`RecordUpdate` 与 `Call` 参数表达式变异；`v1.2.0` 新增 **`if`-条件边界翻转变异（`condition: ...`）**，并将 `"swap if/else branches"`（脱糖后的 `Bool` `match` 分支互换）、`"drop logical negation (!)"` 与高信号 `condition:` 翻转排在 `max_mutants`（默认 `DEFAULT_MAX_MUTANTS = 10`）截断之前。
+- **报告结构 (`FalsificationReport`)**：包含 `status`（`Strong` | `WeakContract` | `Skipped`）、`mutants_tested`、`mutants_killed`、`mutants_total_generated`（截断时 `summary` 会显式标注 `(truncated from N generated)`）、`surviving_mutants`（`{ mutation, mutated_expr, proof_level }`）与 `summary`。
 - 若存在存活变异体，输出 `FalsificationStatus::WeakContract` 并在人类可读日志中打印 `WEAK CONTRACT WARNING`。
 
 ---
@@ -180,19 +200,19 @@ fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
 ```rust
 fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
     requires {
-        income >= 0.0,
-        rate >= 0.0 && rate <= 1.0,
+        income >= 0.0d,
+        rate >= 0.0d && rate <= 1.0d,
     }
     ensures {
-        result >= 0.0
+        result >= 0.0d
     }
 {
     ?tax_calculator_logic
 }
 ```
 
-### 编译器生成的打洞任务描述协议 (JSON Schema)
-以第 4.1 节中引用 Record `invariant` 与 `ghost fn` 的 `transfer` 打洞任务为例：
+### 编译器生成的打洞任务描述协议 (`HoleTask` v2 JSON Schema)
+自 `v1.2.0` 起，`HoleTask`（由 `axiom-hole-extractor` 生成）扩展了 4 个按需填充的可选上下文数组（为空时省略），让隔离 Worker 无需读取整仓即可准确填洞：
 
 ```json
 {
@@ -207,13 +227,13 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
   "return_type": "TransferResult",
   "allowed_effects": [],
   "contracts": {
-    "requires": ["amount > 0.0", "from.balance >= amount"],
+    "requires": ["amount > 0.0d", "from.balance >= amount"],
     "ensures": ["total_balance(result.from, result.to) == total_balance(from, to)"]
   },
   "type_invariants": [
     {
       "type_name": "Account",
-      "invariants": ["balance >= 0.0", "self.id >= 0"]
+      "invariants": ["balance >= 0.0d", "self.id > 0"]
     }
   ],
   "ghost_helpers": [
@@ -222,10 +242,16 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
       "signature": "ghost fn total_balance(a: Account, b: Account) -> Decimal",
       "body": "a.balance + b.balance"
     }
-  ]
+  ],
+  "type_definitions": [
+    { "name": "Account", "kind": "record", "definition": "type Account = { id: Int, balance: Decimal }" }
+  ],
+  "effect_signatures": [],
+  "available_helpers": [],
+  "local_bindings": []
 }
 ```
-> 注：`type_invariants` 与 `ghost_helpers` 为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。当目标函数不涉及带 `invariant` 的 Record 或未在契约中引用 `ghost fn`（如上文 `calculate_tax`）时，这两个字段不会出现在序列化 JSON 中。
+> 注：`type_invariants`、`ghost_helpers`、`type_definitions`、`effect_signatures`、`available_helpers` 与 `local_bindings` 均为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。
 
 ---
 
@@ -234,11 +260,11 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
 所有的分支判断优先采用穷尽模式匹配（Exhaustive Matching）：
 
 ```rust
-fn area(shape: Shape) -> Float {
+fn area(shape: Shape) -> Decimal {
     match shape {
-        Shape.Circle(r) => 3.14159265 * r * r,
+        Shape.Circle(r) => 3.141592d * r * r,
         Shape.Rectangle(w, h) => w * h,
-        Shape.Point => 0.0,
+        Shape.Point => 0.0d,
     }
 }
 ```
@@ -276,9 +302,11 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.1.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v11-functional-records-and-enum-datatypes`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
-- `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
-- `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.2.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v12-sound-records-invariants-and-decimal-discipline`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、`import` 声明、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
+- `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--max-mutants <n>] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件（含 `import` 依赖解析）或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--max-mutants <n>` 控制每个函数的最大变异测试数（默认 `10`）；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。
-- `axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--json]`：调用内置零额外 Rust 依赖的通用 LLM 综合与自愈引擎（`crates/axiom-agent-pool/src/llm.rs`）填充 `?hole`。`openai` 默认 `gpt-4o-mini`（`OPENAI_API_KEY`）、`anthropic` 默认 `claude-sonnet-4-20250514`（`ANTHROPIC_API_KEY`）、`gemini` 默认 `gemini-2.5-flash`（`GEMINI_API_KEY` / `GOOGLE_API_KEY`，密钥严格通过 `x-goog-api-key` 请求头传递）、`ollama` 默认 `qwen2.5-coder:7b`（`http://127.0.0.1:11434/v1/chat/completions`，免密钥）、`openai-compat`（别名 `http`、`custom`）通过 `--base-url` / `AXIOM_LLM_BASE_URL` 与可选 `--api-key-env` / `AXIOM_LLM_API_KEY` 接入（其余云端提供方均支持 `AXIOM_LLM_API_KEY` 回退）。所有 LLM 生成候选均视为完全不可信输入，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）。
-- `axiom lsp`：内置零依赖 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）以及保留注释的文档格式化（`textDocument/formatting`）。
+- `axiom export-ffi <file> --lang <ts|c|rust|rust-adapter> [-o <output>] [--guard <name>] [--self-contained] [--ts-bigint]`：生成 TypeScript `.d.ts`（`--ts-bigint` 输出 `bigint` 微元类型与 `AXIOM_DECIMAL_SCALE = 1_000_000n`）、C `.h`、Rust C-ABI 胶水或零 shim 独立 C-ABI 适配器（`--lang rust-adapter` / `--self-contained`）。
+- `axiom export-wit <file> [-o <output>] [--package <pkg>] [--guest-rust]`：生成 WebAssembly Component Model (`.wit`) 接口（自动生成 `type decimal = s64;` 别名）及可选 Rust guest 绑定胶水。
+- `axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--apply] [--json]`：调用内置零额外 Rust 依赖的通用 LLM 综合与自愈引擎（`crates/axiom-agent-pool/src/llm.rs`）填充 `?hole`。传入 **`--apply`** 可在验证通过后以保留注释的源码补丁直接回填 `.ax` 原文件。所有 LLM 生成候选均视为完全不可信输入，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）。
+- `axiom lsp`：内置零依赖异步 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、**实时 `AX003` 效应违例诊断**、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）、**跳转到定义（`textDocument/definition`）**、**自动补全（`textDocument/completion`）**、**文档符号大纲（`textDocument/documentSymbol`）**以及保留注释的文档格式化（`textDocument/formatting`）。

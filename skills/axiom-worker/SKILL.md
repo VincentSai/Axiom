@@ -57,6 +57,9 @@ match state {
 3. **`failed_obligations`**（`Vec<ObligationReport>`，出现在 `SubmitOutcomeDto`、`HealStepRecord` 与 `CascadeFailure` 中；完整诊断对应 `DiagnosticReport.obligations`）
    - 每条记录含 `{ id, kind, description, outcome }`。
    - 迭代修复时优先定位 `outcome` 为 `Failed { counter_example }` 的条目，按 `kind`（如 `DivByZero`、`Overflow`、`DecimalScale`、`EnsuresClause(i)`、`TypeInvariant(TypeName)`）定向补齐守卫或修正公式，避免盲改已通过分支。
+4. **`HoleTask` v2 扩展上下文（`v1.2.0`，为空时省略）**
+   - `type_definitions`、`effect_signatures`、`available_helpers`、`local_bindings` 会按需附带目标函数引用的 ADT/Effect/可用纯函数与局部绑定；使用 `axiom pool solve --apply` 可在验证通过后保留注释直接回填原文件。
+   - 严格遵守 `Decimal`/`Int` 纪律：字面量带 `d` 后缀（`0.0d`），`Decimal` 与 `Int` 仅允许 `*`/`/`，禁混 `Float`。
 
 ---
 

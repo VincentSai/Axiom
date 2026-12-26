@@ -74,11 +74,12 @@ python examples/benchmark_eval/eval_runner.py --mode count --tasks 5
 ## 📊 三、已在本地完成 100% 真实实机编译的配套基准
 
 除了等待通过 API Key 批量调用的在线评测外，Axiom 本地编译器与验证器已完成以下实打实通过的代码资产：
-1. **200 函数真实业务验证**：
+1. **200 函数历史早期压力测试夹具 (Historical Early-Stage Stress Fixture)**：
+   > **⚠️ 准确性声明 (Accuracy Notice — v1.2.0)**：`examples/benchmark_200/ax/engine_200.ax` 仅是**历史早期压力测试夹具**，由 **171 个模板化样板函数**与 **29 个独立 RPG 公式**构成，其 `200/200` 历史记录产生于 **v11/v12 64 位溢出强制检查之前的早期离散采样阶段**，**并非**“200 个真实 Z3 证明业务函数”基准。当前 `v1.2.0` 的真实 Z3 形式化证明与变异检验请以 `examples/escrow_ledger.ax`、`examples/multi_file_ledger/ledger.ax`、`examples/transfer.ax` 及 `crates/axiom-diagnostics/ax/gate_policy.ax` 为准。
    ```powershell
    cargo run -p axiom-cli -- verify examples/benchmark_200/ax/engine_200.ax
    ```
-   👉 **实机运行退出码 0，200/200 全部通过**。
+   👉 *历史早期采样运行记录（非当前 v12 Z3 `--strict` 证明基准）*。
 2. **旗舰游戏内核 Rust 原生机器码编译**：
    ```powershell
    cargo run -p axiom-cli -- emit-rust examples/game_loop.ax -o game_loop.rs

@@ -1,5 +1,7 @@
 # 📊 200-Functions 业务函数 Axiom 打洞流水线实验记录 (Benchmark_ax.md)
 
+> **⚠️ 准确性声明 (Accuracy Notice — v1.2.0)**: `examples/benchmark_200/ax/engine_200.ax` 是一个**历史早期压力测试夹具 (historical early-stage stress fixture)**，由 **171 个模板化样板函数 (templated boilerplate functions)** 与 **29 个独立 RPG 公式**组成，最初在 **v11/v12 64 位溢出强制检查上线前的早期离散采样 (discrete sampling)** 阶段记录。它**不是**“200 个真实 Z3 形式化证明业务函数”的基准测试。请勿将下文历史 `200/200 Sampled` 记录解读为当前 `v1.2.0` (`axiom-smt-v12-sound-records-invariants-and-decimal-discipline`) 下的 Z3 证明结果；真实 Z3 证明与强契约变异检验示例请参见 [`examples/escrow_ledger.ax`](../escrow_ledger.ax)、[`examples/multi_file_ledger/ledger.ax`](../multi_file_ledger/ledger.ax) 与 [`examples/transfer.ax`](../transfer.ax)。
+
 > **实验目标**：按照 [`SPEC_200.md`](./SPEC_200.md) RPG 游戏引擎需求，通过 **`/axiom-pipeline` 打洞流水线** 实现 200 个业务函数，并与传统多 Agent 模式进行横向对比。
 
 ---

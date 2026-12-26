@@ -1,0 +1,23 @@
+// Shared domain types for the multi-file ledger showcase.
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+// Nested Record invariant: both sub-accounts enforce Account invariants.
+type Wallet = {
+    primary: Account,
+    reserve: Account,
+} invariant {
+    primary.id != reserve.id,
+}
+
+// Enum carrying an exact fixed-point Decimal payload.
+type Fee =
+    | Flat(amount: Decimal)
+    | Free

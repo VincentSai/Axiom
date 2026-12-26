@@ -64,7 +64,11 @@ fn transfer_example_checks_and_resolves_mock_handlers() {
         .expect("transfer example should parse");
     check_module_effects(&module).expect("transfer effects should be valid");
 
-    let transfer = &module.functions[0];
+    let transfer = module
+        .functions
+        .iter()
+        .find(|f| f.name == "execute_transfer")
+        .expect("transfer example should contain execute_transfer");
     assert_eq!(transfer.effects, ["Database", "Clock", "AuditLog"]);
 
     let mut handlers = HandlerRegistry::new();
