@@ -107,6 +107,14 @@ impl ModuleCapabilityMap {
                 });
             };
 
+            let mut expanded_invariants = Vec::new();
+            for param in &func.params {
+                expanded_invariants
+                    .extend(module.expand_record_invariants_for_var(&param.name, &param.ty));
+            }
+            expanded_invariants
+                .extend(module.expand_record_invariants_for_var("result", &func.return_type));
+
             extract_calls(&func.body);
             for req in &func.requires {
                 extract_calls(req);
@@ -114,10 +122,18 @@ impl ModuleCapabilityMap {
             for ens in &func.ensures {
                 extract_calls(ens);
             }
+            for inv in &expanded_invariants {
+                extract_calls(inv);
+            }
 
             let mut type_env = TypeEnv::new(module, Some(func));
 
-            let local_float = function_has_local_unsupported_float(func, module, &mut type_env);
+            let local_float = function_has_local_unsupported_float(
+                func,
+                module,
+                &expanded_invariants,
+                &mut type_env,
+            );
             let has_decimal = function_has_decimal_usage(func, module, &mut type_env);
             let may_overflow = function_may_overflow(func, module, &mut type_env);
 
@@ -246,8 +262,72 @@ impl ModuleCapabilityMap {
 // 局部特征递归检测辅助函数
 // ---------------------------------------------------------------------------
 
+/// Recursively checks whether a type contains `Type::Float` directly, inside
+/// generic container arguments (`List<Float>`, `Option<Float>`, `Result<..., Float>`),
+/// or within referenced `Record` fields / `Enum` variant payloads, guarded against cycles.
+pub fn type_contains_float(ty: &Type, module: &Module, visiting: &mut HashSet<String>) -> bool {
+    match ty {
+        Type::Float => true,
+        Type::Custom(name) => {
+            let trimmed = name.trim();
+            if trimmed == "Float" {
+                return true;
+            }
+            if let Some(open) = trimmed.find('<') {
+                if trimmed.ends_with('>') {
+                    let inner = &trimmed[open + 1..trimmed.len() - 1];
+                    let mut depth = 0usize;
+                    let mut start = 0usize;
+                    for (i, c) in inner.char_indices() {
+                        match c {
+                            '<' | '(' => depth += 1,
+                            '>' | ')' => depth = depth.saturating_sub(1),
+                            ',' if depth == 0 => {
+                                let arg = inner[start..i].trim();
+                                if type_contains_float(
+                                    &Type::Custom(arg.to_string()),
+                                    module,
+                                    visiting,
+                                ) {
+                                    return true;
+                                }
+                                start = i + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let last = inner[start..].trim();
+                    if type_contains_float(&Type::Custom(last.to_string()), module, visiting) {
+                        return true;
+                    }
+                }
+            }
+            if !visiting.insert(trimmed.to_string()) {
+                return false;
+            }
+            let found = module.types.iter().any(|def| match def {
+                crate::TypeDef::Record { name, fields, .. } if name == trimmed => fields
+                    .iter()
+                    .any(|f| type_contains_float(&f.ty, module, visiting)),
+                crate::TypeDef::Enum { name, variants } if name == trimmed => {
+                    variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|f| type_contains_float(&f.ty, module, visiting))
+                    })
+                }
+                _ => false,
+            });
+            visiting.remove(trimmed);
+            found
+        }
+        _ => false,
+    }
+}
+
 fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
     match expr {
+        Expr::Literal(Literal::Float(_)) => true,
         Expr::Ident(name) => type_env.lookup(name) == Some(Type::Float),
         Expr::Call { callee, args } => {
             if let Expr::Ident(fn_name) = callee.as_ref() {
@@ -257,7 +337,7 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
                     .iter()
                     .find(|f| &f.name == fn_name)
                 {
-                    if f.return_type == Type::Float {
+                    if type_contains_float(&f.return_type, type_env.module(), &mut HashSet::new()) {
                         return true;
                     }
                 }
@@ -274,8 +354,16 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
             {
                 return true;
             }
-            expr_contains_float_operation(left, type_env)
-                || expr_contains_float_operation(right, type_env)
+            let left_is_decimal_ctx_lit = matches!(left.as_ref(), Expr::Literal(Literal::Float(_)))
+                && rt == Some(Type::Decimal);
+            let right_is_decimal_ctx_lit =
+                matches!(right.as_ref(), Expr::Literal(Literal::Float(_)))
+                    && lt == Some(Type::Decimal);
+            let left_tainted =
+                !left_is_decimal_ctx_lit && expr_contains_float_operation(left, type_env);
+            let right_tainted =
+                !right_is_decimal_ctx_lit && expr_contains_float_operation(right, type_env);
+            left_tainted || right_tainted
         }
         Expr::UnaryOp { op, operand } => {
             if *op == UnaryOperator::Negate && type_env.infer_type(operand) == Some(Type::Float) {
@@ -312,11 +400,7 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
             for arm in arms {
                 let mut child_env = type_env.clone();
                 child_env.push_scope();
-                if let Pattern::Ident(ref id) = arm.pattern {
-                    if let Some(ref ty) = target_ty {
-                        child_env.insert(id.clone(), ty.clone());
-                    }
-                }
+                child_env.bind_pattern_into(&arm.pattern, target_ty.as_ref());
                 if expr_contains_float_operation(&arm.body, &mut child_env) {
                     return true;
                 }
@@ -348,13 +432,18 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
 
 fn function_has_local_unsupported_float(
     func: &FunctionDecl,
-    _module: &Module,
+    module: &Module,
+    expanded_invariants: &[Expr],
     type_env: &mut TypeEnv,
 ) -> bool {
-    if func.return_type == Type::Float {
+    if type_contains_float(&func.return_type, module, &mut HashSet::new()) {
         return true;
     }
-    if func.params.iter().any(|p| p.ty == Type::Float) {
+    if func
+        .params
+        .iter()
+        .any(|p| type_contains_float(&p.ty, module, &mut HashSet::new()))
+    {
         return true;
     }
     if expr_contains_float_operation(&func.body, type_env) {
@@ -367,6 +456,11 @@ fn function_has_local_unsupported_float(
     }
     for ens in &func.ensures {
         if expr_contains_float_operation(ens, type_env) {
+            return true;
+        }
+    }
+    for inv in expanded_invariants {
+        if expr_contains_float_operation(inv, type_env) {
             return true;
         }
     }
@@ -599,5 +693,247 @@ mod tests {
         assert!(summary.has_decimal);
         assert!(summary.is_pure);
         assert!(!summary.transitive_float_tainted);
+    }
+
+    #[test]
+    fn test_record_with_float_field_and_generics_taint_function() {
+        let module = Module {
+            types: vec![
+                crate::TypeDef::Record {
+                    name: "Metrics".into(),
+                    fields: vec![crate::FieldDef {
+                        name: "ratio".into(),
+                        ty: Type::Float,
+                    }],
+                    invariants: vec![],
+                },
+                crate::TypeDef::Enum {
+                    name: "Reading".into(),
+                    variants: vec![crate::VariantDef {
+                        name: "Sample".into(),
+                        fields: vec![crate::FieldDef {
+                            name: "v".into(),
+                            ty: Type::Custom("Option<Float>".into()),
+                        }],
+                    }],
+                },
+            ],
+            effects: vec![],
+            functions: vec![
+                FunctionDecl {
+                    name: "use_metrics".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "m".into(),
+                        ty: Type::Custom("Metrics".into()),
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Literal(Literal::Int(1)),
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "use_reading".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "r".into(),
+                        ty: Type::Custom("Reading".into()),
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Literal(Literal::Int(1)),
+                    is_ghost: false,
+                },
+            ],
+        };
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        assert!(cap_map.is_transitive_float_tainted("use_metrics"));
+        assert!(cap_map.is_transitive_float_tainted("use_reading"));
+        assert!(type_contains_float(
+            &Type::Custom("Result<String, List<Float>>".into()),
+            &module,
+            &mut HashSet::new()
+        ));
+    }
+
+    #[test]
+    fn test_record_invariant_float_and_calls_taint_function() {
+        let module = Module {
+            types: vec![
+                crate::TypeDef::Record {
+                    name: "FloatInv".into(),
+                    fields: vec![crate::FieldDef {
+                        name: "n".into(),
+                        ty: Type::Int,
+                    }],
+                    invariants: vec![Expr::BinaryOp {
+                        left: Box::new(Expr::Literal(Literal::Float(0.1))),
+                        op: BinaryOperator::LessThan,
+                        right: Box::new(Expr::Literal(Literal::Float(0.2))),
+                    }],
+                },
+                crate::TypeDef::Record {
+                    name: "GhostInv".into(),
+                    fields: vec![crate::FieldDef {
+                        name: "n".into(),
+                        ty: Type::Int,
+                    }],
+                    invariants: vec![Expr::Call {
+                        callee: Box::new(Expr::Ident("helper_float".into())),
+                        args: vec![Expr::Ident("n".into())],
+                    }],
+                },
+                crate::TypeDef::Record {
+                    name: "ExtInv".into(),
+                    fields: vec![crate::FieldDef {
+                        name: "n".into(),
+                        ty: Type::Int,
+                    }],
+                    invariants: vec![Expr::Call {
+                        callee: Box::new(Expr::Ident("mystery_ext".into())),
+                        args: vec![Expr::Ident("n".into())],
+                    }],
+                },
+            ],
+            effects: vec![],
+            functions: vec![
+                FunctionDecl {
+                    name: "helper_float".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "x".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::Bool,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::BinaryOp {
+                        left: Box::new(Expr::Literal(Literal::Float(0.1))),
+                        op: BinaryOperator::GreaterThan,
+                        right: Box::new(Expr::Literal(Literal::Float(0.0))),
+                    },
+                    is_ghost: true,
+                },
+                FunctionDecl {
+                    name: "f_float_inv".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "a".into(),
+                        ty: Type::Custom("FloatInv".into()),
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Literal(Literal::Int(0)),
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "f_ret_ghost_inv".into(),
+                    params: vec![],
+                    return_type: Type::Custom("GhostInv".into()),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::RecordInit {
+                        ty_name: Some("GhostInv".into()),
+                        fields: vec![("n".into(), Expr::Literal(Literal::Int(1)))],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "f_ext_inv".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "e".into(),
+                        ty: Type::Custom("ExtInv".into()),
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Literal(Literal::Int(0)),
+                    is_ghost: false,
+                },
+            ],
+        };
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        assert!(cap_map.is_transitive_float_tainted("f_float_inv"));
+        assert!(cap_map
+            .get("f_ret_ghost_inv")
+            .unwrap()
+            .direct_callees
+            .contains("helper_float"));
+        assert!(cap_map.is_transitive_float_tainted("f_ret_ghost_inv"));
+        assert!(cap_map.has_unknown_external_callees("f_ext_inv"));
+    }
+
+    #[test]
+    fn test_decimal_contextual_literal_does_not_taint_but_bare_float_does() {
+        let module = Module {
+            types: vec![crate::TypeDef::Record {
+                name: "Account".into(),
+                fields: vec![crate::FieldDef {
+                    name: "balance".into(),
+                    ty: Type::Decimal,
+                }],
+                invariants: vec![Expr::BinaryOp {
+                    left: Box::new(Expr::Ident("balance".into())),
+                    op: BinaryOperator::GreaterThanOrEqual,
+                    right: Box::new(Expr::Literal(Literal::Float(0.0))),
+                }],
+            }],
+            effects: vec![],
+            functions: vec![
+                FunctionDecl {
+                    name: "valid_decimal".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "acc".into(),
+                        ty: Type::Custom("Account".into()),
+                    }],
+                    return_type: Type::Bool,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::BinaryOp {
+                        left: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Ident("acc".into())),
+                            field: "balance".into(),
+                        }),
+                        op: BinaryOperator::GreaterThanOrEqual,
+                        right: Box::new(Expr::Literal(Literal::Float(0.0))),
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "bare_float_let".into(),
+                    params: vec![],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Block {
+                        statements: vec![Expr::Let {
+                            name: "x".into(),
+                            value: Box::new(Expr::Literal(Literal::Float(0.1))),
+                        }],
+                        tail: Some(Box::new(Expr::Literal(Literal::Int(1)))),
+                    },
+                    is_ghost: false,
+                },
+            ],
+        };
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        assert!(
+            !cap_map.is_transitive_float_tainted("valid_decimal"),
+            "Decimal >= 0.0 contextual literal must not falsely taint"
+        );
+        assert!(
+            cap_map.is_transitive_float_tainted("bare_float_let"),
+            "bare `let x = 0.1; 1` must taint"
+        );
     }
 }

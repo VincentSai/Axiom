@@ -195,3 +195,178 @@ fn does_not_rewrite_call_targets_shadowed_lets_non_fields_or_record_keys() {
         }
     );
 }
+
+#[test]
+fn recursively_expands_nested_record_invariants_and_self_refs() {
+    let module = Module {
+        types: vec![
+            TypeDef::Record {
+                name: "Account".into(),
+                fields: vec![FieldDef {
+                    name: "balance".into(),
+                    ty: Type::Decimal,
+                }],
+                invariants: vec![Expr::BinaryOp {
+                    left: Box::new(Expr::Ident("balance".into())),
+                    op: BinaryOperator::GreaterThanOrEqual,
+                    right: Box::new(Expr::Literal(Literal::Decimal(0))),
+                }],
+            },
+            TypeDef::Record {
+                name: "Wallet".into(),
+                fields: vec![
+                    FieldDef {
+                        name: "primary".into(),
+                        ty: Type::Custom("Account".into()),
+                    },
+                    FieldDef {
+                        name: "reserve".into(),
+                        ty: Type::Custom("Account".into()),
+                    },
+                ],
+                invariants: vec![Expr::BinaryOp {
+                    left: Box::new(Expr::FieldAccess {
+                        target: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Ident("self".into())),
+                            field: "primary".into(),
+                        }),
+                        field: "balance".into(),
+                    }),
+                    op: BinaryOperator::GreaterThanOrEqual,
+                    right: Box::new(Expr::FieldAccess {
+                        target: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Ident("self".into())),
+                            field: "reserve".into(),
+                        }),
+                        field: "balance".into(),
+                    }),
+                }],
+            },
+        ],
+        functions: vec![],
+        effects: vec![],
+    };
+
+    let expanded = module.expand_record_invariants_for_expr(
+        &Expr::Ident("w".into()),
+        &Type::Custom("Wallet".into()),
+    );
+
+    assert_eq!(expanded.len(), 3);
+    assert_eq!(expanded[0].0, "Wallet");
+    assert_eq!(expanded[1].0, "Account");
+    assert_eq!(expanded[2].0, "Account");
+
+    let w_primary_balance = Expr::FieldAccess {
+        target: Box::new(Expr::FieldAccess {
+            target: Box::new(Expr::Ident("w".into())),
+            field: "primary".into(),
+        }),
+        field: "balance".into(),
+    };
+    let w_reserve_balance = Expr::FieldAccess {
+        target: Box::new(Expr::FieldAccess {
+            target: Box::new(Expr::Ident("w".into())),
+            field: "reserve".into(),
+        }),
+        field: "balance".into(),
+    };
+
+    assert_eq!(
+        expanded[0].1,
+        Expr::BinaryOp {
+            left: Box::new(w_primary_balance.clone()),
+            op: BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(w_reserve_balance.clone()),
+        }
+    );
+    assert_eq!(
+        expanded[1].1,
+        Expr::BinaryOp {
+            left: Box::new(w_primary_balance),
+            op: BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(Expr::Literal(Literal::Decimal(0))),
+        }
+    );
+    assert_eq!(
+        expanded[2].1,
+        Expr::BinaryOp {
+            left: Box::new(w_reserve_balance),
+            op: BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(Expr::Literal(Literal::Decimal(0))),
+        }
+    );
+
+    // expand_record_invariants_for_var delegates and yields identical expressions
+    let via_var = module.expand_record_invariants_for_var("w", &Type::Custom("Wallet".into()));
+    assert_eq!(
+        via_var,
+        expanded.into_iter().map(|(_, e)| e).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cyclic_record_invariants_terminate_safely() {
+    let module = Module {
+        types: vec![
+            TypeDef::Record {
+                name: "NodeA".into(),
+                fields: vec![
+                    FieldDef {
+                        name: "val".into(),
+                        ty: Type::Int,
+                    },
+                    FieldDef {
+                        name: "next".into(),
+                        ty: Type::Custom("NodeB".into()),
+                    },
+                ],
+                invariants: vec![Expr::BinaryOp {
+                    left: Box::new(Expr::Ident("val".into())),
+                    op: BinaryOperator::GreaterThanOrEqual,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                }],
+            },
+            TypeDef::Record {
+                name: "NodeB".into(),
+                fields: vec![
+                    FieldDef {
+                        name: "tag".into(),
+                        ty: Type::Int,
+                    },
+                    FieldDef {
+                        name: "back".into(),
+                        ty: Type::Custom("NodeA".into()),
+                    },
+                ],
+                invariants: vec![Expr::BinaryOp {
+                    left: Box::new(Expr::Ident("tag".into())),
+                    op: BinaryOperator::GreaterThan,
+                    right: Box::new(Expr::Literal(Literal::Int(0))),
+                }],
+            },
+        ],
+        functions: vec![],
+        effects: vec![],
+    };
+
+    let expanded = module
+        .expand_record_invariants_for_expr(&Expr::Ident("a".into()), &Type::Custom("NodeA".into()));
+    assert_eq!(expanded.len(), 2);
+    assert_eq!(expanded[0].0, "NodeA");
+    assert_eq!(expanded[1].0, "NodeB");
+    assert_eq!(
+        expanded[1].1,
+        Expr::BinaryOp {
+            left: Box::new(Expr::FieldAccess {
+                target: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("a".into())),
+                    field: "next".into(),
+                }),
+                field: "tag".into(),
+            }),
+            op: BinaryOperator::GreaterThan,
+            right: Box::new(Expr::Literal(Literal::Int(0))),
+        }
+    );
+}

@@ -85,6 +85,23 @@ pub fn check_module_effects(module: &Module) -> Result<(), EffectError> {
         check_function(function, &functions, &effects, &enums)?;
     }
 
+    let empty_effects: HashSet<&str> = HashSet::new();
+    for ty in &module.types {
+        if let axiom_ast::TypeDef::Record {
+            name, invariants, ..
+        } = ty
+        {
+            check_calls_with_allowed(
+                name,
+                invariants.iter(),
+                &empty_effects,
+                &functions,
+                &effects,
+                &enums,
+            )?;
+        }
+    }
+
     Ok(())
 }
 
@@ -99,16 +116,48 @@ fn check_function(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    check_calls_with_allowed(
+        &function.name,
+        std::iter::once(&function.body),
+        &declared,
+        functions,
+        effects,
+        enums,
+    )?;
+
+    let empty_effects: HashSet<&str> = HashSet::new();
+    check_calls_with_allowed(
+        &function.name,
+        function.requires.iter().chain(function.ensures.iter()),
+        &empty_effects,
+        functions,
+        effects,
+        enums,
+    )?;
+
+    Ok(())
+}
+
+fn check_calls_with_allowed<'a>(
+    owner: &str,
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    declared: &HashSet<&str>,
+    functions: &HashMap<&str, &FunctionDecl>,
+    effects: &HashSet<&str>,
+    enums: &HashSet<&str>,
+) -> Result<(), EffectError> {
     let mut calls = Vec::new();
-    collect_calls(&function.body, &mut calls);
+    for expr in exprs {
+        collect_calls(expr, &mut calls);
+    }
 
     for call in calls {
         if call.len() == 2 && effects.contains(call[0].as_str()) {
-            require_effect(function, &declared, &call[0], &call.join("."))?;
+            require_effect(owner, declared, &call[0], &call.join("."))?;
         } else if call.len() == 1 {
             if let Some(callee) = functions.get(call[0].as_str()) {
                 for effect in &callee.effects {
-                    require_effect(function, &declared, effect, &callee.name)?;
+                    require_effect(owner, declared, effect, &callee.name)?;
                 }
             }
         } else if call.len() >= 2 {
@@ -117,7 +166,7 @@ fn check_function(
             }
             if call[0] == "std" || call[0] == "core" || call[0] == "alloc" {
                 return Err(EffectError::DisallowedExternalCall {
-                    function: function.name.clone(),
+                    function: owner.to_owned(),
                     target: call.join("::"),
                 });
             }
@@ -128,7 +177,7 @@ fn check_function(
 }
 
 fn require_effect(
-    function: &FunctionDecl,
+    owner: &str,
     declared: &HashSet<&str>,
     effect: &str,
     source: &str,
@@ -138,7 +187,7 @@ fn require_effect(
     }
 
     Err(EffectError::UndeclaredEffect {
-        function: function.name.clone(),
+        function: owner.to_owned(),
         effect: effect.to_owned(),
         source: source.to_owned(),
     })

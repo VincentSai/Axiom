@@ -2012,18 +2012,13 @@ fn test_verification_profile_v10_invalidates_v9_receipts() {
 
 #[test]
 fn test_verification_profile_v11_invalidates_v10_receipts() {
-    assert_eq!(
-        axiom_db::CURRENT_VERIFICATION_PROFILE,
-        "axiom-smt-v11-functional-records-and-enum-datatypes"
-    );
-
     let v10_profile_str = "axiom-smt-v10-record-invariants-and-ghost-obligations";
     let v10_profile_hash = axiom_db::compute_hash("vprof", &v10_profile_str);
-    let current_v11_profile = axiom_db::current_verification_profile_hash();
+    let current_profile = axiom_db::current_verification_profile_hash();
 
     assert_ne!(
-        v10_profile_hash, current_v11_profile,
-        "v10 profile hash must not match current v11 profile hash"
+        v10_profile_hash, current_profile,
+        "v10 profile hash must not match current profile hash"
     );
 
     let rcpt_v10 = axiom_db::VerificationReceipt {
@@ -2042,16 +2037,62 @@ fn test_verification_profile_v11_invalidates_v10_receipts() {
     };
 
     assert!(
-        !rcpt_v10.is_currently_valid_proved(&current_v11_profile),
-        "v10 receipt must be rejected by is_currently_valid_proved under current v11 profile"
+        !rcpt_v10.is_currently_valid_proved(&current_profile),
+        "v10 receipt must be rejected by is_currently_valid_proved under current profile"
     );
 
-    let mut rcpt_v11 = rcpt_v10.clone();
-    rcpt_v11.verification_profile_hash = current_v11_profile.clone();
+    let mut rcpt_current = rcpt_v10.clone();
+    rcpt_current.verification_profile_hash = current_profile.clone();
     assert!(
-        rcpt_v11.is_currently_valid_proved(&current_v11_profile),
-        "v11 receipt with valid sha256 and version must be accepted under current v11 profile"
+        rcpt_current.is_currently_valid_proved(&current_profile),
+        "receipt with current profile, valid sha256, and version must be accepted"
     );
+}
+
+#[test]
+fn test_verification_profile_v12_invalidates_v10_and_v11_receipts() {
+    assert_eq!(
+        axiom_db::CURRENT_VERIFICATION_PROFILE,
+        "axiom-smt-v12-sound-records-invariants-and-decimal-discipline"
+    );
+
+    let v10_profile_hash = axiom_db::compute_hash(
+        "vprof",
+        &"axiom-smt-v10-record-invariants-and-ghost-obligations",
+    );
+    let v11_profile_hash = axiom_db::compute_hash(
+        "vprof",
+        &"axiom-smt-v11-functional-records-and-enum-datatypes",
+    );
+    let current_v12_profile = axiom_db::current_verification_profile_hash();
+
+    assert_ne!(
+        v10_profile_hash, current_v12_profile,
+        "v10 profile hash must not match current v12 profile hash"
+    );
+    assert_ne!(
+        v11_profile_hash, current_v12_profile,
+        "v11 profile hash must not match current v12 profile hash"
+    );
+
+    let make_rcpt = |vprof| axiom_db::VerificationReceipt {
+        candidate_hash: axiom_db::compute_hash("cand", &"test_cand_v12"),
+        proof_level: axiom_db::ProofLevel::Proved,
+        solver: "Microsoft Z3 (SMT-LIB2)".into(),
+        solver_version: "5.5.0".into(),
+        solver_sha256: Some(
+            "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+        ),
+        obligations_checked: 8,
+        proof_obligation_hash: axiom_db::compute_hash("obl", &"test_obl_v12"),
+        verification_profile_hash: vprof,
+        attested_commit_hash: None,
+        verified_at: 4000,
+    };
+
+    assert!(!make_rcpt(v10_profile_hash).is_currently_valid_proved(&current_v12_profile));
+    assert!(!make_rcpt(v11_profile_hash).is_currently_valid_proved(&current_v12_profile));
+    assert!(make_rcpt(current_v12_profile.clone()).is_currently_valid_proved(&current_v12_profile));
 }
 
 #[test]

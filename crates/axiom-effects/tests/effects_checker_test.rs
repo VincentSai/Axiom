@@ -113,3 +113,115 @@ fn rejects_unauthorized_host_io_calls() {
             if function == "dangerous_io" && target == "std::fs::write"
     ));
 }
+
+#[test]
+fn rejects_effect_calls_inside_requires_and_ensures_even_when_function_declares_effect() {
+    let req_module = parse_module(
+        r#"
+            effect Database { fn read(): Int }
+            fn check_req(x: Int) -> Int with [Database]
+                requires { Database.read() > 0 }
+            { x }
+        "#,
+    )
+    .expect("module should parse");
+    assert_eq!(
+        check_module_effects(&req_module),
+        Err(EffectError::UndeclaredEffect {
+            function: "check_req".into(),
+            effect: "Database".into(),
+            source: "Database.read".into(),
+        })
+    );
+
+    let ens_module = parse_module(
+        r#"
+            effect Clock { fn now(): Int }
+            fn get_time() -> Int with [Clock] { Clock.now() }
+            fn check_ens(x: Int) -> Int with [Clock]
+                ensures { get_time() >= x }
+            { x }
+        "#,
+    )
+    .expect("module should parse");
+    assert_eq!(
+        check_module_effects(&ens_module),
+        Err(EffectError::UndeclaredEffect {
+            function: "check_ens".into(),
+            effect: "Clock".into(),
+            source: "get_time".into(),
+        })
+    );
+}
+
+#[test]
+fn rejects_external_and_effect_calls_inside_record_invariants() {
+    use axiom_ast::{Expr, FieldDef, Module, Type, TypeDef};
+
+    // Structured Expr::Call path: std::fs::read("x")
+    let ext_call_module = Module {
+        types: vec![TypeDef::Record {
+            name: "Account".into(),
+            fields: vec![FieldDef {
+                name: "balance".into(),
+                ty: Type::Int,
+            }],
+            invariants: vec![Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::FieldAccess {
+                        target: Box::new(Expr::Ident("std".into())),
+                        field: "fs".into(),
+                    }),
+                    field: "read".into(),
+                }),
+                args: vec![Expr::Literal(axiom_ast::Literal::String("x".into()))],
+            }],
+        }],
+        functions: vec![],
+        effects: vec![],
+    };
+    assert_eq!(
+        check_module_effects(&ext_call_module),
+        Err(EffectError::DisallowedExternalCall {
+            function: "Account".into(),
+            target: "std::fs::read".into(),
+        })
+    );
+
+    // Raw escape path: std::fs::read("x") == 0
+    let ext_raw_module = Module {
+        types: vec![TypeDef::Record {
+            name: "Account".into(),
+            fields: vec![FieldDef {
+                name: "balance".into(),
+                ty: Type::Int,
+            }],
+            invariants: vec![Expr::Raw(r#"std::fs::read("x") == 0"#.into())],
+        }],
+        functions: vec![],
+        effects: vec![],
+    };
+    assert_eq!(
+        check_module_effects(&ext_raw_module),
+        Err(EffectError::DisallowedExternalCall {
+            function: "Account".into(),
+            target: "std::fs::read".into(),
+        })
+    );
+
+    let eff_module = parse_module(
+        r#"
+            effect Database { fn read(): Int }
+            type Account = { balance: Int } invariant { balance <= Database.read() }
+        "#,
+    )
+    .expect("module should parse");
+    assert_eq!(
+        check_module_effects(&eff_module),
+        Err(EffectError::UndeclaredEffect {
+            function: "Account".into(),
+            effect: "Database".into(),
+            source: "Database.read".into(),
+        })
+    );
+}
