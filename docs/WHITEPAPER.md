@@ -62,10 +62,10 @@ Axiom 任务池内核（`AgentTaskPool`）全面支持内容寻址（CAS）与�
 
 外部评测曾提出过一个根本性问题：*“Axiom 的 Token 节省与可靠性，到底是因为语言本身，还是仅仅因为工作流拆解成了微任务？”*
 
-为了客观回答这一问题，Axiom 构建了**离线全要素协议仿真 (Mock)** 与 **真实模型实机对决 (Live)** 的严格双轨评测体系（代码位于 [`examples/benchmark_eval/`](examples/benchmark_eval/)）：
+为了客观回答这一问题，Axiom 构建了**离线全要素协议仿真 (Mock)** 与 **真实模型实机对决 (Live)** 的严格双轨评测体系（代码位于 [`examples/benchmark_eval/`](../examples/benchmark_eval/)）：
 
 1. **离线全要素物理仿真基准 (Mock Benchmark)**：
-   - 归档于 [`examples/benchmark_eval/data/mock/concurrent_eval_data.json`](examples/benchmark_eval/data/mock/concurrent_eval_data.json)，明确标记为 `synthetic_non_evidentiary`；
+   - 归档于 [`examples/benchmark_eval/data/mock/concurrent_eval_data.json`](../examples/benchmark_eval/data/mock/concurrent_eval_data.json)，明确标记为 `synthetic_non_evidentiary`；
    - 职责：验证 5 Worker 并发填洞协议握手、AST CAS 组合器零文本冲突装配、Z3 SMT 全域定理证明以及转译 Rust 业务 Oracle 运行的工程自洽性，不作为模型 Token 节省与墙钟提速的实证论据。
 
 2. **真实模型并发评测假说与历史基准记录 (Live Empirical Observations)**：
@@ -188,7 +188,7 @@ Axiom 放弃了不切实际的“零幻觉”口号，确立了一条端到端�
 > 因此 Axiom 倡导**双重闭环**：一方面通过 SMT 求解器穷尽输入全域消除未测边界反例，另一方面通过 Transpiler 转译为物理机器码后运行真实业务测试向量（Business Oracle），确保数学契约与现实业务意图完全对齐。
 
 ### Q4: 评测数据是否存在伪造或人为修饰？
-> **答复**：绝对严禁伪造，秉持科学实证与物理隔离原则。所有评测代码均开源于 [`examples/benchmark_eval/`](examples/benchmark_eval/)：
+> **答复**：绝对严禁伪造，秉持科学实证与物理隔离原则。所有评测代码均开源于 [`examples/benchmark_eval/`](../examples/benchmark_eval/)：
 > - **严格目录隔离**：离线协议仿真数据置于 `data/mock/` 目录并强制标注 `synthetic_non_evidentiary`，真实模型实测数据置于 `data/live/` 目录，杜绝混淆；
 > - **单一真相源 Provenance**：所有评测输出均包含不可篡改的 Git Commit SHA、Tree Hash、Z3 求解器路径与其二进制 SHA-256 哈希，任何第三方均可拉取代码并在本地直接验证；
 > - **先落盘原则 (Persist-Before-Assert)**：评测流水线先完整存档全部原始运行观测（包含各种业务失败、超时或契约脱节反例），绝不因实验未达预期而丢弃数据；
