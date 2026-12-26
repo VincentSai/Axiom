@@ -30,12 +30,18 @@ pub struct SurvivingMutant {
     pub proof_level: String,
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Report summarizing contract mutation testing for a single function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FalsificationReport {
     pub status: FalsificationStatus,
     pub mutants_tested: usize,
     pub mutants_killed: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mutants_equivalent: usize,
     #[serde(default)]
     pub mutants_total_generated: usize,
     pub surviving_mutants: Vec<SurvivingMutant>,
@@ -110,6 +116,7 @@ fn check_contract_strength_impl(
 
     let mut mutants_tested = 0usize;
     let mut mutants_killed = 0usize;
+    let mut mutants_equivalent = 0usize;
     let mut surviving_mutants = Vec::new();
 
     for mutant in mutants {
@@ -145,6 +152,17 @@ fn check_contract_strength_impl(
 
         match verify_res {
             SmtResult::Proved { .. } => {
+                if is_mutant_semantically_equivalent(
+                    func,
+                    &mutated_func,
+                    module,
+                    solver
+                        .as_mut()
+                        .map(|(sealed, worker)| (*sealed, &mut **worker)),
+                ) {
+                    mutants_equivalent += 1;
+                    continue;
+                }
                 mutants_tested += 1;
                 surviving_mutants.push(SurvivingMutant {
                     mutation: mutant.mutation,
@@ -171,13 +189,26 @@ fn check_contract_strength_impl(
     }
 
     if mutants_tested == 0 {
-        let mut rep = skipped_report("all generated mutants were skipped or inconclusive");
+        let reason = if mutants_equivalent > 0 {
+            format!(
+                "all {mutants_equivalent} generated mutant(s) were mathematically equivalent to original"
+            )
+        } else {
+            "all generated mutants were skipped or inconclusive".to_string()
+        };
+        let mut rep = skipped_report(reason);
+        rep.mutants_equivalent = mutants_equivalent;
         rep.mutants_total_generated = mutants_total_generated;
         return rep;
     }
 
-    let trunc_note = if mutants_total_generated > mutants_tested {
+    let trunc_note = if mutants_total_generated > mutants_tested + mutants_equivalent {
         format!(" (truncated from {mutants_total_generated} generated)")
+    } else {
+        String::new()
+    };
+    let equiv_note = if mutants_equivalent > 0 {
+        format!(", {mutants_equivalent} equivalent skipped")
     } else {
         String::new()
     };
@@ -187,9 +218,12 @@ fn check_contract_strength_impl(
             status: FalsificationStatus::Strong,
             mutants_tested,
             mutants_killed,
+            mutants_equivalent,
             mutants_total_generated,
             surviving_mutants,
-            summary: format!("all {mutants_killed}/{mutants_tested} mutant(s) killed{trunc_note}"),
+            summary: format!(
+                "all {mutants_killed}/{mutants_tested} mutant(s) killed{equiv_note}{trunc_note}"
+            ),
         }
     } else {
         let survived = surviving_mutants.len();
@@ -197,13 +231,46 @@ fn check_contract_strength_impl(
             status: FalsificationStatus::WeakContract,
             mutants_tested,
             mutants_killed,
+            mutants_equivalent,
             mutants_total_generated,
             surviving_mutants,
             summary: format!(
-                "{survived}/{mutants_tested} mutant(s) survived ({mutants_killed} killed); ensures contract may be too weak{trunc_note}"
+                "{survived}/{mutants_tested} mutant(s) survived ({mutants_killed} killed){equiv_note}; ensures contract may be too weak{trunc_note}"
             ),
         }
     }
+}
+
+fn is_mutant_semantically_equivalent(
+    orig_func: &FunctionDecl,
+    mutated_func: &FunctionDecl,
+    module: &Module,
+    solver: Option<(&SealedSolverBinary, &mut Z3PersistentWorker)>,
+) -> bool {
+    let Ok(eq_query) =
+        crate::smtlib2::generate_equivalence_smtlib2_with_module(orig_func, mutated_func, module)
+    else {
+        return false;
+    };
+
+    let result = match solver {
+        Some((_, worker)) => worker.run_query(&eq_query),
+        None => {
+            let Some(z3_path) = crate::z3_solver::find_z3_executable() else {
+                return false;
+            };
+            let Ok(sealed) = SealedSolverBinary::seal_from_path(&z3_path) else {
+                return false;
+            };
+            let res = crate::z3_solver::run_z3_query(&sealed.sealed_path, &eq_query);
+            if !sealed.verify_post_integrity() {
+                return false;
+            }
+            res
+        }
+    };
+
+    matches!(result, Ok(crate::z3_solver::Z3Result::Unsat))
 }
 
 fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
@@ -211,6 +278,7 @@ fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
         status: FalsificationStatus::Skipped,
         mutants_tested: 0,
         mutants_killed: 0,
+        mutants_equivalent: 0,
         mutants_total_generated: 0,
         surviving_mutants: Vec::new(),
         summary: reason.into(),

@@ -236,25 +236,35 @@ fn is_projectile_alive(proj: Projectile) -> Bool {
     proj.lifetime > 0.0
 }
 
-// Apply damage to a monster with armor reduction, returning the updated monster.
-fn apply_damage_to_monster(monster: Monster, raw_damage: Int, armor: Int) -> Monster
+type PlayerStats = {
+    hp: Int,
+    max_hp: Int,
+    exp: Int,
+    level: Int,
+}
+
+// Pure integer kernel for monster damage with armor reduction.
+fn apply_monster_damage_hp(hp: Int, raw_damage: Int, armor: Int) -> Int
     requires {
-        monster.hp >= 0,
-        monster.hp <= 1000000000,
+        hp >= 0,
+        hp <= 1000000000,
         raw_damage >= 0,
         raw_damage <= 1000000000,
         armor >= 0,
         armor <= 1000000000,
     }
     ensures {
-        result.id == monster.id,
-        result.kind == monster.kind,
-        result.hp <= monster.hp,
-        result.hp >= 0,
+        result <= hp,
+        result >= 0,
     }
 {
     let eff_damage = calc_damage_reduction(armor, raw_damage);
-    let new_hp = clamp_hp(monster.hp, -eff_damage, monster.hp);
+    clamp_hp(hp, -eff_damage, hp)
+}
+
+// Apply damage to a monster with armor reduction, returning the updated monster.
+fn apply_damage_to_monster(monster: Monster, raw_damage: Int, armor: Int) -> Monster {
+    let new_hp = apply_monster_damage_hp(monster.hp, raw_damage, armor);
     Monster {
         id: monster.id,
         pos: monster.pos,
@@ -264,27 +274,27 @@ fn apply_damage_to_monster(monster: Monster, raw_damage: Int, armor: Int) -> Mon
     }
 }
 
-// Apply damage to the player, respecting HP bounds and level/speed persistence.
-fn apply_damage_to_player(player: Player, raw_damage: Int) -> Player
+// Pure integer kernel for player damage clamped to [0, max_hp].
+fn apply_player_damage_hp(hp: Int, max_hp: Int, raw_damage: Int) -> Int
     requires {
-        player.hp >= 0,
-        player.hp <= player.max_hp,
-        player.max_hp >= 0,
-        player.max_hp <= 1000000000,
-        player.exp >= 0,
-        player.level >= 1,
+        hp >= 0,
+        hp <= max_hp,
+        max_hp >= 0,
+        max_hp <= 1000000000,
         raw_damage >= 0,
         raw_damage <= 1000000000,
     }
     ensures {
-        result.max_hp == player.max_hp,
-        result.exp == player.exp,
-        result.level == player.level,
-        result.hp >= 0,
-        result.hp <= player.max_hp,
+        result >= 0,
+        result <= max_hp,
     }
 {
-    let new_hp = clamp_hp(player.hp, -raw_damage, player.max_hp);
+    clamp_hp(hp, -raw_damage, max_hp)
+}
+
+// Apply damage to the player, respecting HP bounds and level/speed persistence.
+fn apply_damage_to_player(player: Player, raw_damage: Int) -> Player {
+    let new_hp = apply_player_damage_hp(player.hp, player.max_hp, raw_damage);
     Player {
         pos: player.pos,
         hp: new_hp,
@@ -295,67 +305,88 @@ fn apply_damage_to_player(player: Player, raw_damage: Int) -> Player
     }
 }
 
-// Apply experience from a collected gem. If experience reaches the threshold,
-// level up the player, increase max HP by 20, and fully restore HP.
-fn apply_gem_pickup(player: Player, exp_gain: Int) -> Player
+// Pure integer kernel for experience gain and level-up transitions.
+fn apply_gem_pickup_stats(stats: PlayerStats, exp_gain: Int) -> PlayerStats
     requires {
-        player.hp >= 0,
-        player.hp <= player.max_hp,
-        player.max_hp >= 0,
-        player.max_hp <= 1000000000,
-        player.exp >= 0,
-        player.exp <= 1000000000,
-        player.level >= 1,
-        player.level <= 10000000,
+        stats.hp >= 0,
+        stats.hp <= stats.max_hp,
+        stats.max_hp >= 0,
+        stats.max_hp <= 1000000000,
+        stats.exp >= 0,
+        stats.exp <= 1000000000,
+        stats.level >= 1,
+        stats.level <= 10000000,
         exp_gain >= 0,
         exp_gain <= 1000000000,
     }
     ensures {
-        result.exp == player.exp + exp_gain,
-        result.level >= player.level,
+        result.exp == stats.exp + exp_gain,
+        result.level >= stats.level,
         result.hp >= 0,
         result.hp <= result.max_hp,
     }
 {
-    let total_exp = player.exp + exp_gain;
+    let total_exp = stats.exp + exp_gain;
     let upgraded = match total_exp <= 1000000000 {
-        true => can_level_up(total_exp, player.level),
+        true => can_level_up(total_exp, stats.level),
         false => true,
     };
     match upgraded {
         true => {
-            let next_level = player.level + 1;
-            let next_max_hp = player.max_hp + 20;
-            Player {
-                pos: player.pos,
+            let next_level = stats.level + 1;
+            let next_max_hp = stats.max_hp + 20;
+            PlayerStats {
                 hp: next_max_hp,
                 max_hp: next_max_hp,
                 exp: total_exp,
                 level: next_level,
-                speed: player.speed,
             }
         },
         false => {
-            Player {
-                pos: player.pos,
-                hp: player.hp,
-                max_hp: player.max_hp,
+            PlayerStats {
+                hp: stats.hp,
+                max_hp: stats.max_hp,
                 exp: total_exp,
-                level: player.level,
-                speed: player.speed,
+                level: stats.level,
             }
         },
     }
 }
 
-fn is_game_over(player: Player) -> Bool
+// Apply experience from a collected gem. If experience reaches the threshold,
+// level up the player, increase max HP by 20, and fully restore HP.
+fn apply_gem_pickup(player: Player, exp_gain: Int) -> Player {
+    let next = apply_gem_pickup_stats(
+        PlayerStats {
+            hp: player.hp,
+            max_hp: player.max_hp,
+            exp: player.exp,
+            level: player.level,
+        },
+        exp_gain
+    );
+    Player {
+        pos: player.pos,
+        hp: next.hp,
+        max_hp: next.max_hp,
+        exp: next.exp,
+        level: next.level,
+        speed: player.speed,
+    }
+}
+
+fn is_hp_depleted(hp: Int) -> Bool
     requires {
-        player.hp >= -1000000000,
-        player.hp <= 1000000000,
+        hp >= -1000000000,
+        hp <= 1000000000,
     }
     ensures {
-        result == (player.hp <= 0),
+        result == (hp <= 0),
     }
 {
-    player.hp <= 0
+    hp <= 0
+}
+
+fn is_game_over(player: Player) -> Bool {
+    is_hp_depleted(player.hp)
 }

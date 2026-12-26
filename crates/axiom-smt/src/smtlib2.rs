@@ -1271,18 +1271,223 @@ fn flatten_type_to_smt(
     }
 }
 
-fn bind_record_body_to_results(
+fn bind_record_body_to_prefix(
     body: &Expr,
+    prefix: &str,
     var_types: &HashMap<String, String>,
     smt: &mut String,
     ctx: &SmtContext,
 ) -> Result<(), String> {
     let fields = record_expr_to_field_smts(body, var_types, ctx)?;
     for (f_name, full_val) in fields {
-        smt.push_str(&format!("(assert (= result_{} {}))\n", f_name, full_val));
+        smt.push_str(&format!("(assert (= {prefix}_{f_name} {full_val}))\n"));
     }
     smt.push('\n');
     Ok(())
+}
+
+fn bind_record_body_to_results(
+    body: &Expr,
+    var_types: &HashMap<String, String>,
+    smt: &mut String,
+    ctx: &SmtContext,
+) -> Result<(), String> {
+    bind_record_body_to_prefix(body, "result", var_types, smt, ctx)
+}
+
+/// Generates an SMT-LIB2 equivalence query checking whether `orig_func` and `mutated_func`
+/// produce identical outputs for every valid input satisfying 64-bit parameter bounds,
+/// parameter Record invariants, and `orig_func.requires`.
+///
+/// Z3 returning `Unsat` proves the two bodies are mathematically equivalent on all valid inputs.
+pub fn generate_equivalence_smtlib2_with_module(
+    orig_func: &FunctionDecl,
+    mutated_func: &FunctionDecl,
+    module: &Module,
+) -> Result<String, String> {
+    if !orig_func.effects.is_empty() || !mutated_func.effects.is_empty() {
+        return Err(format!(
+            "cannot check semantic equivalence for effectful function `{}`",
+            orig_func.name
+        ));
+    }
+    if orig_func.contains_raw() || mutated_func.contains_raw() {
+        return Err(format!(
+            "cannot check semantic equivalence for function `{}` containing Expr::Raw",
+            orig_func.name
+        ));
+    }
+
+    let param_invariants = collect_param_invariants(orig_func, module);
+
+    let mut ctx = SmtContext::from_module(module);
+    ctx.current_func = Some(orig_func);
+    ctx.type_env = Some(axiom_ast::TypeEnv::new(module, Some(orig_func)));
+    ctx.functions.insert(orig_func.name.clone(), orig_func);
+
+    let mut mut_ctx = SmtContext::from_module(module);
+    mut_ctx.current_func = Some(mutated_func);
+    mut_ctx.type_env = Some(axiom_ast::TypeEnv::new(module, Some(mutated_func)));
+    mut_ctx
+        .functions
+        .insert(mutated_func.name.clone(), mutated_func);
+
+    let mut smt = String::new();
+    smt.push_str("; Axiom Semantic Equivalence Query for: ");
+    smt.push_str(&orig_func.name);
+    smt.push_str("\n(reset)\n(set-logic ALL)\n\n");
+
+    // 0. Declare supported non-recursive Enum/Record datatypes in topological order
+    smt.push_str(&emit_enum_declarations(&ctx));
+
+    // 1. Declare parameters (flattening records into scalar/enum constants)
+    let mut flat_params = Vec::new();
+    for p in &orig_func.params {
+        flatten_type_to_smt(
+            &p.name,
+            &p.ty,
+            &ctx.records,
+            &ctx.enums,
+            &mut flat_params,
+            0,
+        )?;
+    }
+    for (name, smt_ty) in &flat_params {
+        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+    }
+
+    // 2. Declare flattened orig_result and mut_result constants
+    let mut flat_orig_results = Vec::new();
+    flatten_type_to_smt(
+        "orig_result",
+        &orig_func.return_type,
+        &ctx.records,
+        &ctx.enums,
+        &mut flat_orig_results,
+        0,
+    )?;
+    let mut flat_mut_results = Vec::new();
+    flatten_type_to_smt(
+        "mut_result",
+        &orig_func.return_type,
+        &ctx.records,
+        &ctx.enums,
+        &mut flat_mut_results,
+        0,
+    )?;
+    if flat_orig_results.len() != flat_mut_results.len() || flat_orig_results.is_empty() {
+        return Err(format!(
+            "result flattening mismatch while checking equivalence for `{}`",
+            orig_func.name
+        ));
+    }
+
+    let param_names: HashSet<&str> = flat_params.iter().map(|(n, _)| n.as_str()).collect();
+    if flat_orig_results
+        .iter()
+        .chain(flat_mut_results.iter())
+        .any(|(n, _)| param_names.contains(n.as_str()))
+    {
+        return Err(format!(
+            "parameter name collides with equivalence result prefix in `{}`",
+            orig_func.name
+        ));
+    }
+    {
+        let mut reserved = ctx.reserved_names.borrow_mut();
+        for (name, _) in flat_orig_results.iter().chain(flat_mut_results.iter()) {
+            reserved.insert(name.clone());
+        }
+    }
+
+    for (name, smt_ty) in &flat_orig_results {
+        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+    }
+    for (name, smt_ty) in &flat_mut_results {
+        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+    }
+    smt.push('\n');
+
+    // 2.5 Physical representation bounds: 64-bit signed integer range for inputs
+    smt.push_str("; Physical representation bounds: 64-bit signed integer range for inputs\n");
+    for (name, smt_ty) in &flat_params {
+        if smt_ty == "Int" {
+            smt.push_str(&format!(
+                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
+                name, name
+            ));
+        } else if ctx.enums.contains_key(smt_ty.as_str()) {
+            emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
+        }
+    }
+    smt.push('\n');
+
+    let mut var_types: HashMap<String, String> = HashMap::new();
+    for (name, smt_ty) in &flat_params {
+        var_types.insert(name.clone(), smt_ty.clone());
+    }
+    for (name, smt_ty) in &flat_orig_results {
+        var_types.insert(name.clone(), smt_ty.clone());
+    }
+    for (name, smt_ty) in &flat_mut_results {
+        var_types.insert(name.clone(), smt_ty.clone());
+    }
+
+    // 3. Assert preconditions (Parameter Record Invariants + Requires)
+    if !param_invariants.is_empty() || !orig_func.requires.is_empty() {
+        smt.push_str("; Preconditions (Parameter Type Invariants and Requires)\n");
+        for (rec_name, inv) in &param_invariants {
+            let inlined_inv = inline_calls(inv, &ctx, 0)?;
+            let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
+            smt.push_str(&format!("; Invariant for record `{rec_name}`\n"));
+            smt.push_str(&format!("(assert {})\n", inv_expr));
+        }
+        for req in &orig_func.requires {
+            let inlined_req = inline_calls(req, &ctx, 0)?;
+            let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
+            smt.push_str(&format!("(assert {})\n", req_expr));
+        }
+        smt.push('\n');
+    }
+
+    // 4. Bind original body to orig_result and mutated body to mut_result
+    smt.push_str("; Original Function Body Definition\n");
+    let orig_inlined = inline_calls(&orig_func.body, &ctx, 0)?;
+    if flat_orig_results.len() == 1 && flat_orig_results[0].0 == "orig_result" {
+        let body_expr = expr_to_smt(&orig_inlined, &var_types, &ctx)?;
+        smt.push_str(&format!("(assert (= orig_result {}))\n\n", body_expr));
+    } else {
+        bind_record_body_to_prefix(&orig_inlined, "orig_result", &var_types, &mut smt, &ctx)?;
+    }
+
+    mut_ctx.call_id_counter.set(ctx.call_id_counter.get());
+    *mut_ctx.reserved_names.borrow_mut() = ctx.reserved_names.borrow().clone();
+
+    smt.push_str("; Mutated Function Body Definition\n");
+    let mut_inlined = inline_calls(&mutated_func.body, &mut_ctx, 0)?;
+    if flat_mut_results.len() == 1 && flat_mut_results[0].0 == "mut_result" {
+        let body_expr = expr_to_smt(&mut_inlined, &var_types, &mut_ctx)?;
+        smt.push_str(&format!("(assert (= mut_result {}))\n\n", body_expr));
+    } else {
+        bind_record_body_to_prefix(&mut_inlined, "mut_result", &var_types, &mut smt, &mut_ctx)?;
+    }
+
+    // 5. Assert outputs differ on at least one valid input
+    smt.push_str("; Goal: Find any valid input where original and mutated outputs differ\n");
+    let eq_terms: Vec<String> = flat_orig_results
+        .iter()
+        .zip(flat_mut_results.iter())
+        .map(|((orig_name, _), (mut_name, _))| format!("(= {orig_name} {mut_name})"))
+        .collect();
+    let eq_formula = if eq_terms.len() == 1 {
+        eq_terms[0].clone()
+    } else {
+        format!("(and {})", eq_terms.join(" "))
+    };
+    smt.push_str(&format!("(assert (not {eq_formula}))\n\n"));
+    smt.push_str("(check-sat)\n");
+
+    Ok(smt)
 }
 
 fn is_record_expr(expr: &Expr, ctx: &SmtContext) -> bool {

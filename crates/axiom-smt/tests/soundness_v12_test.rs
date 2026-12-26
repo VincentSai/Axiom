@@ -696,3 +696,87 @@ fn verify_module_with_obligations_matches_single_function_results() {
         );
     }
 }
+
+#[test]
+fn falsification_filters_equivalent_mutants_via_z3() {
+    if find_z3_executable().is_none() {
+        return;
+    }
+
+    let source = r#"
+        fn safe_abs(x: Int) -> Int
+            requires { x >= -1000, x <= 1000 }
+            ensures { result >= 0, result == x || result == -x }
+        {
+            if x < 0 { -x } else { x }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let func = &module.functions[0];
+    let (res, obs) = verify_function_with_obligations(func, &module);
+    assert!(
+        res.is_proved(),
+        "expected safe_abs to be Proved, got {res:?} ({obs:?})"
+    );
+
+    let rep = check_contract_strength(func, &module);
+    assert_eq!(
+        rep.status,
+        FalsificationStatus::Strong,
+        "expected Strong after filtering mathematically equivalent mutants (e.g. x <= 0 / x < 1), got {rep:?}"
+    );
+    assert!(
+        rep.mutants_equivalent >= 1,
+        "expected at least one equivalent mutant to be filtered, got {rep:?}"
+    );
+    assert!(
+        rep.summary.contains("equivalent skipped"),
+        "expected summary to note skipped equivalent mutants, got: {}",
+        rep.summary
+    );
+}
+
+#[test]
+fn falsification_does_not_filter_non_equivalent_boundary_weak_mutant() {
+    if find_z3_executable().is_none() {
+        return;
+    }
+
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn withdraw_boundary_weak(acc: Account, amount: Decimal) -> Decimal
+            requires { amount > 0.0d, acc.balance < 1000.0d, amount < 1000.0d }
+            ensures { result >= 0.0d, result <= acc.balance }
+        {
+            if acc.balance >= amount {
+                acc.balance - amount
+            } else {
+                acc.balance
+            }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let func = &module.functions[0];
+
+    let rep = check_contract_strength(func, &module);
+    assert_eq!(
+        rep.status,
+        FalsificationStatus::WeakContract,
+        "non-equivalent >= -> > boundary mutant must still yield WeakContract, got {rep:?}"
+    );
+    assert!(
+        rep.surviving_mutants
+            .iter()
+            .any(|m| m.mutation.contains("condition: comparison flip >= -> >")),
+        "expected `condition: comparison flip >= -> >` to remain surviving, got {:?}",
+        rep.surviving_mutants
+    );
+}

@@ -201,6 +201,7 @@ pub fn verify_module_with_obligations(
                                 status: crate::falsification::FalsificationStatus::Skipped,
                                 mutants_tested: 0,
                                 mutants_killed: 0,
+                                mutants_equivalent: 0,
                                 mutants_total_generated: 0,
                                 surviving_mutants: Vec::new(),
                                 summary: msg.clone(),
