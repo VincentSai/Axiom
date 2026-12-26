@@ -158,7 +158,7 @@ fn emit_cert_audit_strong_and_tamper_detection() {
     let cert_raw = fs::read_to_string(&cert_path).expect("read cert");
     let cert_json: Value = serde_json::from_str(&cert_raw).expect("valid cert JSON");
     assert_eq!(cert_json["schema_version"], "1.0.0");
-    assert_eq!(cert_json["axiom_version"], "1.1.0");
+    assert_eq!(cert_json["axiom_version"], "1.2.0");
     assert_eq!(cert_json["strict"], true);
     assert_eq!(cert_json["contract_strength_checked"], true);
     assert_eq!(cert_json["files"].as_array().unwrap().len(), 2);
@@ -188,8 +188,8 @@ fn emit_cert_audit_strong_and_tamper_detection() {
     assert_eq!(audit_report["facts"]["all_proved"], true);
     assert_eq!(audit_report["facts"]["all_strong"], true);
 
-    // Tamper 1 byte in certificate payload (change axiom_version "1.1.0" -> "1.1.1").
-    let tampered_cert_raw = cert_raw.replacen("\"1.1.0\"", "\"1.1.1\"", 1);
+    // Tamper 1 byte in certificate payload (change axiom_version "1.2.0" -> "1.2.1").
+    let tampered_cert_raw = cert_raw.replacen("\"1.2.0\"", "\"1.2.1\"", 1);
     assert_ne!(tampered_cert_raw, cert_raw);
     let tampered_cert_path = temp.write("tampered-cert.json", &tampered_cert_raw);
     let audit_tampered = run_axiom(&[
@@ -389,7 +389,7 @@ fn sarif_output_for_passing_and_violating_files() {
     );
     assert_eq!(pass_sarif["version"], "2.1.0");
     assert_eq!(pass_sarif["runs"][0]["tool"]["driver"]["name"], "Axiom");
-    assert_eq!(pass_sarif["runs"][0]["tool"]["driver"]["version"], "1.1.0");
+    assert_eq!(pass_sarif["runs"][0]["tool"]["driver"]["version"], "1.2.0");
     assert_eq!(
         pass_sarif["runs"][0]["tool"]["driver"]["rules"]
             .as_array()
@@ -653,5 +653,5 @@ fn fmt_preserves_if_else_if_else_and_scaffold_uses_1_0_0() {
     let cfg_raw =
         fs::read_to_string(temp.path.join("demo_app").join("axiom.json")).expect("read axiom.json");
     let cfg: Value = serde_json::from_str(&cfg_raw).expect("valid axiom.json");
-    assert_eq!(cfg["version"], "1.1.0");
+    assert_eq!(cfg["version"], "1.2.0");
 }

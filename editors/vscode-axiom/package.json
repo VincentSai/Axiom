@@ -2,7 +2,7 @@
   "name": "axiom-lang",
   "displayName": "Axiom",
   "description": "Language support for Axiom (.ax): built-in LSP client (diagnostics, hover contracts, canonical formatting), TextMate highlighting, and snippets.",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "axiom-lang",
   "license": "MIT",
   "repository": {

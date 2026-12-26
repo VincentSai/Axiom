@@ -52,7 +52,14 @@ fn extracts_transfer_implementation_as_schema_compliant_json() {
             "contracts": {
                 "requires": ["amount > 0.0"],
                 "ensures": ["result.balance >= 0.0"]
-            }
+            },
+            "type_definitions": [
+                {
+                    "name": "Account",
+                    "kind": "record",
+                    "definition": "type Account = { id: Int, balance: Decimal }"
+                }
+            ]
         })
     );
 }
