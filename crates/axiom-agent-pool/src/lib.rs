@@ -1395,6 +1395,117 @@ impl From<axiom_db::CasError> for PoolError {
     }
 }
 
+/// Lexically locate the unique `?hole_id` token in `source` and replace it verbatim
+/// with `replacement_expr`, preserving all comments and surrounding formatting.
+///
+/// Fails closed if `hole_id` is invalid, matches zero or multiple `?hole_id` tokens,
+/// or if the replacement expression or resulting module fails to parse.
+pub fn patch_hole_in_source(
+    source: &str,
+    hole_id: &str,
+    replacement_expr: &str,
+) -> Result<String, PoolError> {
+    if hole_id.is_empty()
+        || !hole_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(PoolError::CasFailure(format!(
+            "invalid hole identifier `{hole_id}`"
+        )));
+    }
+
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Line comment: // ... \n
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment: /* ... */
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                i = bytes.len();
+            }
+            continue;
+        }
+        // String literal: "..." with backslash escapes
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            continue;
+        }
+        // Hole token: ?<hole_id> ensuring trailing identifier boundary
+        if bytes[i] == b'?' {
+            let start = i;
+            let after_q = i + 1;
+            if let Some(rest) = source[after_q..].strip_prefix(hole_id) {
+                let next_is_ident = rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !next_is_ident {
+                    let end = after_q + hole_id.len();
+                    matches.push((start, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    match matches.as_slice() {
+        [] => Err(PoolError::UnknownHole(hole_id.to_string())),
+        [(start, end)] => {
+            parse_expr(replacement_expr)?;
+            let mut patched =
+                String::with_capacity(source.len() - (end - start) + replacement_expr.len());
+            patched.push_str(&source[..*start]);
+            patched.push_str(replacement_expr);
+            patched.push_str(&source[*end..]);
+            parse_module(&patched)?;
+            Ok(patched)
+        }
+        _ => Err(PoolError::CasFailure(format!(
+            "hole `?{hole_id}` appears {} times in source; expected exactly 1 occurrence",
+            matches.len()
+        ))),
+    }
+}
+
 fn replace_hole(expression: &mut Expr, hole_id: &str, solution: &Expr) -> bool {
     let mut replaced = false;
     axiom_ast::visit_expr_mut_control(expression, &mut |expr| {

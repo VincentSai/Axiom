@@ -3,7 +3,8 @@
 use std::collections::{HashSet, VecDeque};
 
 use axiom_ast::{
-    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
+    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, TypeEnv,
+    UnaryOperator, VariantDef,
 };
 use axiom_parser::{parse_module, ParseError};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,27 @@ pub struct GhostHelperContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeDefinitionContext {
+    pub name: String,
+    pub kind: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectSignatureContext {
+    pub effect_name: String,
+    pub operations: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperFunctionContext {
+    pub name: String,
+    pub signature: String,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoleTask {
     #[serde(rename = "$schema")]
     pub schema: String,
@@ -49,6 +71,14 @@ pub struct HoleTask {
     pub type_invariants: Vec<TypeInvariantContext>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ghost_helpers: Vec<GhostHelperContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_definitions: Vec<TypeDefinitionContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_signatures: Vec<EffectSignatureContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_helpers: Vec<HelperFunctionContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_bindings: Vec<HoleParameter>,
 }
 
 impl HoleTask {
@@ -61,16 +91,29 @@ impl HoleTask {
     }
 }
 
+struct HoleOccurrence<'a> {
+    hole_id: &'a str,
+    local_bindings: Vec<HoleParameter>,
+}
+
 pub fn extract_holes(module: &Module) -> Vec<HoleTask> {
     module
         .functions
         .iter()
         .flat_map(|function| {
-            let mut hole_ids = Vec::new();
-            collect_hole_ids(&function.body, &mut hole_ids);
-            hole_ids
+            let mut occurrences = Vec::new();
+            let mut env = TypeEnv::new(module, Some(function));
+            let mut scopes: Vec<Vec<HoleParameter>> = vec![Vec::new()];
+            collect_hole_occurrences(
+                module,
+                &function.body,
+                &mut env,
+                &mut scopes,
+                &mut occurrences,
+            );
+            occurrences
                 .into_iter()
-                .map(|hole_id| build_task(module, function, hole_id))
+                .map(|occ| build_task(module, function, occ.hole_id, occ.local_bindings))
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -80,9 +123,18 @@ pub fn extract_holes_from_source(source: &str) -> Result<Vec<HoleTask>, ParseErr
     parse_module(source).map(|module| extract_holes(&module))
 }
 
-fn build_task(module: &Module, function: &FunctionDecl, hole_id: &str) -> HoleTask {
+fn build_task(
+    module: &Module,
+    function: &FunctionDecl,
+    hole_id: &str,
+    local_bindings: Vec<HoleParameter>,
+) -> HoleTask {
     let (type_invariants, invariant_exprs) = collect_type_invariants(module, function);
     let ghost_helpers = collect_ghost_helpers(module, function, &invariant_exprs);
+    let type_definitions =
+        collect_type_definitions(module, function, &invariant_exprs, &local_bindings);
+    let effect_signatures = collect_effect_signatures(module, function);
+    let available_helpers = collect_available_helpers(module, function);
     HoleTask {
         schema: HOLE_TASK_SCHEMA.into(),
         hole_id: hole_id.into(),
@@ -103,13 +155,14 @@ fn build_task(module: &Module, function: &FunctionDecl, hole_id: &str) -> HoleTa
         },
         type_invariants,
         ghost_helpers,
+        type_definitions,
+        effect_signatures,
+        available_helpers,
+        local_bindings,
     }
 }
 
-fn collect_referenced_type_names(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-    let Type::Custom(raw) = ty else {
-        return;
-    };
+fn collect_type_names_from_raw(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
     let mut chars = raw.char_indices().peekable();
     while let Some((start, ch)) = chars.next() {
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -128,6 +181,237 @@ fn collect_referenced_type_names(ty: &Type, seen: &mut HashSet<String>, out: &mu
             }
         }
     }
+}
+
+fn collect_referenced_type_names(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let Type::Custom(raw) = ty else {
+        return;
+    };
+    collect_type_names_from_raw(raw, seen, out);
+}
+
+fn collect_expr_type_candidates(expr: &Expr, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    axiom_ast::visit_expr(expr, &mut |e| match e {
+        Expr::RecordInit {
+            ty_name: Some(name),
+            ..
+        } => {
+            if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Ident(name) => {
+            if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        Expr::FieldAccess { target, .. } => {
+            if let Expr::Ident(name) = target.as_ref() {
+                if seen.insert(name.clone()) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+fn type_def_name(def: &TypeDef) -> &str {
+    match def {
+        TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name,
+    }
+}
+
+fn format_type_def(def: &TypeDef) -> TypeDefinitionContext {
+    match def {
+        TypeDef::Record { name, fields, .. } => {
+            let definition = if fields.is_empty() {
+                format!("type {name} = {{}}")
+            } else {
+                let fields_str = fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, format_type(&f.ty)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("type {name} = {{ {fields_str} }}")
+            };
+            TypeDefinitionContext {
+                name: name.clone(),
+                kind: "record".into(),
+                definition,
+            }
+        }
+        TypeDef::Enum { name, variants } => {
+            let variants_str = variants
+                .iter()
+                .map(|v| {
+                    if v.fields.is_empty() {
+                        v.name.clone()
+                    } else {
+                        let fields_str = v
+                            .fields
+                            .iter()
+                            .map(|f| format!("{}: {}", f.name, format_type(&f.ty)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("{}({fields_str})", v.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let definition = if variants_str.is_empty() {
+                format!("type {name} =")
+            } else {
+                format!("type {name} = | {variants_str}")
+            };
+            TypeDefinitionContext {
+                name: name.clone(),
+                kind: "enum".into(),
+                definition,
+            }
+        }
+    }
+}
+
+fn collect_type_definitions(
+    module: &Module,
+    function: &FunctionDecl,
+    invariant_exprs: &[&Expr],
+    local_bindings: &[HoleParameter],
+) -> Vec<TypeDefinitionContext> {
+    let mut seen_candidates = HashSet::new();
+    let mut initial = Vec::new();
+
+    for param in &function.params {
+        collect_referenced_type_names(&param.ty, &mut seen_candidates, &mut initial);
+    }
+    collect_referenced_type_names(&function.return_type, &mut seen_candidates, &mut initial);
+    for req in &function.requires {
+        collect_expr_type_candidates(req, &mut seen_candidates, &mut initial);
+    }
+    for ens in &function.ensures {
+        collect_expr_type_candidates(ens, &mut seen_candidates, &mut initial);
+    }
+    for inv in invariant_exprs {
+        collect_expr_type_candidates(inv, &mut seen_candidates, &mut initial);
+    }
+    for binding in local_bindings {
+        collect_type_names_from_raw(&binding.r#type, &mut seen_candidates, &mut initial);
+    }
+
+    let mut queue: VecDeque<String> = initial.into_iter().collect();
+    let mut emitted = HashSet::new();
+    let mut defs = Vec::new();
+
+    while let Some(type_name) = queue.pop_front() {
+        if let Some(def) = module.types.iter().find(|d| type_def_name(d) == type_name) {
+            if !emitted.insert(type_name) {
+                continue;
+            }
+            defs.push(format_type_def(def));
+
+            let mut nested = Vec::new();
+            match def {
+                TypeDef::Record {
+                    fields, invariants, ..
+                } => {
+                    for field in fields {
+                        collect_referenced_type_names(&field.ty, &mut seen_candidates, &mut nested);
+                    }
+                    for inv in invariants {
+                        collect_expr_type_candidates(inv, &mut seen_candidates, &mut nested);
+                    }
+                }
+                TypeDef::Enum { variants, .. } => {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            collect_referenced_type_names(
+                                &field.ty,
+                                &mut seen_candidates,
+                                &mut nested,
+                            );
+                        }
+                    }
+                }
+            }
+            for name in nested {
+                queue.push_back(name);
+            }
+        }
+    }
+
+    defs
+}
+
+fn collect_effect_signatures(
+    module: &Module,
+    function: &FunctionDecl,
+) -> Vec<EffectSignatureContext> {
+    let mut seen = HashSet::new();
+    let mut contexts = Vec::new();
+    for effect_name in &function.effects {
+        if !seen.insert(effect_name.clone()) {
+            continue;
+        }
+        if let Some(effect) = module.effects.iter().find(|e| &e.name == effect_name) {
+            let operations = effect
+                .operations
+                .iter()
+                .map(|op| {
+                    let params = op
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, format_type(&p.ty)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "fn {}({}): {}",
+                        op.name,
+                        params,
+                        format_type(&op.return_type)
+                    )
+                })
+                .collect();
+            contexts.push(EffectSignatureContext {
+                effect_name: effect.name.clone(),
+                operations,
+            });
+        }
+    }
+    contexts
+}
+
+fn format_function_signature(function: &FunctionDecl) -> String {
+    let params = function
+        .params
+        .iter()
+        .map(|parameter| format!("{}: {}", parameter.name, format_type(&parameter.ty)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let prefix = if function.is_ghost { "ghost fn" } else { "fn" };
+    format!(
+        "{prefix} {}({}) -> {}",
+        function.name,
+        params,
+        format_type(&function.return_type)
+    )
+}
+
+fn collect_available_helpers(
+    module: &Module,
+    function: &FunctionDecl,
+) -> Vec<HelperFunctionContext> {
+    module
+        .functions
+        .iter()
+        .filter(|f| !f.is_ghost && f.effects.is_empty() && f.name != function.name)
+        .map(|f| HelperFunctionContext {
+            name: f.name.clone(),
+            signature: format_function_signature(f),
+            requires: f.requires.iter().map(format_expr).collect(),
+            ensures: f.ensures.iter().map(format_expr).collect(),
+        })
+        .collect()
 }
 
 fn collect_type_invariants<'a>(
@@ -250,46 +534,184 @@ fn collect_ghost_helpers(
     helpers
 }
 
-fn collect_hole_ids<'a>(expression: &'a Expr, hole_ids: &mut Vec<&'a str>) {
+fn flatten_local_bindings(scopes: &[Vec<HoleParameter>]) -> Vec<HoleParameter> {
+    let mut out: Vec<HoleParameter> = Vec::new();
+    for scope in scopes {
+        for binding in scope {
+            if let Some(existing) = out.iter_mut().find(|b| b.name == binding.name) {
+                existing.r#type = binding.r#type.clone();
+            } else {
+                out.push(binding.clone());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_variant_def<'a>(
+    module: &'a Module,
+    enum_name: Option<&str>,
+    expected_ty: Option<&Type>,
+    variant_name: &str,
+) -> Option<&'a VariantDef> {
+    let target_enum = enum_name.or(match expected_ty {
+        Some(Type::Custom(name)) => Some(name.as_str()),
+        _ => None,
+    });
+
+    if let Some(ename) = target_enum {
+        for ty_def in &module.types {
+            if let TypeDef::Enum { name, variants } = ty_def {
+                if name == ename {
+                    return variants.iter().find(|v| v.name == variant_name);
+                }
+            }
+        }
+        return None;
+    }
+
+    let mut matches = Vec::new();
+    for ty_def in &module.types {
+        if let TypeDef::Enum { variants, .. } = ty_def {
+            for v in variants {
+                if v.name == variant_name {
+                    matches.push(v);
+                }
+            }
+        }
+    }
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
+}
+
+fn bind_pattern_with_tracking(
+    module: &Module,
+    pattern: &Pattern,
+    expected_ty: Option<&Type>,
+    env: &mut TypeEnv<'_>,
+    scope: &mut Vec<HoleParameter>,
+) {
+    match pattern {
+        Pattern::Ident(id) => {
+            let ty_str = expected_ty
+                .map(format_type)
+                .unwrap_or_else(|| "Unknown".into());
+            if let Some(ty) = expected_ty {
+                env.insert(id.clone(), ty.clone());
+            }
+            scope.push(HoleParameter {
+                name: id.clone(),
+                r#type: ty_str,
+            });
+        }
+        Pattern::Variant {
+            enum_name,
+            variant_name,
+            fields,
+        } => {
+            if let Some(variant) =
+                resolve_variant_def(module, enum_name.as_deref(), expected_ty, variant_name)
+            {
+                for (pat, field_def) in fields.iter().zip(variant.fields.iter()) {
+                    bind_pattern_with_tracking(module, pat, Some(&field_def.ty), env, scope);
+                }
+            } else {
+                for pat in fields {
+                    bind_pattern_with_tracking(module, pat, None, env, scope);
+                }
+            }
+        }
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+    }
+}
+
+fn collect_hole_occurrences<'a>(
+    module: &Module,
+    expression: &'a Expr,
+    env: &mut TypeEnv<'_>,
+    scopes: &mut Vec<Vec<HoleParameter>>,
+    out: &mut Vec<HoleOccurrence<'a>>,
+) {
     match expression {
-        Expr::Hole(hole_id) => hole_ids.push(hole_id),
+        Expr::Hole(hole_id) => out.push(HoleOccurrence {
+            hole_id,
+            local_bindings: flatten_local_bindings(scopes),
+        }),
         Expr::BinaryOp { left, right, .. } => {
-            collect_hole_ids(left, hole_ids);
-            collect_hole_ids(right, hole_ids);
+            collect_hole_occurrences(module, left, env, scopes, out);
+            collect_hole_occurrences(module, right, env, scopes, out);
         }
         Expr::UnaryOp { operand, .. } | Expr::Let { value: operand, .. } => {
-            collect_hole_ids(operand, hole_ids);
+            collect_hole_occurrences(module, operand, env, scopes, out);
         }
         Expr::Block { statements, tail } => {
+            env.push_scope();
+            scopes.push(Vec::new());
             for statement in statements {
-                collect_hole_ids(statement, hole_ids);
+                collect_hole_occurrences(module, statement, env, scopes, out);
+                if let Expr::Let { name, value } = statement {
+                    let ty_opt = env.infer_type(value);
+                    let ty_str = ty_opt
+                        .as_ref()
+                        .map(format_type)
+                        .unwrap_or_else(|| "Unknown".into());
+                    if let Some(ty) = ty_opt {
+                        env.insert(name.clone(), ty);
+                    }
+                    if let Some(scope) = scopes.last_mut() {
+                        scope.push(HoleParameter {
+                            name: name.clone(),
+                            r#type: ty_str,
+                        });
+                    }
+                }
             }
             if let Some(tail) = tail {
-                collect_hole_ids(tail, hole_ids);
+                collect_hole_occurrences(module, tail, env, scopes, out);
             }
+            scopes.pop();
+            env.pop_scope();
         }
         Expr::Call { callee, args } => {
-            collect_hole_ids(callee, hole_ids);
+            collect_hole_occurrences(module, callee, env, scopes, out);
             for argument in args {
-                collect_hole_ids(argument, hole_ids);
+                collect_hole_occurrences(module, argument, env, scopes, out);
             }
         }
-        Expr::FieldAccess { target, .. } => collect_hole_ids(target, hole_ids),
+        Expr::FieldAccess { target, .. } => {
+            collect_hole_occurrences(module, target, env, scopes, out);
+        }
         Expr::RecordInit { fields, .. } => {
             for (_, value) in fields {
-                collect_hole_ids(value, hole_ids);
+                collect_hole_occurrences(module, value, env, scopes, out);
             }
         }
         Expr::RecordUpdate { base, updates } => {
-            collect_hole_ids(base, hole_ids);
+            collect_hole_occurrences(module, base, env, scopes, out);
             for (_, value) in updates {
-                collect_hole_ids(value, hole_ids);
+                collect_hole_occurrences(module, value, env, scopes, out);
             }
         }
         Expr::Match { target, arms } => {
-            collect_hole_ids(target, hole_ids);
+            collect_hole_occurrences(module, target, env, scopes, out);
+            let target_ty = env.infer_type(target);
             for arm in arms {
-                collect_hole_ids(&arm.body, hole_ids);
+                env.push_scope();
+                let mut arm_scope = Vec::new();
+                bind_pattern_with_tracking(
+                    module,
+                    &arm.pattern,
+                    target_ty.as_ref(),
+                    env,
+                    &mut arm_scope,
+                );
+                scopes.push(arm_scope);
+                collect_hole_occurrences(module, &arm.body, env, scopes, out);
+                scopes.pop();
+                env.pop_scope();
             }
         }
         Expr::Literal(_) | Expr::Ident(_) | Expr::Raw(_) => {}

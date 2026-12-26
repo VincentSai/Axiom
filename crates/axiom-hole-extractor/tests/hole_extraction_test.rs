@@ -1,6 +1,6 @@
 use axiom_hole_extractor::{
-    extract_holes_from_source, Contracts, GhostHelperContext, HoleParameter, HoleTask,
-    TypeInvariantContext,
+    extract_holes_from_source, Contracts, EffectSignatureContext, GhostHelperContext,
+    HelperFunctionContext, HoleParameter, HoleTask, TypeDefinitionContext, TypeInvariantContext,
 };
 
 #[test]
@@ -26,6 +26,10 @@ fn extracts_single_hole_as_structured_task_and_json() {
         },
         type_invariants: vec![],
         ghost_helpers: vec![],
+        type_definitions: vec![],
+        effect_signatures: vec![],
+        available_helpers: vec![],
+        local_bindings: vec![],
     };
 
     assert_eq!(tasks, vec![expected.clone()]);
@@ -249,4 +253,209 @@ fn extracts_transitive_ghost_helpers_from_contracts_and_invariants() {
         Some(4),
         "unused_ghost must not be included and req_base must be deduplicated"
     );
+}
+
+#[test]
+fn extracts_transitive_record_and_enum_type_definitions() {
+    let tasks = extract_holes_from_source(
+        r#"
+            type Currency = | Usd | Eur
+
+            type Money = {
+                amount: Decimal,
+                currency: Currency,
+            }
+
+            type Fee = | Flat(amount: Decimal) | Free
+
+            type Order = {
+                total: Money,
+                fee: Fee,
+            } invariant {
+                total.amount >= 0.0d,
+            }
+
+            type Unrelated = {
+                note: String,
+            }
+
+            fn settle(order: Order) -> Order {
+                ?settle_impl
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        task.type_definitions,
+        vec![
+            TypeDefinitionContext {
+                name: "Order".into(),
+                kind: "record".into(),
+                definition: "type Order = { total: Money, fee: Fee }".into(),
+            },
+            TypeDefinitionContext {
+                name: "Money".into(),
+                kind: "record".into(),
+                definition: "type Money = { amount: Decimal, currency: Currency }".into(),
+            },
+            TypeDefinitionContext {
+                name: "Fee".into(),
+                kind: "enum".into(),
+                definition: "type Fee = | Flat(amount: Decimal) | Free".into(),
+            },
+            TypeDefinitionContext {
+                name: "Currency".into(),
+                kind: "enum".into(),
+                definition: "type Currency = | Usd | Eur".into(),
+            },
+        ]
+    );
+    assert!(
+        !task
+            .type_definitions
+            .iter()
+            .any(|td| td.name == "Unrelated"),
+        "unrelated types must not be included"
+    );
+}
+
+#[test]
+fn extracts_effect_signatures_and_pure_helpers_only() {
+    let tasks = extract_holes_from_source(
+        r#"
+            effect Ledger {
+                fn record_entry(account_id: Int, amount: Decimal): Bool
+                fn latest_seq(): Int
+            }
+
+            effect UnusedEffect {
+                fn ping(): ()
+            }
+
+            ghost fn spec_only(x: Int) -> Bool {
+                x >= 0
+            }
+
+            fn clamp_non_neg(x: Int) -> Int
+                requires { x > -1000 }
+                ensures { result >= 0 }
+            {
+                match x < 0 { true => 0, false => x }
+            }
+
+            fn effectful_helper(x: Int) -> Int with [Ledger] {
+                x
+            }
+
+            fn apply(id: Int, amount: Decimal) -> Int with [Ledger, Ledger] {
+                ?apply_impl
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(
+        task.effect_signatures,
+        vec![EffectSignatureContext {
+            effect_name: "Ledger".into(),
+            operations: vec![
+                "fn record_entry(account_id: Int, amount: Decimal): Bool".into(),
+                "fn latest_seq(): Int".into(),
+            ],
+        }]
+    );
+    assert_eq!(
+        task.available_helpers,
+        vec![HelperFunctionContext {
+            name: "clamp_non_neg".into(),
+            signature: "fn clamp_non_neg(x: Int) -> Int".into(),
+            requires: vec!["x > -1000".into()],
+            ensures: vec!["result >= 0".into()],
+        }]
+    );
+    let json: serde_json::Value = serde_json::from_str(&task.to_json()).expect("valid json");
+    assert!(json.get("effect_signatures").is_some());
+    assert!(json.get("available_helpers").is_some());
+}
+
+#[test]
+fn extracts_local_let_and_match_arm_bindings_with_scoping() {
+    let tasks = extract_holes_from_source(
+        r#"
+            type Fee = | Flat(amount: Decimal) | Free
+
+            fn compute_fee(base: Decimal, fee: Fee) -> Decimal {
+                let doubled = base + base;
+                match fee {
+                    Fee.Flat(amt) => {
+                        let total = doubled + amt;
+                        ?flat_branch
+                    },
+                    Fee.Free => ?free_branch,
+                }
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].hole_id, "flat_branch");
+    assert_eq!(
+        tasks[0].local_bindings,
+        vec![
+            HoleParameter {
+                name: "doubled".into(),
+                r#type: "Decimal".into(),
+            },
+            HoleParameter {
+                name: "amt".into(),
+                r#type: "Decimal".into(),
+            },
+            HoleParameter {
+                name: "total".into(),
+                r#type: "Decimal".into(),
+            },
+        ]
+    );
+
+    assert_eq!(tasks[1].hole_id, "free_branch");
+    assert_eq!(
+        tasks[1].local_bindings,
+        vec![HoleParameter {
+            name: "doubled".into(),
+            r#type: "Decimal".into(),
+        }]
+    );
+}
+
+#[test]
+fn extracts_type_definition_referenced_only_via_local_binding_or_contract() {
+    let tasks = extract_holes_from_source(
+        r#"
+            type Tag = { label: String }
+            type Status = | Active | Closed
+
+            fn check(x: Int) -> Bool
+                ensures { result == true || Status.Active == Status.Closed }
+            {
+                let tag = Tag { label: "ok" };
+                ?check_impl
+            }
+        "#,
+    )
+    .expect("source should parse");
+
+    assert_eq!(tasks.len(), 1);
+    let names: Vec<&str> = tasks[0]
+        .type_definitions
+        .iter()
+        .map(|td| td.name.as_str())
+        .collect();
+    assert!(names.contains(&"Status"), "got {names:?}");
+    assert!(names.contains(&"Tag"), "got {names:?}");
 }
