@@ -1,7 +1,9 @@
 //! Zero-dependency JSON-RPC 2.0 Language Server for Axiom over stdio.
 
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -9,11 +11,13 @@ use std::thread::{self, JoinHandle};
 use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
 };
-use axiom_diagnostics::typecheck::check_module_types;
-use axiom_diagnostics::{diagnose_source, DiagnosticReport, DiagnosticStatus};
+use axiom_diagnostics::typecheck::check_module_types_skip_holes;
+use axiom_diagnostics::{diagnose_module, DiagnosticReport, DiagnosticStatus};
 use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
-use axiom_parser::parse_module;
+use axiom_parser::{
+    load_module_with_imports_from_source, parse_file_with_imports, parse_module, LoadError,
+};
 use axiom_vfs::format_source;
 use serde_json::{json, Value};
 
@@ -93,7 +97,7 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                     ) {
                         state.bump_generation(uri);
                         state.documents.insert(uri.to_owned(), text.to_owned());
-                        let diagnostics = fast_static_diagnostics(text);
+                        let diagnostics = fast_static_diagnostics(uri, text);
                         publish_diagnostics_locked(&writer, uri, diagnostics)?;
                     }
                 }
@@ -113,7 +117,7 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                     if let (Some(uri), Some(text)) = (uri, new_text) {
                         state.bump_generation(uri);
                         state.documents.insert(uri.to_owned(), text.to_owned());
-                        let diagnostics = fast_static_diagnostics(text);
+                        let diagnostics = fast_static_diagnostics(uri, text);
                         publish_diagnostics_locked(&writer, uri, diagnostics)?;
                     }
                 }
@@ -140,7 +144,7 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                                 if gen_arc.load(Ordering::SeqCst) != expected_gen {
                                     return;
                                 }
-                                let diagnostics = full_z3_diagnostics(&text);
+                                let diagnostics = full_z3_diagnostics(&uri_bg, &text);
                                 if gen_arc.load(Ordering::SeqCst) != expected_gen {
                                     return;
                                 }
@@ -411,23 +415,183 @@ fn line_utf16_len(source: &str, line_0based: usize) -> usize {
         .map_or(1, |line| line.encode_utf16().count().max(1))
 }
 
-/// Fast static diagnostics for `didOpen` / `didChange` (parse, effects, unresolved holes, typecheck — no Z3).
-fn fast_static_diagnostics(source: &str) -> Vec<Value> {
-    let module = match parse_module(source) {
-        Ok(module) => module,
-        Err(err) => {
-            let line = err.line.saturating_sub(1);
-            let col = err.column.saturating_sub(1);
-            let end_col = line_utf16_len(source, line).max(col + 1);
-            return vec![make_lsp_diagnostic(
-                line,
-                col,
-                end_col,
-                1,
-                "AX001",
-                &err.to_string(),
-            )];
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn percent_encode_uri_path(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if is_safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn uri_to_file_path(uri: &str) -> Option<PathBuf> {
+    let scheme = uri.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let raw_path = if rest.starts_with('/') {
+        rest
+    } else {
+        let after_host = rest.strip_prefix("localhost")?;
+        if after_host.starts_with('/') {
+            after_host
+        } else {
+            return None;
+        }
+    };
+
+    let decoded = percent_decode(raw_path)?;
+    let bytes = decoded.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/');
+    if is_windows_drive {
+        let drive_path = &decoded[1..];
+        if cfg!(windows) {
+            Some(PathBuf::from(drive_path.replace('/', "\\")))
+        } else {
+            Some(PathBuf::from(drive_path))
+        }
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let (is_unc, stripped) = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        (false, rest)
+    } else {
+        (false, raw.as_ref())
+    };
+    let normalized = stripped.replace('\\', "/");
+    let encoded = percent_encode_uri_path(&normalized);
+    if is_unc || encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn canonical_like_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (
+        path.parent().filter(|p| !p.as_os_str().is_empty()),
+        path.file_name(),
+    ) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn load_lsp_module(uri: &str, text: &str) -> Result<(Module, Vec<PathBuf>), LoadError> {
+    if let Some(path) = uri_to_file_path(uri) {
+        if path.parent().is_some_and(Path::is_dir) {
+            return load_module_with_imports_from_source(&path, text);
+        }
+    }
+    let module = parse_module(text).map_err(|error| LoadError::Parse {
+        path: uri_to_file_path(uri).unwrap_or_else(|| PathBuf::from(uri)),
+        error,
+    })?;
+    Ok((module, Vec::new()))
+}
+
+fn load_error_to_lsp_diagnostic(uri: &str, source: &str, err: &LoadError) -> Value {
+    let (line, col) = match err {
+        LoadError::Parse { path, error } => {
+            let is_current = uri_to_file_path(uri)
+                .map(|entry| canonical_like_path(&entry) == canonical_like_path(path))
+                .unwrap_or(true);
+            if is_current {
+                (error.line.saturating_sub(1), error.column.saturating_sub(1))
+            } else {
+                (0, 0)
+            }
+        }
+        LoadError::PathTraversal { .. }
+        | LoadError::CircularImport { .. }
+        | LoadError::Io { .. } => (0, 0),
+    };
+    let end_col = line_utf16_len(source, line).max(col + 1);
+    make_lsp_diagnostic(line, col, end_col, 1, "AX001", &err.to_string())
+}
+
+/// Fast static diagnostics for `didOpen` / `didChange` (parse, effects, unresolved holes, typecheck — no Z3).
+fn fast_static_diagnostics(uri: &str, source: &str) -> Vec<Value> {
+    let (module, _) = match load_lsp_module(uri, source) {
+        Ok(loaded) => loaded,
+        Err(err) => return vec![load_error_to_lsp_diagnostic(uri, source, &err)],
     };
 
     if let Err(eff_err) = check_module_effects(&module) {
@@ -451,50 +615,49 @@ fn fast_static_diagnostics(source: &str) -> Vec<Value> {
         )];
     }
 
-    let holes = extract_holes(&module);
-    if !holes.is_empty() {
-        return holes
-            .into_iter()
-            .map(|hole| {
-                let (line_1based, col_1based) =
-                    find_function_declaration_line(source, &hole.target_function).unwrap_or((1, 1));
-                let line = line_1based.saturating_sub(1);
-                let col = col_1based.saturating_sub(1);
-                let end_col = line_utf16_len(source, line);
-                make_lsp_diagnostic(
-                    line,
-                    col,
-                    end_col,
-                    1,
-                    "AX004",
-                    &format!("Implementation hole `?{}` is unresolved.", hole.hole_id),
-                )
-            })
-            .collect();
-    }
-
-    if let Err(type_err) = check_module_types(&module) {
+    let mut diagnostics = Vec::new();
+    for hole in extract_holes(&module) {
         let (line_1based, col_1based) =
-            find_function_declaration_line(source, &type_err.function_name).unwrap_or((1, 1));
+            find_function_declaration_line(source, &hole.target_function).unwrap_or((1, 1));
         let line = line_1based.saturating_sub(1);
         let col = col_1based.saturating_sub(1);
         let end_col = line_utf16_len(source, line);
-        return vec![make_lsp_diagnostic(
+        diagnostics.push(make_lsp_diagnostic(
+            line,
+            col,
+            end_col,
+            1,
+            "AX004",
+            &format!("Implementation hole `?{}` is unresolved.", hole.hole_id),
+        ));
+    }
+
+    if let Err(type_err) = check_module_types_skip_holes(&module) {
+        let (line, col) = find_function_declaration_pos(source, &type_err.function_name)
+            .or_else(|| find_type_declaration_pos(source, &type_err.function_name))
+            .or_else(|| find_effect_declaration_pos(source, &type_err.function_name))
+            .unwrap_or((0, 0));
+        let end_col = line_utf16_len(source, line);
+        diagnostics.push(make_lsp_diagnostic(
             line,
             col,
             end_col,
             1,
             "AX002",
             &type_err.message,
-        )];
+        ));
     }
 
-    Vec::new()
+    diagnostics
 }
 
 /// Full verification diagnostics (including Z3 SMT proofs) for `didSave`.
-fn full_z3_diagnostics(source: &str) -> Vec<Value> {
-    let reports = diagnose_source(source);
+fn full_z3_diagnostics(uri: &str, source: &str) -> Vec<Value> {
+    let (module, _) = match load_lsp_module(uri, source) {
+        Ok(loaded) => loaded,
+        Err(err) => return vec![load_error_to_lsp_diagnostic(uri, source, &err)],
+    };
+    let reports = diagnose_module(&module);
     let mut diagnostics = Vec::new();
     for report in &reports {
         if let Some(diag) = report_to_lsp_diagnostic(source, report) {
@@ -538,7 +701,7 @@ fn handle_hover(state: &LspState, params: Option<&Value>) -> Option<Value> {
     let character = p.get("position")?.get("character")?.as_u64()? as usize;
     let text = state.documents.get(uri)?;
     let word = extract_word_at(text, line, character)?;
-    let module = parse_module(text).ok()?;
+    let (module, _) = load_lsp_module(uri, text).ok()?;
     let markdown = build_hover_markdown(&module, &word)?;
     Some(json!({
         "contents": {
@@ -650,6 +813,62 @@ fn find_enclosing_function<'a>(
     best
 }
 
+fn find_symbol_pos_in_source(
+    source: &str,
+    module: &Module,
+    word: &str,
+    enclosing_line: Option<usize>,
+) -> Option<(usize, usize)> {
+    if let Some((l, c)) = find_function_declaration_pos(source, word)
+        .filter(|_| module.functions.iter().any(|f| f.name == word))
+    {
+        return Some((l, c));
+    }
+    if let Some((l, c)) = find_type_declaration_pos(source, word).filter(|_| {
+        module.types.iter().any(|t| match t {
+            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name == word,
+        })
+    }) {
+        return Some((l, c));
+    }
+    if let Some((l, c)) = find_effect_declaration_pos(source, word)
+        .filter(|_| module.effects.iter().any(|e| e.name == word))
+    {
+        return Some((l, c));
+    }
+    // Check parameters inside enclosing function (only meaningful for the current buffer).
+    if let Some(line) = enclosing_line {
+        if let Some((func, decl_line)) = find_enclosing_function(source, module, line) {
+            if func.params.iter().any(|param| param.name == word) {
+                if let Some(decl_text) = source.lines().nth(decl_line) {
+                    if let Some(offset) = decl_text.find(word) {
+                        return Some((decl_line, offset));
+                    }
+                }
+            }
+        }
+    }
+    // Check record fields & enum variants.
+    for ty in &module.types {
+        let (ty_name, is_member) = match ty {
+            TypeDef::Record { name, fields, .. } => {
+                (name.as_str(), fields.iter().any(|f| f.name == word))
+            }
+            TypeDef::Enum { name, variants } => {
+                (name.as_str(), variants.iter().any(|v| v.name == word))
+            }
+        };
+        if is_member {
+            if let Some((ty_line, _)) = find_type_declaration_pos(source, ty_name) {
+                if let Some(pos) = find_member_pos_after(source, ty_line, word) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn handle_definition(state: &LspState, params: Option<&Value>) -> Option<Value> {
     let p = params?;
     let uri = p.get("textDocument")?.get("uri")?.as_str()?;
@@ -657,63 +876,43 @@ fn handle_definition(state: &LspState, params: Option<&Value>) -> Option<Value> 
     let character = p.get("position")?.get("character")?.as_u64()? as usize;
     let text = state.documents.get(uri)?;
     let word = extract_word_at(text, line, character)?;
-    let module = parse_module(text).ok()?;
+    let (_merged_module, loaded_paths) = load_lsp_module(uri, text).ok()?;
+    let local_parsed = parse_file_with_imports(text).ok()?;
 
-    let pos = if let Some((l, c)) = find_function_declaration_pos(text, &word)
-        .filter(|_| module.functions.iter().any(|f| f.name == word))
+    if let Some((target_line, target_col)) =
+        find_symbol_pos_in_source(text, &local_parsed.module, &word, Some(line))
     {
-        Some((l, c))
-    } else if let Some((l, c)) = find_type_declaration_pos(text, &word).filter(|_| {
-        module.types.iter().any(|t| match t {
-            TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name == &word,
-        })
-    }) {
-        Some((l, c))
-    } else if let Some((l, c)) = find_effect_declaration_pos(text, &word)
-        .filter(|_| module.effects.iter().any(|e| e.name == word))
-    {
-        Some((l, c))
-    } else {
-        // Check parameters inside enclosing function.
-        let mut found = None;
-        if let Some((func, decl_line)) = find_enclosing_function(text, &module, line) {
-            if func.params.iter().any(|param| param.name == word) {
-                if let Some(decl_text) = text.lines().nth(decl_line) {
-                    if let Some(offset) = decl_text.find(&word) {
-                        found = Some((decl_line, offset));
-                    }
-                }
-            }
-        }
-        // Check record fields & enum variants.
-        if found.is_none() {
-            for ty in &module.types {
-                let (ty_name, is_member) = match ty {
-                    TypeDef::Record { name, fields, .. } => {
-                        (name.as_str(), fields.iter().any(|f| f.name == word))
-                    }
-                    TypeDef::Enum { name, variants } => {
-                        (name.as_str(), variants.iter().any(|v| v.name == word))
-                    }
-                };
-                if is_member {
-                    if let Some((ty_line, _)) = find_type_declaration_pos(text, ty_name) {
-                        found = find_member_pos_after(text, ty_line, &word);
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        found
-    };
+        return Some(json!({
+            "uri": uri,
+            "range": make_lsp_range(target_line, target_col, target_col + word.len()),
+        }));
+    }
 
-    let (target_line, target_col) = pos?;
-    Some(json!({
-        "uri": uri,
-        "range": make_lsp_range(target_line, target_col, target_col + word.len()),
-    }))
+    let current_canonical = uri_to_file_path(uri).map(|path| canonical_like_path(&path));
+    for dep_path in &loaded_paths {
+        if current_canonical
+            .as_ref()
+            .is_some_and(|cur| cur == dep_path)
+        {
+            continue;
+        }
+        let Ok(dep_source) = fs::read_to_string(dep_path) else {
+            continue;
+        };
+        let Ok(dep_parsed) = parse_file_with_imports(&dep_source) else {
+            continue;
+        };
+        if let Some((target_line, target_col)) =
+            find_symbol_pos_in_source(&dep_source, &dep_parsed.module, &word, None)
+        {
+            return Some(json!({
+                "uri": path_to_file_uri(dep_path),
+                "range": make_lsp_range(target_line, target_col, target_col + word.len()),
+            }));
+        }
+    }
+
+    None
 }
 
 fn line_prefix_utf16(text: &str, line_0: usize, utf16_col: usize) -> Option<String> {
@@ -730,8 +929,13 @@ fn line_prefix_utf16(text: &str, line_0: usize, utf16_col: usize) -> Option<Stri
     Some(line[..end_byte].to_owned())
 }
 
-fn parse_module_for_completion(text: &str, line_0: usize, utf16_col: usize) -> Option<Module> {
-    if let Ok(module) = parse_module(text) {
+fn load_module_for_completion(
+    uri: &str,
+    text: &str,
+    line_0: usize,
+    utf16_col: usize,
+) -> Option<Module> {
+    if let Ok((module, _)) = load_lsp_module(uri, text) {
         return Some(module);
     }
     // Strip the incomplete trailing `.` at the cursor so mid-edit `ident.` parses cleanly.
@@ -753,7 +957,7 @@ fn parse_module_for_completion(text: &str, line_0: usize, utf16_col: usize) -> O
         rebuilt.push_str(&line[end_byte..]);
         *line = rebuilt;
         let candidate = lines.join("\n");
-        if let Ok(module) = parse_module(&candidate) {
+        if let Ok((module, _)) = load_lsp_module(uri, &candidate) {
             return Some(module);
         }
     }
@@ -805,7 +1009,7 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
     let line = line as usize;
     let character = character as usize;
     let prefix = line_prefix_utf16(text, line, character).unwrap_or_default();
-    let module = parse_module_for_completion(text, line, character);
+    let module = load_module_for_completion(uri, text, line, character);
 
     let mut items = Vec::new();
 
@@ -961,9 +1165,10 @@ fn handle_document_symbol(state: &LspState, params: Option<&Value>) -> Value {
     let Some(text) = state.documents.get(uri) else {
         return json!([]);
     };
-    let Ok(module) = parse_module(text) else {
+    let Ok(parsed) = parse_file_with_imports(text) else {
         return json!([]);
     };
+    let module = parsed.module;
 
     let mut symbols = Vec::new();
 
@@ -1350,5 +1555,148 @@ fn format_pattern(pattern: &Pattern) -> String {
                 format!("{head}({})", inner.join(", "))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_and_path_roundtrip_windows_and_unix() {
+        let win_encoded = "file:///D%3A/Workspace/My%20Axiom/ledger.ax";
+        let win_path = uri_to_file_path(win_encoded).expect("decode windows %3A URI");
+        let win_uri = path_to_file_uri(&win_path);
+        assert_eq!(win_uri, "file:///D:/Workspace/My%20Axiom/ledger.ax");
+        assert_eq!(
+            uri_to_file_path(&win_uri).as_deref(),
+            Some(win_path.as_path())
+        );
+
+        let win_lower = uri_to_file_path("file:///d:/Workspace/Axiom/types.ax")
+            .expect("decode lowercase drive URI");
+        assert_eq!(
+            path_to_file_uri(&win_lower),
+            "file:///d:/Workspace/Axiom/types.ax"
+        );
+
+        let extended = Path::new(r"\\?\D:\Workspace\My Axiom\types.ax");
+        assert_eq!(
+            path_to_file_uri(extended),
+            "file:///D:/Workspace/My%20Axiom/types.ax"
+        );
+
+        let unix_path = Path::new("/tmp/my axiom/ledger.ax");
+        let unix_uri = path_to_file_uri(unix_path);
+        assert_eq!(unix_uri, "file:///tmp/my%20axiom/ledger.ax");
+        assert_eq!(uri_to_file_path(&unix_uri).as_deref(), Some(unix_path));
+        assert_eq!(
+            uri_to_file_path("file:///a/b.ax").as_deref(),
+            Some(Path::new("/a/b.ax"))
+        );
+        assert!(uri_to_file_path("https://example.com/a.ax").is_none());
+    }
+
+    #[test]
+    fn multi_file_ledger_diagnostics_hover_and_definition() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ledger_path = manifest_dir
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("multi_file_ledger")
+            .join("ledger.ax");
+        let canonical_ledger =
+            fs::canonicalize(&ledger_path).expect("canonicalize multi_file_ledger/ledger.ax");
+        let ledger_uri = path_to_file_uri(&canonical_ledger);
+        let ledger_text =
+            fs::read_to_string(&canonical_ledger).expect("read multi_file_ledger/ledger.ax");
+
+        let diags = fast_static_diagnostics(&ledger_uri, &ledger_text);
+        assert!(
+            diags.is_empty(),
+            "expected zero static diagnostics for multi-file ledger, got: {diags:?}"
+        );
+
+        let mut state = LspState::default();
+        state
+            .documents
+            .insert(ledger_uri.clone(), ledger_text.clone());
+
+        let same_account_line = ledger_text
+            .lines()
+            .position(|l| l.starts_with("fn same_account("))
+            .expect("find same_account line");
+        let account_col = ledger_text
+            .lines()
+            .nth(same_account_line)
+            .unwrap()
+            .find("Account")
+            .expect("find Account column");
+
+        let hover = handle_hover(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": ledger_uri },
+                "position": { "line": same_account_line, "character": account_col },
+            })),
+        )
+        .expect("expected hover result for imported Account");
+        let hover_text = hover["contents"]["value"].as_str().unwrap_or_default();
+        assert!(
+            hover_text.contains("type Account =") && hover_text.contains("balance: Decimal"),
+            "unexpected hover text for Account: {hover_text}"
+        );
+
+        let def = handle_definition(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": ledger_uri },
+                "position": { "line": same_account_line, "character": account_col },
+            })),
+        )
+        .expect("expected definition result for imported Account");
+        let def_uri = def["uri"].as_str().unwrap_or_default();
+        assert!(
+            def_uri.ends_with("/types.ax"),
+            "expected definition URI to end with /types.ax, got: {def_uri}"
+        );
+        assert_eq!(def["range"]["start"]["line"], 2);
+
+        let symbols = handle_document_symbol(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": ledger_uri },
+            })),
+        );
+        let sym_names: Vec<&str> = symbols
+            .as_array()
+            .expect("symbols array")
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(
+            sym_names.contains(&"same_account") && !sym_names.contains(&"Account"),
+            "documentSymbol should include local declarations only, got: {sym_names:?}"
+        );
+    }
+
+    #[test]
+    fn fast_static_diagnostics_reports_both_hole_and_sibling_type_error() {
+        let source = [
+            "fn a(x: Int) -> Int {",
+            "    ?todo_impl",
+            "}",
+            "fn b() -> Decimal {",
+            "    1.0d + 1",
+            "}",
+        ]
+        .join("\n");
+        let diags = fast_static_diagnostics("file:///nonexistent_dir_xyz/mixed.ax", &source);
+        let codes: Vec<&str> = diags.iter().filter_map(|d| d["code"].as_str()).collect();
+        assert!(
+            codes.contains(&"AX004") && codes.contains(&"AX002"),
+            "expected both AX004 and AX002 diagnostics, got: {diags:?}"
+        );
     }
 }

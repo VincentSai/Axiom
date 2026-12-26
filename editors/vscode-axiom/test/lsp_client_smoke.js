@@ -1,7 +1,9 @@
 "use strict";
 
 const assert = require("assert");
+const fs = require("fs");
 const path = require("path");
+const { pathToFileURL } = require("url");
 const { AxiomLspClient } = require("../lsp_client");
 
 async function main() {
@@ -192,9 +194,56 @@ async function main() {
     `expected AX005/AX008 from async didSave, got: ${JSON.stringify(lastSaveDiag)}`
   );
 
+  // Multi-file import support: zero false diagnostics and cross-file Go-to-Definition
+  const ledgerPath = path.resolve(
+    __dirname,
+    "../../../examples/multi_file_ledger/ledger.ax"
+  );
+  const ledgerUri = pathToFileURL(ledgerPath).href;
+  const ledgerSource = fs.readFileSync(ledgerPath, "utf8");
+  const ledgerLines = ledgerSource.split(/\r?\n/);
+  const sameAccountLine = ledgerLines.findIndex((l) =>
+    l.startsWith("fn same_account(")
+  );
+  assert(sameAccountLine >= 0, "expected fn same_account in ledger.ax");
+  const accountChar = ledgerLines[sameAccountLine].indexOf("Account");
+  assert(accountChar >= 0, "expected Account type reference in same_account");
+
+  client.notify("textDocument/didOpen", {
+    textDocument: {
+      uri: ledgerUri,
+      languageId: "axiom",
+      version: 1,
+      text: ledgerSource,
+    },
+  });
+  await waitFor(
+    () => published.some((p) => p.uri === ledgerUri),
+    5000,
+    "multi-file ledger publishDiagnostics"
+  );
+  const ledgerDiag = published.find((p) => p.uri === ledgerUri);
+  assert.strictEqual(
+    ledgerDiag.diagnostics.length,
+    0,
+    `expected zero diagnostics for multi-file ledger, got: ${JSON.stringify(ledgerDiag)}`
+  );
+
+  const ledgerDef = await client.request("textDocument/definition", {
+    textDocument: { uri: ledgerUri },
+    position: { line: sameAccountLine, character: accountChar },
+  });
+  assert(
+    ledgerDef &&
+      typeof ledgerDef.uri === "string" &&
+      ledgerDef.uri.endsWith("types.ax"),
+    `expected Account definition URI ending with types.ax, got: ${JSON.stringify(ledgerDef)}`
+  );
+  assert.strictEqual(ledgerDef.range.start.line, 2);
+
   await client.stop();
   console.log(
-    `LSP_CLIENT_SMOKE_OK version=${init.serverInfo.version} diagnostics=${published[0].diagnostics.length} ax003=ok async_save=ok def=ok completion=ok symbols=ok hover=ok fmt_has_if=true fmt_preserves_comments=true`
+    `LSP_CLIENT_SMOKE_OK version=${init.serverInfo.version} diagnostics=${published[0].diagnostics.length} ax003=ok async_save=ok def=ok completion=ok symbols=ok hover=ok multifile=ok fmt_has_if=true fmt_preserves_comments=true`
   );
 }
 
