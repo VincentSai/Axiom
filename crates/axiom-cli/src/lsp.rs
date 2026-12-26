@@ -1391,21 +1391,31 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
                         }
                     });
 
-                if let Some(Type::Custom(ty_name)) = target_ty {
-                    if let Some(TypeDef::Record { fields, .. }) =
-                        module.types.iter().find(|t| match t {
-                            TypeDef::Record { name, .. } => name == ty_name,
-                            _ => false,
-                        })
-                    {
-                        for f in fields {
-                            items.push(json!({
-                                "label": f.name,
-                                "kind": 5, // Field
-                                "detail": format_type(&f.ty),
-                            }));
-                        }
+                if let Some(ty) = target_ty {
+                    if ty.as_list_inner().is_some() {
+                        items.push(json!({
+                            "label": "len",
+                            "kind": 2, // Method
+                            "detail": "() -> Int",
+                        }));
                         return json!(items);
+                    }
+                    if let Type::Custom(ty_name) = ty {
+                        if let Some(TypeDef::Record { fields, .. }) =
+                            module.types.iter().find(|t| match t {
+                                TypeDef::Record { name, .. } => name == ty_name,
+                                _ => false,
+                            })
+                        {
+                            for f in fields {
+                                items.push(json!({
+                                    "label": f.name,
+                                    "kind": 5, // Field
+                                    "detail": format_type(&f.ty),
+                                }));
+                            }
+                            return json!(items);
+                        }
                     }
                 }
             }
@@ -1471,6 +1481,18 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
         }));
     }
 
+    for (name, detail) in [
+        ("len", "(List<T>) -> Int"),
+        ("push", "(List<T>, T) -> List<T>"),
+        ("concat", "(List<T>, List<T>) -> List<T>"),
+    ] {
+        items.push(json!({
+            "label": name,
+            "kind": 3, // Function
+            "detail": detail,
+        }));
+    }
+
     for kw in [
         "fn",
         "ghost",
@@ -1490,6 +1512,9 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
         "false",
         "result",
         "is",
+        "forall",
+        "exists",
+        "in",
     ] {
         items.push(json!({
             "label": kw,
@@ -2261,5 +2286,52 @@ mod tests {
             .any(|i| i["label"].as_str().is_some_and(|s| s.contains("__"))));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dot_completion_and_quantifier_keywords() {
+        let uri = "file:///nonexistent_dir_xyz/list_lsp.ax".to_owned();
+        let src = "fn f(xs: List<Int>) -> Int {\n    xs.\n}\n";
+        let mut state = LspState::default();
+        state.documents.insert(uri.clone(), src.to_owned());
+
+        let dot_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 7 },
+            })),
+        );
+        let dot_arr = dot_items.as_array().expect("dot completion array");
+        assert!(
+            dot_arr
+                .iter()
+                .any(|i| i["label"] == "len" && i["kind"] == 2 && i["detail"] == "() -> Int"),
+            "expected xs.len method completion, got: {dot_arr:?}"
+        );
+
+        let clean_src = "fn f(xs: List<Int>) -> Int {\n    len(xs)\n}\n";
+        state.documents.insert(uri.clone(), clean_src.to_owned());
+        let unq_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": 1, "character": 4 },
+            })),
+        );
+        let arr = unq_items.as_array().expect("unqualified completion array");
+        for kw in ["forall", "exists", "in"] {
+            assert!(
+                arr.iter().any(|i| i["label"] == kw && i["kind"] == 14),
+                "expected keyword `{kw}` in completion, got: {arr:?}"
+            );
+        }
+        for builtin in ["len", "push", "concat"] {
+            assert!(
+                arr.iter()
+                    .any(|i| i["label"] == builtin && i["kind"] == 3 && i["detail"].is_string()),
+                "expected builtin `{builtin}` in completion, got: {arr:?}"
+            );
+        }
     }
 }

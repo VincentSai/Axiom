@@ -105,6 +105,9 @@ impl ModuleContext {
             return self.type_has_invariants_inner(&ok, visiting)
                 || self.type_has_invariants_inner(&err, visiting);
         }
+        if let Some(inner) = ty.as_list_inner() {
+            return self.type_has_invariants_inner(&inner, visiting);
+        }
         let Type::Custom(type_name) = ty else {
             return false;
         };
@@ -1082,6 +1085,77 @@ fn infer_expr_type_with_mode(
                                 arg_types.len()
                             ));
                         }
+                        "len" => {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "built-in `len` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            if arg_types[0].as_list_inner().is_none() {
+                                return Err(format!(
+                                    "argument #1 to `len` expects `List<T>`, got `{:?}`",
+                                    arg_types[0]
+                                ));
+                            }
+                            return Ok(Type::Int);
+                        }
+                        "push" => {
+                            if arg_types.len() != 2 {
+                                return Err(format!(
+                                    "built-in `push` expects 2 arguments, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            let Some(elem_ty) = arg_types[0].as_list_inner() else {
+                                return Err(format!(
+                                    "argument #1 to `push` expects `List<T>`, got `{:?}`",
+                                    arg_types[0]
+                                ));
+                            };
+                            if !is_type_compatible(&elem_ty, &arg_types[1]) {
+                                return Err(format!(
+                                    "argument #2 to `push` expects `{elem_ty:?}`, got `{:?}`",
+                                    arg_types[1]
+                                ));
+                            }
+                            let unified = unify_inferred_types(&elem_ty, &arg_types[1])
+                                .ok_or_else(|| {
+                                    format!(
+                                        "argument #2 to `push` expects `{elem_ty:?}`, got `{:?}`",
+                                        arg_types[1]
+                                    )
+                                })?;
+                            return Ok(Type::make_list(unified));
+                        }
+                        "concat" => {
+                            if arg_types.len() != 2 {
+                                return Err(format!(
+                                    "built-in `concat` expects 2 arguments, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            if arg_types[0].as_list_inner().is_none() {
+                                return Err(format!(
+                                    "argument #1 to `concat` expects `List<T>`, got `{:?}`",
+                                    arg_types[0]
+                                ));
+                            }
+                            if arg_types[1].as_list_inner().is_none() {
+                                return Err(format!(
+                                    "argument #2 to `concat` expects `List<T>`, got `{:?}`",
+                                    arg_types[1]
+                                ));
+                            }
+                            let unified = unify_inferred_types(&arg_types[0], &arg_types[1])
+                                .ok_or_else(|| {
+                                    format!(
+                                        "cannot concatenate lists of incompatible types `{:?}` and `{:?}`",
+                                        arg_types[0], arg_types[1]
+                                    )
+                                })?;
+                            return Ok(unified);
+                        }
                         _ => {}
                     }
                 }
@@ -1158,16 +1232,97 @@ fn infer_expr_type_with_mode(
                             ));
                         }
                     }
-                    return Err(format!("undefined callee `{target_name}.{field}`"));
+                    if field != "len" {
+                        return Err(format!("undefined callee `{target_name}.{field}`"));
+                    }
+                }
+                if field == "len" {
+                    if !arg_types.is_empty() {
+                        return Err(format!(
+                            "method `len` expects 0 arguments, got {}",
+                            arg_types.len()
+                        ));
+                    }
+                    let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
+                    if target_ty.as_list_inner().is_none() {
+                        return Err(format!(
+                            "cannot call method `len` on non-list type `{target_ty:?}`"
+                        ));
+                    }
+                    return Ok(Type::Int);
                 }
                 return Err(format!("cannot call unknown method `{field}`"));
             }
             Err("invalid call target".into())
         }
         Expr::Raw(_) => Err("Expr::Raw cannot be safely typechecked".into()),
-        Expr::ListLit(_) | Expr::Index { .. } | Expr::Forall { .. } | Expr::Exists { .. } => Err(
-            "list literals, indexing, and quantifiers are not yet supported in typecheck".into(),
-        ),
+        Expr::ListLit(elems) => {
+            if elems.is_empty() {
+                Ok(Type::make_list(Type::Custom("_".to_string())))
+            } else {
+                let mut elem_ty = infer_expr_type_with_mode(&elems[0], env, ctx, allow_ghost)?;
+                for elem in &elems[1..] {
+                    let next_ty = infer_expr_type_with_mode(elem, env, ctx, allow_ghost)?;
+                    match unify_inferred_types(&elem_ty, &next_ty) {
+                        Some(unified) => elem_ty = unified,
+                        None => {
+                            return Err(format!(
+                                "list literal elements have incompatible types `{elem_ty:?}` and `{next_ty:?}`"
+                            ));
+                        }
+                    }
+                }
+                Ok(Type::make_list(elem_ty))
+            }
+        }
+        Expr::Index { target, index } => {
+            let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
+            let Some(elem_ty) = target_ty.as_list_inner() else {
+                return Err(format!("cannot index into non-list type `{target_ty:?}`"));
+            };
+            let index_ty = infer_expr_type_with_mode(index, env, ctx, allow_ghost)?;
+            if index_ty != Type::Int {
+                return Err(format!("list index must be `Int`, got `{index_ty:?}`"));
+            }
+            Ok(elem_ty)
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let kw = if matches!(expr, Expr::Forall { .. }) {
+                "forall"
+            } else {
+                "exists"
+            };
+            let start_ty = infer_expr_type_with_mode(start, env, ctx, allow_ghost)?;
+            if start_ty != Type::Int {
+                return Err(format!(
+                    "`{kw}` range start must be `Int`, got `{start_ty:?}`"
+                ));
+            }
+            let end_ty = infer_expr_type_with_mode(end, env, ctx, allow_ghost)?;
+            if end_ty != Type::Int {
+                return Err(format!("`{kw}` range end must be `Int`, got `{end_ty:?}`"));
+            }
+            let mut body_env = env.clone();
+            body_env.insert(var.clone(), Type::Int);
+            let body_ty = infer_expr_type_with_mode(body, &mut body_env, ctx, allow_ghost)?;
+            if body_ty != Type::Bool {
+                return Err(format!(
+                    "`{kw}` body must evaluate to `Bool`, got `{body_ty:?}`"
+                ));
+            }
+            Ok(Type::Bool)
+        }
     }
 }
 
@@ -3105,5 +3260,401 @@ mod tests {
         assert!(ctx.type_has_invariants(&Type::Custom("Wrap".into())));
         assert!(!ctx.type_has_invariants(&Type::Custom("Option<Int>".into())));
         assert!(!ctx.type_has_invariants(&Type::Custom("Result<Int, Bool>".into())));
+        assert!(ctx.type_has_invariants(&Type::make_list(Type::Custom("Pos".into()))));
+        assert!(
+            ctx.type_has_invariants(&Type::make_option(Type::make_list(Type::Custom(
+                "Pos".into()
+            ))))
+        );
+        assert!(!ctx.type_has_invariants(&Type::make_list(Type::Int)));
+    }
+
+    #[test]
+    fn list_literals_and_indexing_typecheck() {
+        let valid_list = FunctionDecl {
+            name: "nums".into(),
+            params: vec![],
+            return_type: Type::make_list(Type::Int),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::ListLit(vec![
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Int(2)),
+            ]),
+            is_ghost: false,
+        };
+        assert!(check_function_types(&valid_list).is_ok());
+
+        let empty_list = FunctionDecl {
+            name: "empty".into(),
+            params: vec![],
+            return_type: Type::make_list(Type::Int),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::ListLit(vec![]),
+            is_ghost: false,
+        };
+        assert!(check_function_types(&empty_list).is_ok());
+
+        let heterogeneous = FunctionDecl {
+            name: "mixed".into(),
+            params: vec![],
+            return_type: Type::make_list(Type::Int),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::ListLit(vec![
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Bool(true)),
+            ]),
+            is_ghost: false,
+        };
+        let err = check_function_types(&heterogeneous).expect_err("heterogeneous list must fail");
+        assert!(
+            err.message.contains("incompatible types"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let valid_index = FunctionDecl {
+            name: "at".into(),
+            params: vec![
+                FunctionParam {
+                    name: "xs".into(),
+                    ty: Type::make_list(Type::Int),
+                },
+                FunctionParam {
+                    name: "i".into(),
+                    ty: Type::Int,
+                },
+            ],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Index {
+                target: Box::new(Expr::Ident("xs".into())),
+                index: Box::new(Expr::Ident("i".into())),
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&valid_index).is_ok());
+
+        let index_non_list = FunctionDecl {
+            name: "idx_int".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Index {
+                target: Box::new(Expr::Ident("x".into())),
+                index: Box::new(Expr::Literal(Literal::Int(0))),
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&index_non_list).expect_err("indexing non-list must fail");
+        assert!(
+            err.message.contains("non-list"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let index_non_int = FunctionDecl {
+            name: "idx_bool".into(),
+            params: vec![FunctionParam {
+                name: "xs".into(),
+                ty: Type::make_list(Type::Int),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Index {
+                target: Box::new(Expr::Ident("xs".into())),
+                index: Box::new(Expr::Literal(Literal::Bool(true))),
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&index_non_int).expect_err("non-Int index must fail");
+        assert!(
+            err.message.contains("index must be `Int`"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn list_builtins_and_user_shadowing() {
+        let mk_list_fn =
+            |name: &str, params: Vec<FunctionParam>, ret: Type, body: Expr| FunctionDecl {
+                name: name.into(),
+                params,
+                return_type: ret,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body,
+                is_ghost: false,
+            };
+
+        let xs_param = FunctionParam {
+            name: "xs".into(),
+            ty: Type::make_list(Type::Int),
+        };
+        let ys_param = FunctionParam {
+            name: "ys".into(),
+            ty: Type::make_list(Type::Int),
+        };
+
+        // Valid len(xs), xs.len(), push(xs, v), concat(xs, ys)
+        assert!(check_function_types(&mk_list_fn(
+            "f_len",
+            vec![xs_param.clone()],
+            Type::Int,
+            Expr::Call {
+                callee: Box::new(Expr::Ident("len".into())),
+                args: vec![Expr::Ident("xs".into())],
+            },
+        ))
+        .is_ok());
+
+        assert!(check_function_types(&mk_list_fn(
+            "f_method_len",
+            vec![xs_param.clone()],
+            Type::Int,
+            Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("xs".into())),
+                    field: "len".into(),
+                }),
+                args: vec![],
+            },
+        ))
+        .is_ok());
+
+        assert!(check_function_types(&mk_list_fn(
+            "f_push",
+            vec![xs_param.clone()],
+            Type::make_list(Type::Int),
+            Expr::Call {
+                callee: Box::new(Expr::Ident("push".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Literal(Literal::Int(3))],
+            },
+        ))
+        .is_ok());
+
+        assert!(check_function_types(&mk_list_fn(
+            "f_push_empty",
+            vec![],
+            Type::make_list(Type::Int),
+            Expr::Call {
+                callee: Box::new(Expr::Ident("push".into())),
+                args: vec![Expr::ListLit(vec![]), Expr::Literal(Literal::Int(1))],
+            },
+        ))
+        .is_ok());
+
+        assert!(check_function_types(&mk_list_fn(
+            "f_concat",
+            vec![xs_param.clone(), ys_param.clone()],
+            Type::make_list(Type::Int),
+            Expr::Call {
+                callee: Box::new(Expr::Ident("concat".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Ident("ys".into())],
+            },
+        ))
+        .is_ok());
+
+        // Mismatched / invalid calls
+        assert!(check_function_types(&mk_list_fn(
+            "bad_len_nonlist",
+            vec![],
+            Type::Int,
+            Expr::Call {
+                callee: Box::new(Expr::Ident("len".into())),
+                args: vec![Expr::Literal(Literal::Int(1))],
+            },
+        ))
+        .is_err());
+
+        assert!(check_function_types(&mk_list_fn(
+            "bad_method_len_nonlist",
+            vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            Type::Int,
+            Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("x".into())),
+                    field: "len".into(),
+                }),
+                args: vec![],
+            },
+        ))
+        .is_err());
+
+        assert!(check_function_types(&mk_list_fn(
+            "bad_method_len_arity",
+            vec![xs_param.clone()],
+            Type::Int,
+            Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("xs".into())),
+                    field: "len".into(),
+                }),
+                args: vec![Expr::Literal(Literal::Int(1))],
+            },
+        ))
+        .is_err());
+
+        assert!(check_function_types(&mk_list_fn(
+            "bad_push_elem",
+            vec![xs_param.clone()],
+            Type::make_list(Type::Int),
+            Expr::Call {
+                callee: Box::new(Expr::Ident("push".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Literal(Literal::Bool(true))],
+            },
+        ))
+        .is_err());
+
+        assert!(check_function_types(&mk_list_fn(
+            "bad_concat_elem",
+            vec![
+                xs_param,
+                FunctionParam {
+                    name: "bs".into(),
+                    ty: Type::make_list(Type::Bool),
+                },
+            ],
+            Type::make_list(Type::Int),
+            Expr::Call {
+                callee: Box::new(Expr::Ident("concat".into())),
+                args: vec![Expr::Ident("xs".into()), Expr::Ident("bs".into())],
+            },
+        ))
+        .is_err());
+
+        // User-defined `len` shadows builtin
+        let shadow_mod = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![
+                mk_list_fn(
+                    "len",
+                    vec![FunctionParam {
+                        name: "x".into(),
+                        ty: Type::Int,
+                    }],
+                    Type::Bool,
+                    Expr::Literal(Literal::Bool(true)),
+                ),
+                mk_list_fn(
+                    "caller",
+                    vec![],
+                    Type::Bool,
+                    Expr::Call {
+                        callee: Box::new(Expr::Ident("len".into())),
+                        args: vec![Expr::Literal(Literal::Int(42))],
+                    },
+                ),
+            ],
+        };
+        assert!(check_module_types(&shadow_mod).is_ok());
+    }
+
+    #[test]
+    fn forall_and_exists_typecheck() {
+        let mk_quant = |is_forall: bool, start: Expr, end: Expr, body: Expr| FunctionDecl {
+            name: "q".into(),
+            params: vec![FunctionParam {
+                name: "xs".into(),
+                ty: Type::make_list(Type::Int),
+            }],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: if is_forall {
+                Expr::Forall {
+                    var: "i".into(),
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    body: Box::new(body),
+                }
+            } else {
+                Expr::Exists {
+                    var: "i".into(),
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    body: Box::new(body),
+                }
+            },
+            is_ghost: false,
+        };
+
+        let valid_body = Expr::BinaryOp {
+            left: Box::new(Expr::Index {
+                target: Box::new(Expr::Ident("xs".into())),
+                index: Box::new(Expr::Ident("i".into())),
+            }),
+            op: BinaryOperator::GreaterThanOrEqual,
+            right: Box::new(Expr::Literal(Literal::Int(0))),
+        };
+        let len_xs = Expr::Call {
+            callee: Box::new(Expr::Ident("len".into())),
+            args: vec![Expr::Ident("xs".into())],
+        };
+
+        assert!(check_function_types(&mk_quant(
+            true,
+            Expr::Literal(Literal::Int(0)),
+            len_xs.clone(),
+            valid_body.clone()
+        ))
+        .is_ok());
+        assert!(check_function_types(&mk_quant(
+            false,
+            Expr::Literal(Literal::Int(0)),
+            len_xs.clone(),
+            valid_body.clone()
+        ))
+        .is_ok());
+
+        // Non-Int bounds rejected
+        let err = check_function_types(&mk_quant(
+            true,
+            Expr::Literal(Literal::Bool(true)),
+            len_xs.clone(),
+            valid_body.clone(),
+        ))
+        .expect_err("non-Int start bound must fail");
+        assert!(err.message.contains("range start must be `Int`"));
+
+        let err = check_function_types(&mk_quant(
+            false,
+            Expr::Literal(Literal::Int(0)),
+            Expr::Literal(Literal::Bool(false)),
+            valid_body,
+        ))
+        .expect_err("non-Int end bound must fail");
+        assert!(err.message.contains("range end must be `Int`"));
+
+        // Non-Bool body rejected
+        let err = check_function_types(&mk_quant(
+            true,
+            Expr::Literal(Literal::Int(0)),
+            len_xs,
+            Expr::Ident("i".into()),
+        ))
+        .expect_err("non-Bool body must fail");
+        assert!(err.message.contains("body must evaluate to `Bool`"));
     }
 }
