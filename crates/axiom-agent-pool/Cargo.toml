@@ -13,6 +13,8 @@ categories = ["development-tools", "compilers"]
 [dependencies]
 axiom-ast = { path = "../axiom-ast" }
 axiom-db = { path = "../axiom-db" }
+axiom-diagnostics = { path = "../axiom-diagnostics" }
+axiom-effects = { path = "../axiom-effects" }
 axiom-hole-extractor = { path = "../axiom-hole-extractor" }
 axiom-parser = { path = "../axiom-parser" }
 axiom-smt = { path = "../axiom-smt" }

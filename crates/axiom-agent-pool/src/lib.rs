@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::Path;
 
 use axiom_ast::{Expr, Module};
 use axiom_db::{
@@ -11,7 +12,7 @@ use axiom_db::{
 };
 use axiom_hole_extractor::extract_holes;
 pub use axiom_hole_extractor::HoleTask;
-use axiom_parser::{parse_expr, parse_module, ParseError};
+use axiom_parser::{load_module_with_imports, parse_expr, parse_module, LoadError, ParseError};
 use axiom_smt::verify_function_with_obligations;
 pub use axiom_smt::{ObligationOutcome, ObligationReport, SmtResult};
 use serde::{Deserialize, Serialize};
@@ -421,15 +422,15 @@ impl AgentTaskPool {
     }
 
     /// Open or initialize a task pool backed by a persistent file database and skeleton source file.
-    pub fn open_persisted(
-        skeleton_path: &std::path::Path,
-        db_path: &std::path::Path,
-    ) -> Result<Self, PoolError> {
-        let source = std::fs::read_to_string(skeleton_path)
-            .map_err(|e| PoolError::CasFailure(e.to_string()))?;
-        let skeleton_module = parse_module(&source)?;
+    pub fn open_persisted(skeleton_path: &Path, db_path: &Path) -> Result<Self, PoolError> {
+        let skeleton_module = load_module_from_path(skeleton_path)?;
         let db = AstDatabase::open(db_path).map_err(|e| PoolError::CasFailure(e.to_string()))?;
         Self::open_with_database(skeleton_module, db)
+    }
+
+    /// Load an Axiom skeleton module (including multi-file `import`s) and create its in-memory task pool.
+    pub fn from_file(source_path: &Path) -> Result<Self, PoolError> {
+        Ok(Self::new(load_module_from_path(source_path)?))
     }
 
     /// Access the underlying immutable AST database.
@@ -699,16 +700,22 @@ impl AgentTaskPool {
             return Err(PoolError::CandidateContainsHole(hole_id.to_owned()));
         }
 
-        let mut found = false;
-        for func in &mut self.verified_module.clone().functions {
+        let mut candidate_module = self.verified_module.clone();
+        let mut affected_functions = Vec::new();
+        for (index, func) in candidate_module.functions.iter_mut().enumerate() {
             if replace_hole(&mut func.body, hole_id, &solution) {
-                found = true;
-                break;
+                affected_functions.push(index);
             }
         }
-        if !found {
+        if affected_functions.is_empty() {
             return Err(PoolError::MissingHole(hole_id.to_owned()));
         }
+
+        axiom_effects::check_module_effects(&candidate_module)
+            .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+        axiom_diagnostics::typecheck::check_module_types_skip_holes(&candidate_module).map_err(
+            |e| PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message)),
+        )?;
 
         self.persist_and_apply_draft(hole_id, solution, solution_source, "axiom-worker")
     }
@@ -783,6 +790,12 @@ impl AgentTaskPool {
         if affected_functions.is_empty() {
             return Err(PoolError::MissingHole(hole_id.to_owned()));
         }
+
+        axiom_effects::check_module_effects(&candidate_module)
+            .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+        axiom_diagnostics::typecheck::check_module_types_skip_holes(&candidate_module).map_err(
+            |e| PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message)),
+        )?;
 
         let cand_expr_hash = compute_expr_hash(&solution);
         let base_func = &candidate_module.functions[affected_functions[0]];
@@ -1190,6 +1203,12 @@ impl AgentTaskPool {
             ]));
         }
 
+        axiom_effects::check_module_effects(&self.verified_module)
+            .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+        axiom_diagnostics::typecheck::check_module_types(&self.verified_module).map_err(|e| {
+            PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message))
+        })?;
+
         // [Ticket 17 / Review Spec 2]: 唯一发布强门禁：全模块契约覆盖校验
         for func in &self.verified_module.functions {
             if has_effective_contracts(func, &self.verified_module) {
@@ -1304,10 +1323,21 @@ pub fn verify_candidate_precheck(module: &Module, affected_functions: &[usize]) 
     verify_candidate_precheck_with_obligations(module, affected_functions).0
 }
 
+fn load_module_from_path(source_path: &Path) -> Result<Module, PoolError> {
+    match load_module_with_imports(source_path) {
+        Ok((module, _)) => Ok(module),
+        Err(LoadError::Parse { error, .. }) => Err(PoolError::Parse(error)),
+        Err(other) => Err(PoolError::Load(other.to_string())),
+    }
+}
+
 /// Errors that prevent a worker submission or final module assembly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolError {
     Parse(ParseError),
+    Load(String),
+    EffectViolation(String),
+    TypeError(String),
     UnknownHole(String),
     AlreadyResolved(String),
     MissingHole(String),
@@ -1328,6 +1358,9 @@ impl fmt::Display for PoolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Parse(error) => write!(formatter, "could not parse Axiom source: {error}"),
+            Self::Load(msg) => write!(formatter, "failed to load Axiom source: {msg}"),
+            Self::EffectViolation(msg) => write!(formatter, "effect violation: {msg}"),
+            Self::TypeError(msg) => write!(formatter, "type error: {msg}"),
             Self::UnknownHole(hole_id) => write!(formatter, "unknown hole `{hole_id}`"),
             Self::AlreadyResolved(hole_id) => {
                 write!(
@@ -1365,7 +1398,10 @@ impl std::error::Error for PoolError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Parse(error) => Some(error),
-            Self::UnknownHole(_)
+            Self::Load(_)
+            | Self::EffectViolation(_)
+            | Self::TypeError(_)
+            | Self::UnknownHole(_)
             | Self::AlreadyResolved(_)
             | Self::MissingHole(_)
             | Self::CandidateContainsHole(_)

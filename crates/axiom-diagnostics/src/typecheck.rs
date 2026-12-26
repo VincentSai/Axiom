@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axiom_ast::{
-    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
+    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type,
+    TypeDef, UnaryOperator,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -258,6 +259,17 @@ pub fn validate_module_declarations_and_invariants(
 pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
     let ctx = validate_module_declarations_and_invariants(module)?;
     for func in &module.functions {
+        check_function_types_with_ctx(func, &ctx)?;
+    }
+    Ok(())
+}
+
+pub fn check_module_types_skip_holes(module: &Module) -> Result<(), TypeError> {
+    let ctx = validate_module_declarations_and_invariants(module)?;
+    for func in &module.functions {
+        if expr_contains_hole(&func.body) {
+            continue;
+        }
         check_function_types_with_ctx(func, &ctx)?;
     }
     Ok(())
@@ -1280,5 +1292,55 @@ mod tests {
         assert_eq!(err.function_name, "dup");
         assert!(err.message.contains("duplicate parameter"));
         assert!(err.message.contains('x'));
+    }
+
+    #[test]
+    fn check_module_types_skip_holes_ignores_hole_bodies_only() {
+        let with_hole = FunctionDecl {
+            name: "pending".into(),
+            params: vec![],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Hole("h1".into()),
+            is_ghost: false,
+        };
+        let valid_fn = FunctionDecl {
+            name: "ok".into(),
+            params: vec![],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(Literal::Int(1)),
+            is_ghost: false,
+        };
+        let bad_fn = FunctionDecl {
+            name: "bad".into(),
+            params: vec![],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(Literal::Bool(true)),
+            is_ghost: false,
+        };
+
+        let ok_mod = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![with_hole.clone(), valid_fn],
+        };
+        assert!(check_module_types_skip_holes(&ok_mod).is_ok());
+
+        let bad_mod = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![with_hole, bad_fn],
+        };
+        let err = check_module_types_skip_holes(&bad_mod)
+            .expect_err("hole-free ill-typed function must still fail");
+        assert_eq!(err.function_name, "bad");
     }
 }

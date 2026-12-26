@@ -1,0 +1,333 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axiom_agent_pool::auto_heal::solve_and_heal_with_strategy;
+use axiom_agent_pool::{ast_contains_any_hole, AgentTaskPool, HoleStatus, PoolError};
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "axiom-pool-soundness-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn submit_rejects_undeclared_effect_and_std_external_calls() {
+    let source = r#"
+        effect Logger {
+            fn log(msg: String): ()
+        }
+
+        fn compute(x: Int) -> Int
+            requires { x >= 0 }
+            ensures { result >= 0 }
+        {
+            ?compute_impl
+        }
+    "#;
+
+    let mut pool = AgentTaskPool::from_source(source).expect("skeleton should parse");
+
+    let err_effect = pool
+        .submit_solution("compute_impl", r#"Logger.log("hi")"#)
+        .expect_err("undeclared effect call must be rejected");
+    assert!(
+        matches!(err_effect, PoolError::EffectViolation(ref msg) if msg.contains("Logger")),
+        "expected EffectViolation mentioning Logger, got: {err_effect:?}"
+    );
+    assert_eq!(
+        pool.hole_status("compute_impl"),
+        Some(HoleStatus::Unresolved)
+    );
+
+    let err_std = pool
+        .submit_solution("compute_impl", r#"std.fs.read_to_string("a.txt")"#)
+        .expect_err("std external call must be rejected");
+    assert!(
+        matches!(err_std, PoolError::EffectViolation(ref msg) if msg.contains("std")),
+        "expected EffectViolation mentioning std, got: {err_std:?}"
+    );
+    assert_eq!(
+        pool.hole_status("compute_impl"),
+        Some(HoleStatus::Unresolved)
+    );
+}
+
+#[test]
+fn submit_rejects_ghost_call_decimal_int_mix_and_wrong_return_type() {
+    let source = r#"
+        ghost fn ghost_add(a: Int, b: Int) -> Int {
+            a + b
+        }
+
+        fn use_ghost(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result >= 0 }
+        {
+            ?ghost_hole
+        }
+
+        fn add_money(amount: Decimal, count: Int) -> Decimal
+            requires { amount >= 0.0d, count >= 0 }
+            ensures { result >= 0.0d }
+        {
+            ?decimal_hole
+        }
+
+        fn return_int(x: Int) -> Int
+            requires { x >= 0 }
+            ensures { result >= 0 }
+        {
+            ?type_hole
+        }
+    "#;
+
+    let mut pool = AgentTaskPool::from_source(source).expect("skeleton should parse");
+
+    let err_ghost = pool
+        .submit_solution("ghost_hole", "ghost_add(x, 1)")
+        .expect_err("calling ghost fn from non-ghost body must fail typecheck");
+    assert!(
+        matches!(err_ghost, PoolError::TypeError(ref msg) if msg.contains("ghost")),
+        "expected TypeError mentioning ghost function, got: {err_ghost:?}"
+    );
+
+    let err_decimal = pool
+        .submit_solution("decimal_hole", "amount + count")
+        .expect_err("mixing Decimal + Int must fail typecheck");
+    assert!(
+        matches!(err_decimal, PoolError::TypeError(ref msg) if msg.contains("Decimal")),
+        "expected TypeError mentioning Decimal, got: {err_decimal:?}"
+    );
+
+    let err_ret = pool
+        .submit_solution("type_hole", "true")
+        .expect_err("returning Bool for Int function must fail typecheck");
+    assert!(
+        matches!(err_ret, PoolError::TypeError(ref msg) if msg.contains("return type")),
+        "expected TypeError mentioning return type, got: {err_ret:?}"
+    );
+}
+
+#[test]
+fn submit_draft_rejects_bad_candidates_without_polluting_provisional_drafts() {
+    let source = r#"
+        effect Net {
+            fn fetch(url: String): String
+        }
+
+        fn calc(amount: Decimal, n: Int) -> Decimal {
+            ?calc_hole
+        }
+    "#;
+
+    let mut pool = AgentTaskPool::from_source(source).expect("skeleton should parse");
+
+    let err_eff = pool
+        .submit_draft_solution("calc_hole", r#"Net.fetch("https://example.com")"#)
+        .expect_err("draft with undeclared effect must be rejected");
+    assert!(
+        matches!(err_eff, PoolError::EffectViolation(_)),
+        "expected EffectViolation, got: {err_eff:?}"
+    );
+    assert_eq!(pool.hole_status("calc_hole"), Some(HoleStatus::Unresolved));
+    assert!(pool.database().drafts().is_empty());
+    assert!(ast_contains_any_hole(&pool.assemble_provisional_module()));
+
+    let err_ty = pool
+        .submit_draft_solution("calc_hole", "amount + n")
+        .expect_err("draft mixing Decimal + Int must be rejected");
+    assert!(
+        matches!(err_ty, PoolError::TypeError(_)),
+        "expected TypeError, got: {err_ty:?}"
+    );
+    assert_eq!(pool.hole_status("calc_hole"), Some(HoleStatus::Unresolved));
+    assert!(pool.database().drafts().is_empty());
+    assert!(ast_contains_any_hole(&pool.assemble_provisional_module()));
+
+    // A well-typed, effect-clean draft still succeeds.
+    pool.submit_draft_solution("calc_hole", "amount")
+        .expect("valid draft should succeed");
+    assert_eq!(pool.hole_status("calc_hole"), Some(HoleStatus::Provisional));
+    assert!(!ast_contains_any_hole(&pool.assemble_provisional_module()));
+}
+
+#[test]
+fn assemble_verified_module_rejects_zero_hole_effect_and_type_errors() {
+    let bad_effect_source = r#"
+        effect Logger {
+            fn log(msg: String): ()
+        }
+
+        fn bad() -> () {
+            Logger.log("oops")
+        }
+    "#;
+    let pool_eff = AgentTaskPool::from_source(bad_effect_source).expect("parses");
+    let err_eff = pool_eff
+        .assemble_verified_module()
+        .expect_err("zero-hole undeclared effect must fail assembly");
+    assert!(
+        matches!(err_eff, PoolError::EffectViolation(_)),
+        "expected EffectViolation, got: {err_eff:?}"
+    );
+
+    let bad_type_source = r#"
+        fn bad() -> Int {
+            true
+        }
+    "#;
+    let pool_ty = AgentTaskPool::from_source(bad_type_source).expect("parses");
+    let err_ty = pool_ty
+        .assemble_verified_module()
+        .expect_err("zero-hole type error must fail assembly");
+    assert!(
+        matches!(err_ty, PoolError::TypeError(_)),
+        "expected TypeError, got: {err_ty:?}"
+    );
+}
+
+#[test]
+fn auto_heal_recovers_from_effect_violation_and_type_error_feedback() {
+    let source = r#"
+        effect Audit {
+            fn write(msg: String): ()
+        }
+
+        fn safe_double(x: Int) -> Int
+            requires { x >= 0, x <= 1000 }
+            ensures { result == x + x }
+        {
+            ?double_impl
+        }
+    "#;
+
+    let mut pool = AgentTaskPool::from_source(source).expect("skeleton should parse");
+    let outcome =
+        solve_and_heal_with_strategy(&mut pool, "double_impl", 3, |step, feedback| match step {
+            0 => {
+                assert!(feedback.is_none());
+                r#"Audit.write("bad")"#.to_string()
+            }
+            1 => {
+                let fb = feedback.expect("step 1 should receive effect violation feedback");
+                assert!(
+                    fb.contains("Effect violation"),
+                    "expected effect violation feedback, got: {fb}"
+                );
+                "true".to_string()
+            }
+            _ => {
+                let fb = feedback.expect("step 2 should receive type error feedback");
+                assert!(
+                    fb.contains("Type error"),
+                    "expected type error feedback, got: {fb}"
+                );
+                "x + x".to_string()
+            }
+        })
+        .expect("auto-heal loop should not abort on EffectViolation or TypeError");
+
+    assert!(outcome.success);
+    assert_eq!(outcome.total_steps, 3);
+    assert_eq!(outcome.final_solution.as_deref(), Some("x + x"));
+    assert!(outcome.history[0]
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("Effect violation")));
+    assert!(outcome.history[1]
+        .reason
+        .as_deref()
+        .is_some_and(|r| r.contains("Type error")));
+    assert!(outcome.history[2].proved);
+}
+
+#[test]
+fn from_file_and_open_persisted_support_multi_file_imports() {
+    let dir = unique_temp_dir("imports");
+    let helpers_path = dir.join("helpers.ax");
+    let main_path = dir.join("main.ax");
+    let db_path = dir.join("astdb.json");
+
+    fs::write(
+        &helpers_path,
+        r#"
+        fn add_one(x: Int) -> Int
+            requires { x >= 0, x < 1000 }
+            ensures { result == x + 1 }
+        {
+            x + 1
+        }
+        "#,
+    )
+    .expect("write helpers.ax");
+
+    fs::write(
+        &main_path,
+        r#"
+        import "helpers.ax";
+
+        fn bump_twice(x: Int) -> Int
+            requires { x >= 0, x < 100 }
+            ensures { result == x + 2 }
+        {
+            ?bump_impl
+        }
+        "#,
+    )
+    .expect("write main.ax");
+
+    let mut mem_pool = AgentTaskPool::from_file(&main_path).expect("from_file should load imports");
+    assert_eq!(mem_pool.pending_hole_ids(), vec!["bump_impl".to_string()]);
+    let res = mem_pool
+        .submit_solution("bump_impl", "add_one(add_one(x))")
+        .expect("imported helper should be usable");
+    assert!(res.is_proved(), "expected proved result, got: {res:?}");
+    let assembled = mem_pool
+        .assemble_verified_module()
+        .expect("multi-file module should assemble");
+    assert!(assembled.functions.iter().any(|f| f.name == "add_one"));
+    assert!(assembled.functions.iter().any(|f| f.name == "bump_twice"));
+
+    let mut persisted_pool = AgentTaskPool::open_persisted(&main_path, &db_path)
+        .expect("open_persisted should load imports");
+    assert_eq!(
+        persisted_pool.pending_hole_ids(),
+        vec!["bump_impl".to_string()]
+    );
+    let res2 = persisted_pool
+        .submit_solution("bump_impl", "add_one(add_one(x))")
+        .expect("imported helper should verify in persisted pool");
+    assert!(res2.is_proved(), "expected proved result, got: {res2:?}");
+    assert!(persisted_pool.assemble_verified_module().is_ok());
+
+    let missing_path = dir.join("missing.ax");
+    let err_load = AgentTaskPool::from_file(&missing_path)
+        .expect_err("missing file should fail with PoolError::Load");
+    assert!(
+        matches!(err_load, PoolError::Load(_)),
+        "expected PoolError::Load, got: {err_load:?}"
+    );
+
+    let bad_parse_path = dir.join("bad.ax");
+    fs::write(&bad_parse_path, "fn broken( { }").expect("write bad.ax");
+    let err_parse = AgentTaskPool::from_file(&bad_parse_path)
+        .expect_err("syntax error should preserve PoolError::Parse");
+    assert!(
+        matches!(err_parse, PoolError::Parse(_)),
+        "expected PoolError::Parse, got: {err_parse:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

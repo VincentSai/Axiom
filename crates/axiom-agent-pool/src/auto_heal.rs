@@ -100,6 +100,32 @@ where
                 last_counter_example = record.counter_example.clone();
                 history.push(record);
             }
+            Err(PoolError::EffectViolation(msg)) => {
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: SubmitStatus::Rejected,
+                    counter_example: Some(format!("Effect violation: {msg}")),
+                    reason: Some(format!("Effect violation: {msg}")),
+                    proved: false,
+                    failed_obligations: Vec::new(),
+                };
+                last_counter_example = record.counter_example.clone();
+                history.push(record);
+            }
+            Err(PoolError::TypeError(msg)) => {
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: SubmitStatus::Rejected,
+                    counter_example: Some(format!("Type error: {msg}")),
+                    reason: Some(format!("Type error: {msg}")),
+                    proved: false,
+                    failed_obligations: Vec::new(),
+                };
+                last_counter_example = record.counter_example.clone();
+                history.push(record);
+            }
             Err(other_err) => {
                 return Err(other_err);
             }
@@ -507,6 +533,34 @@ pub(crate) fn solve_and_heal_codex(
                     status: SubmitStatus::Rejected,
                     counter_example: Some(format!("Syntax parse error: {parse_err}")),
                     reason: Some("Expression syntax parse error".to_string()),
+                    proved: false,
+                    failed_obligations: Vec::new(),
+                };
+                last_counter_example = record.counter_example.clone();
+                last_failed_obligations.clear();
+                history.push(record);
+            }
+            Err(PoolError::EffectViolation(msg)) => {
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: SubmitStatus::Rejected,
+                    counter_example: Some(format!("Effect violation: {msg}")),
+                    reason: Some(format!("Effect violation: {msg}")),
+                    proved: false,
+                    failed_obligations: Vec::new(),
+                };
+                last_counter_example = record.counter_example.clone();
+                last_failed_obligations.clear();
+                history.push(record);
+            }
+            Err(PoolError::TypeError(msg)) => {
+                let record = HealStepRecord {
+                    step,
+                    candidate_solution: candidate.clone(),
+                    status: SubmitStatus::Rejected,
+                    counter_example: Some(format!("Type error: {msg}")),
+                    reason: Some(format!("Type error: {msg}")),
                     proved: false,
                     failed_obligations: Vec::new(),
                 };
