@@ -50,9 +50,13 @@ pub const I128_MAX: i128 = 170141183460469231731687303715884105727;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatatypeDecl {
+    Unit,
     Enum(String),
     Record(String),
 }
+
+const UNIT_SORT_NAME: &str = "__ax_Unit";
+const UNIT_CTOR_NAME: &str = "__ax_Unit__mk";
 
 /// Context containing module records, supported non-recursive enums, and function definitions.
 #[derive(Debug, Clone, Default)]
@@ -72,6 +76,8 @@ pub struct SmtContext<'a> {
     pub local_dt_records: HashMap<String, (String, String)>,
     /// Direct SMT expression bindings for pattern-bound variables during safety obligation collection.
     pub local_smt_bindings: HashMap<String, String>,
+    /// Declared parameter types for hygienic `let` bindings introduced while inlining calls.
+    pub inlined_param_types: RefCell<HashMap<String, Type>>,
     pub type_env: Option<axiom_ast::TypeEnv<'a>>,
     pub reserved_names: RefCell<HashSet<String>>,
     pub call_id_counter: Cell<usize>,
@@ -100,6 +106,47 @@ type SupportedDatatypes = (
     Vec<DatatypeDecl>,
 );
 
+fn is_synthetic_adt_sort(name: &str) -> bool {
+    name.starts_with("__ax_Opt__") || name.starts_with("__ax_Res__")
+}
+
+fn synthetic_option_result_variants(ty: &Type) -> Option<Vec<VariantDef>> {
+    if let Some(inner) = ty.as_option_inner() {
+        Some(vec![
+            VariantDef {
+                name: "None".to_string(),
+                fields: vec![],
+            },
+            VariantDef {
+                name: "Some".to_string(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "value".to_string(),
+                    ty: inner,
+                }],
+            },
+        ])
+    } else if let Some((ok_ty, err_ty)) = ty.as_result_parts() {
+        Some(vec![
+            VariantDef {
+                name: "Ok".to_string(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "value".to_string(),
+                    ty: ok_ty,
+                }],
+            },
+            VariantDef {
+                name: "Err".to_string(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "error".to_string(),
+                    ty: err_ty,
+                }],
+            },
+        ])
+    } else {
+        None
+    }
+}
+
 fn collect_supported_enums(module: &Module) -> SupportedDatatypes {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum VisitState {
@@ -126,154 +173,253 @@ fn collect_supported_enums(module: &Module) -> SupportedDatatypes {
         })
         .collect();
 
-    fn visit_type(
-        name: &str,
-        all_enums: &HashMap<String, &Vec<VariantDef>>,
-        all_records: &HashMap<String, &Vec<axiom_ast::FieldDef>>,
-        states: &mut HashMap<String, VisitState>,
-        order: &mut Vec<DatatypeDecl>,
-    ) -> bool {
-        if let Some(state) = states.get(name) {
-            return *state == VisitState::Supported;
-        }
-        if let Some(variants) = all_enums.get(name) {
-            if variants.is_empty() {
-                states.insert(name.to_string(), VisitState::Unsupported);
-                return false;
-            }
-            states.insert(name.to_string(), VisitState::Visiting);
+    struct Collector<'m> {
+        all_enums: &'m HashMap<String, &'m Vec<VariantDef>>,
+        all_records: &'m HashMap<String, &'m Vec<axiom_ast::FieldDef>>,
+        states: HashMap<String, VisitState>,
+        order: Vec<DatatypeDecl>,
+        synthetic_enums: HashMap<String, Vec<VariantDef>>,
+    }
 
-            for variant in *variants {
-                for field in &variant.fields {
-                    let field_ok = match &field.ty {
-                        Type::Int | Type::Decimal | Type::Bool => true,
-                        Type::Custom(dep_name)
-                            if all_enums.contains_key(dep_name)
-                                || all_records.contains_key(dep_name) =>
+    impl<'m> Collector<'m> {
+        fn visit_field_type(&mut self, ty: &Type) -> bool {
+            match ty {
+                Type::Int | Type::Decimal | Type::Bool | Type::Unit => true,
+                Type::Float | Type::String => false,
+                Type::Custom(dep_name) => {
+                    if let Some(sort_name) = ty.smt_monomorphized_sort_name() {
+                        if self.all_enums.contains_key(&sort_name)
+                            || self.all_records.contains_key(&sort_name)
                         {
-                            visit_type(dep_name, all_enums, all_records, states, order)
+                            return false;
                         }
-                        // Fail-closed: Float, String, Unit, and unknown/generic types are excluded.
-                        _ => false,
-                    };
-                    if !field_ok {
-                        states.insert(name.to_string(), VisitState::Unsupported);
+                        self.visit_option_or_result(&sort_name, ty)
+                    } else if self.all_enums.contains_key(dep_name)
+                        || self.all_records.contains_key(dep_name)
+                    {
+                        self.visit_named_type(dep_name)
+                    } else {
+                        // Fail-closed: List<...>, _, unknown/unsupported generic types are excluded.
+                        false
+                    }
+                }
+            }
+        }
+
+        fn visit_option_or_result(&mut self, sort_name: &str, ty: &Type) -> bool {
+            if let Some(state) = self.states.get(sort_name) {
+                return *state == VisitState::Supported;
+            }
+            let Some(variants) = synthetic_option_result_variants(ty) else {
+                self.states
+                    .insert(sort_name.to_string(), VisitState::Unsupported);
+                return false;
+            };
+            self.states
+                .insert(sort_name.to_string(), VisitState::Visiting);
+
+            for variant in &variants {
+                for field in &variant.fields {
+                    if !self.visit_field_type(&field.ty) {
+                        self.states
+                            .insert(sort_name.to_string(), VisitState::Unsupported);
                         return false;
                     }
                 }
             }
 
-            states.insert(name.to_string(), VisitState::Supported);
-            order.push(DatatypeDecl::Enum(name.to_string()));
+            self.states
+                .insert(sort_name.to_string(), VisitState::Supported);
+            self.synthetic_enums.insert(sort_name.to_string(), variants);
+            self.order.push(DatatypeDecl::Enum(sort_name.to_string()));
             true
-        } else if let Some(fields) = all_records.get(name) {
-            states.insert(name.to_string(), VisitState::Visiting);
+        }
 
-            for field in *fields {
-                let field_ok = match &field.ty {
-                    Type::Int | Type::Decimal | Type::Bool => true,
-                    Type::Custom(dep_name)
-                        if all_enums.contains_key(dep_name)
-                            || all_records.contains_key(dep_name) =>
-                    {
-                        visit_type(dep_name, all_enums, all_records, states, order)
-                    }
-                    // Fail-closed: Float, String, Unit, and unknown/generic types are excluded.
-                    _ => false,
-                };
-                if !field_ok {
-                    states.insert(name.to_string(), VisitState::Unsupported);
+        fn visit_named_type(&mut self, name: &str) -> bool {
+            if let Some(state) = self.states.get(name) {
+                return *state == VisitState::Supported;
+            }
+            if let Some(variants) = self.all_enums.get(name) {
+                if variants.is_empty() {
+                    self.states
+                        .insert(name.to_string(), VisitState::Unsupported);
                     return false;
                 }
-            }
+                self.states.insert(name.to_string(), VisitState::Visiting);
 
-            states.insert(name.to_string(), VisitState::Supported);
-            order.push(DatatypeDecl::Record(name.to_string()));
-            true
-        } else {
-            false
-        }
-    }
-
-    let mut states = HashMap::new();
-    let mut full_order = Vec::new();
-    for ty_def in &module.types {
-        if let TypeDef::Enum { name, .. } = ty_def {
-            visit_type(name, &all_enums, &all_records, &mut states, &mut full_order);
-        }
-    }
-
-    // Collect only records directly or transitively referenced from supported Enum variant payloads.
-    fn collect_needed_records(
-        ty: &Type,
-        all_enums: &HashMap<String, &Vec<VariantDef>>,
-        all_records: &HashMap<String, &Vec<axiom_ast::FieldDef>>,
-        states: &HashMap<String, VisitState>,
-        needed_records: &mut HashSet<String>,
-        visited_enums: &mut HashSet<String>,
-    ) {
-        let Type::Custom(name) = ty else {
-            return;
-        };
-        if states.get(name) != Some(&VisitState::Supported) {
-            return;
-        }
-        if let Some(fields) = all_records.get(name) {
-            if needed_records.insert(name.clone()) {
-                for field in *fields {
-                    collect_needed_records(
-                        &field.ty,
-                        all_enums,
-                        all_records,
-                        states,
-                        needed_records,
-                        visited_enums,
-                    );
-                }
-            }
-        } else if let Some(variants) = all_enums.get(name) {
-            if visited_enums.insert(name.clone()) {
                 for variant in *variants {
                     for field in &variant.fields {
-                        collect_needed_records(
-                            &field.ty,
-                            all_enums,
-                            all_records,
-                            states,
-                            needed_records,
-                            visited_enums,
-                        );
+                        if !self.visit_field_type(&field.ty) {
+                            self.states
+                                .insert(name.to_string(), VisitState::Unsupported);
+                            return false;
+                        }
+                    }
+                }
+
+                self.states.insert(name.to_string(), VisitState::Supported);
+                self.order.push(DatatypeDecl::Enum(name.to_string()));
+                true
+            } else if let Some(fields) = self.all_records.get(name) {
+                self.states.insert(name.to_string(), VisitState::Visiting);
+
+                for field in *fields {
+                    if !self.visit_field_type(&field.ty) {
+                        self.states
+                            .insert(name.to_string(), VisitState::Unsupported);
+                        return false;
+                    }
+                }
+
+                self.states.insert(name.to_string(), VisitState::Supported);
+                self.order.push(DatatypeDecl::Record(name.to_string()));
+                true
+            } else {
+                false
+            }
+        }
+
+        fn scan_type_for_option_result(&mut self, ty: &Type) {
+            if let Some(sort_name) = ty.smt_monomorphized_sort_name() {
+                if !self.all_enums.contains_key(&sort_name)
+                    && !self.all_records.contains_key(&sort_name)
+                {
+                    let _ = self.visit_option_or_result(&sort_name, ty);
+                }
+            }
+            if let Some(inner) = ty.as_option_inner() {
+                self.scan_type_for_option_result(&inner);
+            } else if let Some((ok_ty, err_ty)) = ty.as_result_parts() {
+                self.scan_type_for_option_result(&ok_ty);
+                self.scan_type_for_option_result(&err_ty);
+            } else if let Some(inner) = ty.as_list_inner() {
+                self.scan_type_for_option_result(&inner);
+            }
+        }
+    }
+
+    let mut collector = Collector {
+        all_enums: &all_enums,
+        all_records: &all_records,
+        states: HashMap::new(),
+        order: Vec::new(),
+        synthetic_enums: HashMap::new(),
+    };
+
+    for ty_def in &module.types {
+        match ty_def {
+            TypeDef::Enum { name, variants } => {
+                collector.visit_named_type(name);
+                for v in variants {
+                    for f in &v.fields {
+                        collector.scan_type_for_option_result(&f.ty);
+                    }
+                }
+            }
+            TypeDef::Record { fields, .. } => {
+                for f in fields {
+                    collector.scan_type_for_option_result(&f.ty);
+                }
+            }
+        }
+    }
+
+    for func in &module.functions {
+        for p in &func.params {
+            collector.scan_type_for_option_result(&p.ty);
+        }
+        collector.scan_type_for_option_result(&func.return_type);
+    }
+
+    let states = collector.states;
+    let full_order = collector.order;
+    let synthetic_enums = collector.synthetic_enums;
+
+    // Collect only records (and Unit) directly or transitively referenced from supported Enum /
+    // monomorphized Option / Result variant payloads.
+    struct DepCollector<'m> {
+        all_enums: &'m HashMap<String, &'m Vec<VariantDef>>,
+        synthetic_enums: &'m HashMap<String, Vec<VariantDef>>,
+        all_records: &'m HashMap<String, &'m Vec<axiom_ast::FieldDef>>,
+        states: &'m HashMap<String, VisitState>,
+        needed_records: HashSet<String>,
+        visited_enums: HashSet<String>,
+        needed_unit: bool,
+    }
+
+    impl<'m> DepCollector<'m> {
+        fn visit(&mut self, ty: &Type) {
+            if *ty == Type::Unit {
+                self.needed_unit = true;
+                return;
+            }
+            let sort_name = if let Some(s) = ty.smt_monomorphized_sort_name() {
+                s
+            } else if let Type::Custom(name) = ty {
+                name.clone()
+            } else {
+                return;
+            };
+            if self.states.get(&sort_name) != Some(&VisitState::Supported) {
+                return;
+            }
+            if let Some(fields) = self.all_records.get(&sort_name) {
+                if self.needed_records.insert(sort_name) {
+                    for field in *fields {
+                        self.visit(&field.ty);
+                    }
+                }
+            } else if let Some(variants) = self
+                .all_enums
+                .get(&sort_name)
+                .copied()
+                .or_else(|| self.synthetic_enums.get(&sort_name))
+            {
+                if self.visited_enums.insert(sort_name) {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            self.visit(&field.ty);
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut needed_records = HashSet::new();
-    let mut visited_enums = HashSet::new();
+    let mut deps = DepCollector {
+        all_enums: &all_enums,
+        synthetic_enums: &synthetic_enums,
+        all_records: &all_records,
+        states: &states,
+        needed_records: HashSet::new(),
+        visited_enums: HashSet::new(),
+        needed_unit: false,
+    };
     let mut supported = HashMap::new();
     for entry in &full_order {
         if let DatatypeDecl::Enum(enum_name) = entry {
-            if let Some(variants) = all_enums.get(enum_name) {
-                supported.insert(enum_name.clone(), (*variants).clone());
-                visited_enums.insert(enum_name.clone());
-                for variant in *variants {
+            let variants_opt = all_enums
+                .get(enum_name)
+                .map(|v| (*v).clone())
+                .or_else(|| synthetic_enums.get(enum_name).cloned());
+            if let Some(variants) = variants_opt {
+                supported.insert(enum_name.clone(), variants.clone());
+                deps.visited_enums.insert(enum_name.clone());
+                for variant in &variants {
                     for field in &variant.fields {
-                        collect_needed_records(
-                            &field.ty,
-                            &all_enums,
-                            &all_records,
-                            &states,
-                            &mut needed_records,
-                            &mut visited_enums,
-                        );
+                        deps.visit(&field.ty);
                     }
                 }
             }
         }
     }
+    let needed_records = deps.needed_records;
+    let needed_unit = deps.needed_unit;
 
     let mut datatype_decl_order = Vec::new();
+    if needed_unit {
+        datatype_decl_order.push(DatatypeDecl::Unit);
+    }
     let mut enum_order = Vec::new();
     for entry in full_order {
         match entry {
@@ -284,7 +430,7 @@ fn collect_supported_enums(module: &Module) -> SupportedDatatypes {
             DatatypeDecl::Record(ref name) if needed_records.contains(name) => {
                 datatype_decl_order.push(entry);
             }
-            DatatypeDecl::Record(_) => {}
+            DatatypeDecl::Record(_) | DatatypeDecl::Unit => {}
         }
     }
 
@@ -298,6 +444,11 @@ fn emit_enum_declarations(ctx: &SmtContext) -> String {
     let mut out = String::from("; Algebraic Data Type (Enum / Payload Record) Declarations\n");
     for decl in &ctx.datatype_decl_order {
         match decl {
+            DatatypeDecl::Unit => {
+                out.push_str(&format!(
+                    "(declare-datatype {UNIT_SORT_NAME} (({UNIT_CTOR_NAME})))\n"
+                ));
+            }
             DatatypeDecl::Enum(enum_name) => {
                 if let Some(variants) = ctx.enums.get(enum_name) {
                     let mut ctors = Vec::with_capacity(variants.len());
@@ -349,10 +500,14 @@ fn emit_enum_declarations(ctx: &SmtContext) -> String {
 }
 
 fn axiom_type_to_smt_sort(ty: &Type) -> String {
+    if let Some(sort) = ty.smt_monomorphized_sort_name() {
+        return sort;
+    }
     match ty {
         Type::Int | Type::Decimal => "Int".into(),
         Type::Float => "Real".into(),
         Type::Bool => "Bool".into(),
+        Type::Unit => UNIT_SORT_NAME.into(),
         Type::Custom(name) => name.clone(),
         _ => "Int".into(),
     }
@@ -381,13 +536,15 @@ fn record_dt_field_bound_obligations(
                     ),
                 ));
             }
-            Type::Custom(nested_enum) if ctx.enums.contains_key(nested_enum) => {
-                out.extend(enum_payload_obligations(&acc, nested_enum, ctx));
+            _ => {
+                if let Some(nested_enum) = ctx.smt_enum_key_for_type(f_ty) {
+                    out.extend(enum_payload_obligations(&acc, &nested_enum, ctx));
+                } else if let Type::Custom(nested_rec) = f_ty {
+                    if ctx.record_dts.contains(nested_rec) {
+                        record_dt_field_bound_obligations(&acc, nested_rec, ctx, out);
+                    }
+                }
             }
-            Type::Custom(nested_rec) if ctx.record_dts.contains(nested_rec) => {
-                record_dt_field_bound_obligations(&acc, nested_rec, ctx, out);
-            }
-            _ => {}
         }
     }
 }
@@ -457,13 +614,16 @@ fn enum_payload_obligations(
                         ),
                     ));
                 }
-                Type::Custom(nested_enum) if ctx.enums.contains_key(nested_enum) => {
-                    field_clauses.extend(enum_payload_obligations(&acc, nested_enum, ctx));
+                _ => {
+                    if let Some(nested_enum) = ctx.smt_enum_key_for_type(&field.ty) {
+                        field_clauses.extend(enum_payload_obligations(&acc, &nested_enum, ctx));
+                    } else if let Type::Custom(nested_rec) = &field.ty {
+                        if ctx.record_dts.contains(nested_rec) {
+                            field_clauses
+                                .extend(record_dt_payload_obligations(&acc, nested_rec, ctx));
+                        }
+                    }
                 }
-                Type::Custom(nested_rec) if ctx.record_dts.contains(nested_rec) => {
-                    field_clauses.extend(record_dt_payload_obligations(&acc, nested_rec, ctx));
-                }
-                _ => {}
             }
         }
         for (kind, clause) in field_clauses {
@@ -524,14 +684,163 @@ fn resolve_enum_unit_variant(expr: &Expr, ctx: &SmtContext) -> Option<(String, S
     None
 }
 
+fn is_builtin_option_none_expr(expr: &Expr, ctx: &SmtContext) -> bool {
+    match expr {
+        Expr::Ident(name) => {
+            name == "None" && !is_bound_var("None", ctx) && !ctx.has_user_enum_unit_variant("None")
+        }
+        Expr::FieldAccess { target, field } => {
+            field == "None"
+                && matches!(
+                    target.as_ref(),
+                    Expr::Ident(en)
+                        if en == "Option"
+                            && !is_bound_var("Option", ctx)
+                            && !ctx.has_user_enum("Option")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn is_builtin_option_result_callee(
+    callee: &Expr,
+    ctx: &SmtContext,
+) -> Option<(&'static str, &'static str)> {
+    match callee {
+        Expr::Ident(name) => {
+            if is_bound_var(name, ctx) || ctx.has_user_enum_variant(name) {
+                return None;
+            }
+            match name.as_str() {
+                "Some" => Some(("Option", "Some")),
+                "Ok" => Some(("Result", "Ok")),
+                "Err" => Some(("Result", "Err")),
+                _ => None,
+            }
+        }
+        Expr::FieldAccess { target, field } => {
+            let Expr::Ident(en) = target.as_ref() else {
+                return None;
+            };
+            if is_bound_var(en, ctx) || ctx.has_user_enum(en) {
+                return None;
+            }
+            match (en.as_str(), field.as_str()) {
+                ("Option", "Some") => Some(("Option", "Some")),
+                ("Result", "Ok") => Some(("Result", "Ok")),
+                ("Result", "Err") => Some(("Result", "Err")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_option_none_ctor(
+    expected_ty: Option<&Type>,
+    ctx: &SmtContext,
+) -> Result<String, String> {
+    let Some(exp) = expected_ty else {
+        return Err(
+            "cannot determine concrete Option<T> type for `None` in SMT translation".into(),
+        );
+    };
+    if exp.as_option_inner().is_none() {
+        return Err(format!(
+            "cannot use `None` where type `{}` is expected in SMT translation",
+            exp.format_canonical()
+        ));
+    }
+    let sort = ctx.smt_enum_key_for_type(exp).ok_or_else(|| {
+        format!(
+            "unsupported Option type `{}` for `None` in SMT translation",
+            exp.format_canonical()
+        )
+    })?;
+    Ok(enum_ctor_name(&sort, "None"))
+}
+
+fn resolve_builtin_ctor_sort<'c>(
+    kind: &str,
+    variant: &str,
+    arg: &Expr,
+    expected_ty: Option<&Type>,
+    ctx: &'c SmtContext,
+) -> Result<(String, &'c VariantDef), String> {
+    let sort = if let Some(exp) = expected_ty {
+        let matches_kind = (kind == "Option" && exp.as_option_inner().is_some())
+            || (kind == "Result" && exp.as_result_parts().is_some());
+        if matches_kind {
+            ctx.smt_enum_key_for_type(exp).ok_or_else(|| {
+                format!(
+                    "unsupported {kind} type `{}` for `{variant}` in SMT translation",
+                    exp.format_canonical()
+                )
+            })?
+        } else {
+            return Err(format!(
+                "cannot use `{kind}.{variant}` where type `{}` is expected in SMT translation",
+                exp.format_canonical()
+            ));
+        }
+    } else if kind == "Option" && variant == "Some" {
+        let arg_ty = ctx.infer_type(arg).ok_or_else(|| {
+            "cannot determine concrete Option<T> type for `Some(...)` in SMT translation"
+                .to_string()
+        })?;
+        let opt_ty = Type::make_option(arg_ty);
+        ctx.smt_enum_key_for_type(&opt_ty).ok_or_else(|| {
+            format!(
+                "unsupported Option type `{}` for `Some(...)` in SMT translation",
+                opt_ty.format_canonical()
+            )
+        })?
+    } else {
+        return Err(format!(
+            "cannot determine concrete {kind} type for `{variant}(...)` in SMT translation"
+        ));
+    };
+    let variant_def = ctx.enums[&sort]
+        .iter()
+        .find(|v| v.name == variant)
+        .ok_or_else(|| format!("internal error: missing variant `{variant}` on `{sort}`"))?;
+    Ok((sort, variant_def))
+}
+
+fn is_option_none_ident_pattern(
+    pattern: &Pattern,
+    target_ty: Option<&Type>,
+    ctx: &SmtContext,
+) -> bool {
+    if let Pattern::Ident(name) = pattern {
+        if name == "None" && !ctx.has_user_enum_unit_variant("None") {
+            if let Some(t_ty) = target_ty {
+                if t_ty.as_option_inner().is_some() {
+                    return ctx.smt_enum_key_for_type(t_ty).is_some();
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_catch_all_pattern(pattern: &Pattern, target_ty: Option<&Type>, ctx: &SmtContext) -> bool {
+    match pattern {
+        Pattern::Wildcard => true,
+        Pattern::Ident(_) => !is_option_none_ident_pattern(pattern, target_ty, ctx),
+        _ => false,
+    }
+}
+
 fn infer_enum_name_for_is(
     left: &Expr,
     var_types: &HashMap<String, String>,
     ctx: &SmtContext,
 ) -> Option<String> {
-    if let Some(Type::Custom(ty_name)) = ctx.infer_type(left) {
-        if ctx.enums.contains_key(&ty_name) {
-            return Some(ty_name);
+    if let Some(ty) = ctx.infer_type(left) {
+        if let Some(key) = ctx.smt_enum_key_for_type(&ty) {
+            return Some(key);
         }
     }
     if let Some(path) = expr_to_field_path(left) {
@@ -569,6 +878,22 @@ fn resolve_is_enum_variant(
                             }
                             return Some((enum_name.clone(), field.clone()));
                         }
+                    } else if (enum_name == "Option" || enum_name == "Result")
+                        && !ctx.has_user_enum(enum_name)
+                    {
+                        if let Some(left_enum) = infer_enum_name_for_is(left, var_types, ctx) {
+                            let matches_kind = (enum_name == "Option"
+                                && left_enum.starts_with("__ax_Opt__"))
+                                || (enum_name == "Result" && left_enum.starts_with("__ax_Res__"));
+                            if matches_kind
+                                && ctx
+                                    .enums
+                                    .get(&left_enum)
+                                    .is_some_and(|vs| vs.iter().any(|v| v.name == *field))
+                            {
+                                return Some((left_enum, field.clone()));
+                            }
+                        }
                     }
                 }
             }
@@ -589,6 +914,9 @@ fn resolve_is_enum_variant(
             if ctx.infer_type(left).is_none() {
                 let mut matches = Vec::new();
                 for (en, variants) in &ctx.enums {
+                    if is_synthetic_adt_sort(en) {
+                        continue;
+                    }
                     if variants.iter().any(|v| v.name == *variant_name) {
                         matches.push(en.clone());
                     }
@@ -683,29 +1011,57 @@ fn resolve_variant_pattern<'c>(
     ctx: &'c SmtContext,
 ) -> Result<(String, &'c VariantDef), String> {
     let resolved_enum = if let Some(en) = enum_name {
-        if !ctx.enums.contains_key(en) {
-            return Err(format!(
-                "unsupported or unknown enum `{en}` in match pattern"
-            ));
-        }
-        if let Some(Type::Custom(tn)) = target_ty {
-            if tn != en {
+        if ctx.enums.contains_key(en) {
+            if let Some(t_ty) = target_ty {
+                let target_key = ctx.smt_enum_key_for_type(t_ty);
+                if target_key.as_deref() != Some(en) {
+                    return Err(format!(
+                        "enum pattern `{en}.{variant_name}` does not match target type `{}`",
+                        t_ty.format_canonical()
+                    ));
+                }
+            }
+            en.to_string()
+        } else if (en == "Option" || en == "Result") && !ctx.has_user_enum(en) {
+            let Some(t_ty) = target_ty else {
                 return Err(format!(
-                    "enum pattern `{en}.{variant_name}` does not match target type `{tn}`"
+                    "cannot determine concrete {en} type for pattern `{en}.{variant_name}`"
+                ));
+            };
+            let matches_kind = (en == "Option" && t_ty.as_option_inner().is_some())
+                || (en == "Result" && t_ty.as_result_parts().is_some());
+            if !matches_kind {
+                return Err(format!(
+                    "pattern `{en}.{variant_name}` does not match target type `{}`",
+                    t_ty.format_canonical()
                 ));
             }
-        }
-        en.to_string()
-    } else if let Some(Type::Custom(en)) = target_ty {
-        if !ctx.enums.contains_key(en) {
+            ctx.smt_enum_key_for_type(t_ty).ok_or_else(|| {
+                format!(
+                    "unsupported or unknown `{}` type in match pattern",
+                    t_ty.format_canonical()
+                )
+            })?
+        } else {
             return Err(format!(
                 "unsupported or unknown enum `{en}` in match pattern"
             ));
         }
-        en.clone()
+    } else if let Some(t_ty) = target_ty {
+        if let Some(sort) = ctx.smt_enum_key_for_type(t_ty) {
+            sort
+        } else {
+            return Err(format!(
+                "unsupported or unknown enum `{}` in match pattern",
+                t_ty.format_canonical()
+            ));
+        }
     } else {
         let mut matches = Vec::new();
         for (en, variants) in &ctx.enums {
+            if is_synthetic_adt_sort(en) {
+                continue;
+            }
             if variants.iter().any(|v| v.name == variant_name) {
                 matches.push(en.clone());
             }
@@ -741,7 +1097,7 @@ fn resolve_variant_pattern<'c>(
 
 fn is_pattern_irrefutable(pattern: &Pattern) -> bool {
     match pattern {
-        Pattern::Wildcard | Pattern::Ident(_) => true,
+        Pattern::Wildcard | Pattern::Ident(_) | Pattern::Literal(Literal::Unit) => true,
         Pattern::Literal(_) | Pattern::Variant { .. } => false,
     }
 }
@@ -751,35 +1107,45 @@ fn is_exhaustive_enum_match(
     target_ty: Option<&Type>,
     ctx: &SmtContext,
 ) -> bool {
-    let resolved_enum = match target_ty {
-        Some(Type::Custom(en)) if ctx.enums.contains_key(en) => Some(en.as_str()),
-        _ => arms.iter().find_map(|arm| match &arm.pattern {
-            Pattern::Variant {
-                enum_name: Some(en),
-                ..
-            } if ctx.enums.contains_key(en) => Some(en.as_str()),
-            _ => None,
-        }),
-    };
+    let resolved_enum = target_ty
+        .and_then(|ty| ctx.smt_enum_key_for_type(ty))
+        .or_else(|| {
+            arms.iter().find_map(|arm| match &arm.pattern {
+                Pattern::Variant {
+                    enum_name: Some(en),
+                    ..
+                } if ctx.enums.contains_key(en) => Some(en.clone()),
+                _ => None,
+            })
+        });
     let Some(enum_name) = resolved_enum else {
         return false;
     };
-    let Some(variants) = ctx.enums.get(enum_name) else {
+    let Some(variants) = ctx.enums.get(&enum_name) else {
         return false;
     };
     let mut covered = HashSet::new();
     for arm in arms {
+        if is_option_none_ident_pattern(&arm.pattern, target_ty, ctx) {
+            if let Some(variant_def) = variants.iter().find(|v| v.name == "None") {
+                covered.insert(variant_def.name.as_str());
+            }
+            continue;
+        }
         if let Pattern::Variant {
             enum_name: pat_en,
             variant_name,
             fields,
         } = &arm.pattern
         {
+            let target_hint = target_ty
+                .cloned()
+                .unwrap_or_else(|| Type::Custom(enum_name.clone()));
             if let Ok((en, variant_def)) = resolve_variant_pattern(
                 pat_en.as_deref(),
                 variant_name,
                 fields,
-                Some(&Type::Custom(enum_name.to_string())),
+                Some(&target_hint),
                 ctx,
             ) {
                 if en == enum_name && fields.iter().all(is_pattern_irrefutable) {
@@ -825,10 +1191,59 @@ impl<'a> SmtContext<'a> {
             local_records: HashMap::new(),
             local_dt_records: HashMap::new(),
             local_smt_bindings: HashMap::new(),
+            inlined_param_types: RefCell::new(HashMap::new()),
             type_env: Some(axiom_ast::TypeEnv::new(module, None)),
             reserved_names: RefCell::new(reserved_names),
             call_id_counter: Cell::new(1),
         }
+    }
+
+    pub fn smt_enum_key_for_type(&self, ty: &Type) -> Option<String> {
+        if let Some(sort) = ty.smt_monomorphized_sort_name() {
+            if self.enums.contains_key(&sort) {
+                return Some(sort);
+            }
+        }
+        if let Type::Custom(name) = ty {
+            if self.enums.contains_key(name) {
+                return Some(name.clone());
+            }
+        }
+        None
+    }
+
+    fn has_user_enum(&self, enum_name: &str) -> bool {
+        self.module.is_some_and(|m| {
+            m.types
+                .iter()
+                .any(|d| matches!(d, TypeDef::Enum { name, .. } if name == enum_name))
+        })
+    }
+
+    fn has_user_enum_unit_variant(&self, variant_name: &str) -> bool {
+        self.module.is_some_and(|m| {
+            m.types.iter().any(|d| {
+                matches!(
+                    d,
+                    TypeDef::Enum { variants, .. }
+                        if variants
+                            .iter()
+                            .any(|v| v.name == variant_name && v.fields.is_empty())
+                )
+            })
+        })
+    }
+
+    fn has_user_enum_variant(&self, variant_name: &str) -> bool {
+        self.module.is_some_and(|m| {
+            m.types.iter().any(|d| {
+                matches!(
+                    d,
+                    TypeDef::Enum { variants, .. }
+                        if variants.iter().any(|v| v.name == variant_name)
+                )
+            })
+        })
     }
 
     pub fn next_call_id(&self) -> usize {
@@ -850,6 +1265,11 @@ impl<'a> SmtContext<'a> {
     }
 
     pub fn infer_type(&self, expr: &Expr) -> Option<Type> {
+        if let Expr::Ident(name) = expr {
+            if let Some(ty) = self.inlined_param_types.borrow().get(name) {
+                return Some(ty.clone());
+            }
+        }
         if let Some((enum_name, _)) = resolve_enum_unit_variant(expr, self) {
             return Some(Type::Custom(enum_name));
         }
@@ -968,8 +1388,47 @@ pub fn generate_smtlib2_with_module_and_obligations(
     Ok((structured.combined_query, count))
 }
 
-/// Returns the record type name if `func.return_type` is a `Record` (or contains a nested `Record`)
-/// with at least one invariant.
+fn first_record_with_invariant_in_type(ty: &Type, module: &Module) -> Option<String> {
+    fn visit(ty: &Type, module: &Module, visiting: &mut HashSet<String>) -> Option<String> {
+        if let Some(inner) = ty.as_option_inner() {
+            return visit(&inner, module, visiting);
+        }
+        if let Some((ok_ty, err_ty)) = ty.as_result_parts() {
+            return visit(&ok_ty, module, visiting).or_else(|| visit(&err_ty, module, visiting));
+        }
+        let Type::Custom(type_name) = ty else {
+            return None;
+        };
+        if !visiting.insert(type_name.clone()) {
+            return None;
+        }
+        let found = module.types.iter().find_map(|def| match def {
+            TypeDef::Record {
+                name,
+                fields,
+                invariants,
+            } if name == type_name => {
+                if !invariants.is_empty() {
+                    Some(name.clone())
+                } else {
+                    fields.iter().find_map(|f| visit(&f.ty, module, visiting))
+                }
+            }
+            TypeDef::Enum { name, variants } if name == type_name => variants
+                .iter()
+                .find_map(|v| v.fields.iter().find_map(|f| visit(&f.ty, module, visiting))),
+            _ => None,
+        });
+        visiting.remove(type_name);
+        found
+    }
+
+    let mut visiting = HashSet::new();
+    visit(ty, module, &mut visiting)
+}
+
+/// Returns the record type name if `func.return_type` is a `Record` (or transitively contains
+/// a `Record` inside nested fields, enums, `Option`, or `Result`) with at least one invariant.
 pub(crate) fn return_type_invariant_record_name(
     func: &FunctionDecl,
     module: &Module,
@@ -978,6 +1437,7 @@ pub(crate) fn return_type_invariant_record_name(
         .into_iter()
         .next()
         .map(|(rec_name, _)| rec_name)
+        .or_else(|| first_record_with_invariant_in_type(&func.return_type, module))
 }
 
 /// Collects expanded record invariants for all function parameters paired with their exact record name
@@ -1041,7 +1501,9 @@ pub fn generate_structured_smtlib2_with_module(
             func.name
         ));
     }
-    if func.ensures.is_empty() && return_invariants.is_empty() {
+    let has_payload_return_invariant =
+        effective_module.type_has_record_invariants(&func.return_type);
+    if func.ensures.is_empty() && return_invariants.is_empty() && !has_payload_return_invariant {
         return Err(format!(
             "function `{}` has no ensures clauses or return invariants",
             func.name
@@ -1134,7 +1596,8 @@ pub fn generate_structured_smtlib2_with_module(
     preamble.push_str("; Function Body Definition\n");
     let inlined_body = inline_calls(&func.body, &ctx, 0)?;
     if flat_results.len() == 1 && flat_results[0].0 == "result" {
-        let body_expr = expr_to_smt(&inlined_body, &var_types, &ctx)?;
+        let body_expr =
+            expr_to_smt_with_expected(&inlined_body, &var_types, &ctx, Some(&func.return_type))?;
         preamble.push_str(&format!("(assert (= result {}))\n\n", body_expr));
     } else {
         // Returned a record: bind individual fields if body is a RecordInit or let block
@@ -1332,6 +1795,16 @@ fn flatten_type_to_smt(
             Ok(())
         }
         Type::Custom(name) => {
+            if let Some(sort) = ty.smt_monomorphized_sort_name() {
+                if enums.contains_key(&sort) {
+                    out.push((prefix.replace('.', "_"), sort));
+                    return Ok(());
+                }
+                return Err(format!(
+                    "unsupported generic type `{}` in SMT export",
+                    ty.format_canonical()
+                ));
+            }
             if let Some(fields) = records.get(name) {
                 for (f_name, f_ty) in fields {
                     let field_prefix = format!("{}.{}", prefix, f_name);
@@ -1535,7 +2008,12 @@ pub fn generate_equivalence_smtlib2_with_module(
     smt.push_str("; Original Function Body Definition\n");
     let orig_inlined = inline_calls(&orig_func.body, &ctx, 0)?;
     if flat_orig_results.len() == 1 && flat_orig_results[0].0 == "orig_result" {
-        let body_expr = expr_to_smt(&orig_inlined, &var_types, &ctx)?;
+        let body_expr = expr_to_smt_with_expected(
+            &orig_inlined,
+            &var_types,
+            &ctx,
+            Some(&orig_func.return_type),
+        )?;
         smt.push_str(&format!("(assert (= orig_result {}))\n\n", body_expr));
     } else {
         bind_record_body_to_prefix(&orig_inlined, "orig_result", &var_types, &mut smt, &ctx)?;
@@ -1547,7 +2025,12 @@ pub fn generate_equivalence_smtlib2_with_module(
     smt.push_str("; Mutated Function Body Definition\n");
     let mut_inlined = inline_calls(&mutated_func.body, &mut_ctx, 0)?;
     if flat_mut_results.len() == 1 && flat_mut_results[0].0 == "mut_result" {
-        let body_expr = expr_to_smt(&mut_inlined, &var_types, &mut_ctx)?;
+        let body_expr = expr_to_smt_with_expected(
+            &mut_inlined,
+            &var_types,
+            &mut_ctx,
+            Some(&orig_func.return_type),
+        )?;
         smt.push_str(&format!("(assert (= mut_result {}))\n\n", body_expr));
     } else {
         bind_record_body_to_prefix(&mut_inlined, "mut_result", &var_types, &mut smt, &mut_ctx)?;
@@ -1824,8 +2307,12 @@ fn eval_record_match_arm(
     var_types: &HashMap<String, String>,
     ctx: &SmtContext,
 ) -> Result<Vec<(String, String)>, String> {
+    let target_ty = ctx.infer_type(target);
+    if is_option_none_ident_pattern(&arm.pattern, target_ty.as_ref(), ctx) {
+        return record_expr_to_field_smts(&arm.body, var_types, ctx);
+    }
     if let Pattern::Ident(ref id) = arm.pattern {
-        let inferred_target_ty = ctx.infer_type(target);
+        let inferred_target_ty = target_ty;
         if is_record_expr(target, ctx) {
             let target_fields = record_expr_to_field_smts(target, var_types, ctx)?;
             let mut arm_ctx = ctx.clone();
@@ -1940,13 +2427,13 @@ fn record_expr_to_field_smts(
                         upsert_field(&mut out, format!("{f_name}_{sub_k}"), sub_smt);
                     }
                 } else {
-                    let expected_dec = rec_field_tys
+                    let expected_field_ty = rec_field_tys
                         .and_then(|fs| fs.iter().find(|(k, _)| k == f_name))
-                        .is_some_and(|(_, ty)| *ty == Type::Decimal);
-                    let val_smt = if expected_dec {
+                        .map(|(_, ty)| ty);
+                    let val_smt = if expected_field_ty == Some(&Type::Decimal) {
                         expr_to_smt_with_decimal_hint(f_expr, var_types, ctx)?
                     } else {
-                        expr_to_smt(f_expr, var_types, ctx)?
+                        expr_to_smt_with_expected(f_expr, var_types, ctx, expected_field_ty)?
                     };
                     upsert_field(&mut out, f_name.clone(), val_smt);
                 }
@@ -2026,13 +2513,13 @@ fn record_expr_to_field_smts(
                         upsert_field(&mut fields, format!("{upd_name}_{sub_k}"), sub_smt);
                     }
                 } else {
-                    let expected_dec = base_rec_tys
+                    let expected_field_ty = base_rec_tys
                         .and_then(|fs| fs.iter().find(|(k, _)| k == upd_name))
-                        .is_some_and(|(_, ty)| *ty == Type::Decimal);
-                    let val_smt = if expected_dec {
+                        .map(|(_, ty)| ty);
+                    let val_smt = if expected_field_ty == Some(&Type::Decimal) {
                         expr_to_smt_with_decimal_hint(upd_expr, var_types, ctx)?
                     } else {
-                        expr_to_smt(upd_expr, var_types, ctx)?
+                        expr_to_smt_with_expected(upd_expr, var_types, ctx, expected_field_ty)?
                     };
                     upsert_field(&mut fields, upd_name.clone(), val_smt);
                 }
@@ -2048,7 +2535,12 @@ fn record_expr_to_field_smts(
             }
             for s in statements {
                 if let Expr::Let { name, value } = s {
-                    let inferred_ty = child_ctx.infer_type(value);
+                    let inferred_ty = child_ctx
+                        .inlined_param_types
+                        .borrow()
+                        .get(name)
+                        .cloned()
+                        .or_else(|| child_ctx.infer_type(value));
                     if is_record_expr(value, &child_ctx) {
                         let rec_fields =
                             record_expr_to_field_smts(value, &child_var_types, &child_ctx)?;
@@ -2061,7 +2553,12 @@ fn record_expr_to_field_smts(
                         );
                         let_groups.push(group);
                     } else {
-                        let val_smt = expr_to_smt(value, &child_var_types, &child_ctx)?;
+                        let val_smt = expr_to_smt_with_expected(
+                            value,
+                            &child_var_types,
+                            &child_ctx,
+                            inferred_ty.as_ref(),
+                        )?;
                         let empty_subs = HashMap::new();
                         let smt_ty = inferred_ty
                             .as_ref()
@@ -2097,30 +2594,24 @@ fn record_expr_to_field_smts(
             if arms.is_empty() {
                 return Err("empty match expression in SMT translation".into());
             }
+            let target_ty = ctx.infer_type(target);
             let mut reachable_arms = Vec::new();
             for arm in arms {
                 reachable_arms.push(arm);
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Ident(_)) {
+                if is_catch_all_pattern(&arm.pattern, target_ty.as_ref(), ctx) {
                     break;
                 }
             }
 
             if reachable_arms.len() == 1
-                && matches!(
-                    reachable_arms[0].pattern,
-                    Pattern::Wildcard | Pattern::Ident(_)
-                )
+                && is_catch_all_pattern(&reachable_arms[0].pattern, target_ty.as_ref(), ctx)
             {
                 return eval_record_match_arm(reachable_arms[0], target, None, var_types, ctx);
             }
 
             let cond_str = expr_to_smt(target, var_types, ctx)?;
-            let target_ty = ctx.infer_type(target);
             let last_idx = reachable_arms.len() - 1;
-            if matches!(
-                reachable_arms[last_idx].pattern,
-                Pattern::Wildcard | Pattern::Ident(_)
-            ) {
+            if is_catch_all_pattern(&reachable_arms[last_idx].pattern, target_ty.as_ref(), ctx) {
                 let mut current_else = eval_record_match_arm(
                     reachable_arms[last_idx],
                     target,
@@ -2628,7 +3119,8 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                                 (Type::Decimal, Expr::Literal(Literal::Float(_))) => Type::Decimal,
                                 _ => act.clone(),
                             };
-                            if effective_ty != param.ty {
+                            if !axiom_ast::types_compatible_with_wildcards(&param.ty, &effective_ty)
+                            {
                                 return Err(format!(
                                     "call argument type mismatch in inlining `{fn_name}`: parameter `{}` expects {:?}, found {:?}",
                                     param.name, param.ty, act
@@ -2654,6 +3146,9 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                         } else {
                             seq += 1;
                             let fresh_param = ctx.alloc_fresh_id(&param.name, call_id, seq);
+                            ctx.inlined_param_types
+                                .borrow_mut()
+                                .insert(fresh_param.clone(), param.ty.clone());
                             arg_bindings.push(Expr::Let {
                                 name: fresh_param.clone(),
                                 value: Box::new(arg),
@@ -2956,6 +3451,15 @@ fn expr_to_smt(
     var_types: &HashMap<String, String>,
     ctx: &SmtContext,
 ) -> Result<String, String> {
+    expr_to_smt_with_expected(expr, var_types, ctx, None)
+}
+
+fn expr_to_smt_with_expected(
+    expr: &Expr,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+    expected_ty: Option<&Type>,
+) -> Result<String, String> {
     match expr {
         Expr::Literal(Literal::Int(n)) => {
             if *n == I64_MIN {
@@ -2986,15 +3490,22 @@ fn expr_to_smt(
             }
         }
         Expr::Literal(Literal::Bool(b)) => Ok(if *b { "true".into() } else { "false".into() }),
+        Expr::Literal(Literal::Unit) => Ok(UNIT_CTOR_NAME.into()),
         Expr::Ident(name) => {
             if let Some(bound_smt) = ctx.local_smt_bindings.get(name) {
                 return Ok(bound_smt.clone());
+            }
+            if is_builtin_option_none_expr(expr, ctx) {
+                return resolve_option_none_ctor(expected_ty, ctx);
             }
             Ok(name.replace('.', "_"))
         }
         Expr::FieldAccess { .. } => {
             if let Some((enum_name, variant_name)) = resolve_enum_unit_variant(expr, ctx) {
                 return Ok(enum_ctor_name(&enum_name, &variant_name));
+            }
+            if is_builtin_option_none_expr(expr, ctx) {
+                return resolve_option_none_ctor(expected_ty, ctx);
             }
             if is_enum_payload_variant_missing_args(expr, ctx) {
                 return Err(
@@ -3102,12 +3613,25 @@ fn expr_to_smt(
 
             check_mixed_decimal_int(op, lt.as_ref(), rt.as_ref())?;
 
+            let l_expected = if matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                rt.as_ref()
+                    .filter(|ty| ctx.smt_enum_key_for_type(ty).is_some())
+            } else {
+                None
+            };
+            let r_expected = if matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                lt.as_ref()
+                    .filter(|ty| ctx.smt_enum_key_for_type(ty).is_some())
+            } else {
+                None
+            };
+
             let l = if rt == Some(Type::Decimal)
                 && matches!(left.as_ref(), Expr::Literal(Literal::Float(_)))
             {
                 expr_to_smt_with_decimal_hint(left, var_types, ctx)?
             } else {
-                expr_to_smt(left, var_types, ctx)?
+                expr_to_smt_with_expected(left, var_types, ctx, l_expected)?
             };
 
             let r = if lt == Some(Type::Decimal)
@@ -3115,7 +3639,7 @@ fn expr_to_smt(
             {
                 expr_to_smt_with_decimal_hint(right, var_types, ctx)?
             } else {
-                expr_to_smt(right, var_types, ctx)?
+                expr_to_smt_with_expected(right, var_types, ctx, r_expected)?
             };
 
             match (lt, rt) {
@@ -3203,12 +3727,12 @@ fn expr_to_smt(
         Expr::Block { statements, tail } => {
             if statements.is_empty() {
                 if let Some(t) = tail {
-                    expr_to_smt(t, var_types, ctx)
+                    expr_to_smt_with_expected(t, var_types, ctx, expected_ty)
                 } else {
                     Ok("0".into())
                 }
             } else {
-                build_block_smt(statements, tail.as_deref(), var_types, ctx)
+                build_block_smt(statements, tail.as_deref(), var_types, ctx, expected_ty)
             }
         }
         Expr::Call { callee, args } => {
@@ -3232,11 +3756,31 @@ fn expr_to_smt(
                         Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
                             record_expr_to_dt_smt(arg, rec_name, var_types, ctx)?
                         }
-                        _ => expr_to_smt(arg, var_types, ctx)?,
+                        _ => expr_to_smt_with_expected(arg, var_types, ctx, Some(&field_def.ty))?,
                     };
                     arg_smts.push(arg_smt);
                 }
                 return Ok(format!("({ctor} {})", arg_smts.join(" ")));
+            }
+            if let Some((kind, variant)) = is_builtin_option_result_callee(callee, ctx) {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "{kind}.{variant} constructor expects 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                let (sort, variant_def) =
+                    resolve_builtin_ctor_sort(kind, variant, &args[0], expected_ty, ctx)?;
+                let ctor = enum_ctor_name(&sort, &variant_def.name);
+                let field_def = &variant_def.fields[0];
+                let arg_smt = match &field_def.ty {
+                    Type::Decimal => expr_to_smt_with_decimal_hint(&args[0], var_types, ctx)?,
+                    Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
+                        record_expr_to_dt_smt(&args[0], rec_name, var_types, ctx)?
+                    }
+                    _ => expr_to_smt_with_expected(&args[0], var_types, ctx, Some(&field_def.ty))?,
+                };
+                return Ok(format!("({ctor} {arg_smt})"));
             }
             let callee_str = expr_to_smt(callee, var_types, ctx)?;
             let mut s = format!("({}", callee_str);
@@ -3252,24 +3796,22 @@ fn expr_to_smt(
                 return Err("empty match expression in SMT translation".into());
             }
 
+            let target_ty = ctx.infer_type(target);
+
             // 1. 按照物理执行顺序收集可达臂，遇到首个 catch-all (Wildcard 或 Ident) 立即截断后续不可达死分支
             let mut reachable_arms = Vec::new();
             for arm in arms {
                 reachable_arms.push(arm);
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Ident(_)) {
+                if is_catch_all_pattern(&arm.pattern, target_ty.as_ref(), ctx) {
                     break;
                 }
             }
 
             let cond_str = expr_to_smt(target, var_types, ctx)?;
-            let target_ty = ctx.infer_type(target);
 
             // 2. 若首臂即为不可反驳 catch-all，直接翻译该臂 body（若是 Ident 则建立词法绑定）
             if reachable_arms.len() == 1
-                && matches!(
-                    reachable_arms[0].pattern,
-                    Pattern::Wildcard | Pattern::Ident(_)
-                )
+                && is_catch_all_pattern(&reachable_arms[0].pattern, target_ty.as_ref(), ctx)
             {
                 return eval_scalar_match_arm(
                     reachable_arms[0],
@@ -3278,15 +3820,13 @@ fn expr_to_smt(
                     target_ty.as_ref(),
                     var_types,
                     ctx,
+                    expected_ty,
                 );
             }
 
             // 3. 情形 A：最后一条可达臂为 catch-all (通配符或标识符)
             let last_idx = reachable_arms.len() - 1;
-            if matches!(
-                reachable_arms[last_idx].pattern,
-                Pattern::Wildcard | Pattern::Ident(_)
-            ) {
+            if is_catch_all_pattern(&reachable_arms[last_idx].pattern, target_ty.as_ref(), ctx) {
                 let mut current_else = eval_scalar_match_arm(
                     reachable_arms[last_idx],
                     target,
@@ -3294,6 +3834,7 @@ fn expr_to_smt(
                     target_ty.as_ref(),
                     var_types,
                     ctx,
+                    expected_ty,
                 )?;
 
                 for arm in reachable_arms[..last_idx].iter().rev() {
@@ -3313,6 +3854,7 @@ fn expr_to_smt(
                         target_ty.as_ref(),
                         var_types,
                         ctx,
+                        expected_ty,
                     )?;
                     current_else = format!("(ite {} {} {})", pat_cond, body_smt, current_else);
                 }
@@ -3326,16 +3868,36 @@ fn expr_to_smt(
                         Pattern::Literal(Literal::Bool(true)),
                         Pattern::Literal(Literal::Bool(false)),
                     ) => {
-                        let true_body = expr_to_smt(&reachable_arms[0].body, var_types, ctx)?;
-                        let false_body = expr_to_smt(&reachable_arms[1].body, var_types, ctx)?;
+                        let true_body = expr_to_smt_with_expected(
+                            &reachable_arms[0].body,
+                            var_types,
+                            ctx,
+                            expected_ty,
+                        )?;
+                        let false_body = expr_to_smt_with_expected(
+                            &reachable_arms[1].body,
+                            var_types,
+                            ctx,
+                            expected_ty,
+                        )?;
                         return Ok(format!("(ite {} {} {})", cond_str, true_body, false_body));
                     }
                     (
                         Pattern::Literal(Literal::Bool(false)),
                         Pattern::Literal(Literal::Bool(true)),
                     ) => {
-                        let false_body = expr_to_smt(&reachable_arms[0].body, var_types, ctx)?;
-                        let true_body = expr_to_smt(&reachable_arms[1].body, var_types, ctx)?;
+                        let false_body = expr_to_smt_with_expected(
+                            &reachable_arms[0].body,
+                            var_types,
+                            ctx,
+                            expected_ty,
+                        )?;
+                        let true_body = expr_to_smt_with_expected(
+                            &reachable_arms[1].body,
+                            var_types,
+                            ctx,
+                            expected_ty,
+                        )?;
                         return Ok(format!("(ite {} {} {})", cond_str, true_body, false_body));
                     }
                     _ => {}
@@ -3351,6 +3913,7 @@ fn expr_to_smt(
                     target_ty.as_ref(),
                     var_types,
                     ctx,
+                    expected_ty,
                 )?;
                 for arm in reachable_arms[..last_idx].iter().rev() {
                     let (pat_cond_opt, _) = pattern_condition_smt_with_ctx(
@@ -3369,6 +3932,7 @@ fn expr_to_smt(
                         target_ty.as_ref(),
                         var_types,
                         ctx,
+                        expected_ty,
                     )?;
                     current_else = format!("(ite {} {} {})", pat_cond, body_smt, current_else);
                 }
@@ -3389,7 +3953,11 @@ fn eval_scalar_match_arm(
     target_ty: Option<&Type>,
     var_types: &HashMap<String, String>,
     ctx: &SmtContext,
+    expected_ty: Option<&Type>,
 ) -> Result<String, String> {
+    if is_option_none_ident_pattern(&arm.pattern, target_ty, ctx) {
+        return expr_to_smt_with_expected(&arm.body, var_types, ctx, expected_ty);
+    }
     if let Pattern::Ident(ref id) = arm.pattern {
         let mut arm_var_types = var_types.clone();
         let empty_subs = HashMap::new();
@@ -3409,7 +3977,7 @@ fn eval_scalar_match_arm(
                 env.insert(id.clone(), ty.clone());
             }
         }
-        let body_smt = expr_to_smt(&arm.body, &arm_var_types, &arm_ctx)?;
+        let body_smt = expr_to_smt_with_expected(&arm.body, &arm_var_types, &arm_ctx, expected_ty)?;
         return Ok(format!("(let (({id} {cond_str})) {body_smt})"));
     }
 
@@ -3443,13 +4011,14 @@ fn eval_scalar_match_arm(
                 }
                 let_bindings.push((var_name, acc_smt));
             }
-            let mut body_smt = expr_to_smt(&arm.body, &arm_var_types, &arm_ctx)?;
+            let mut body_smt =
+                expr_to_smt_with_expected(&arm.body, &arm_var_types, &arm_ctx, expected_ty)?;
             wrap_with_let_group(&mut body_smt, &let_bindings);
             return Ok(body_smt);
         }
     }
 
-    expr_to_smt(&arm.body, var_types, ctx)
+    expr_to_smt_with_expected(&arm.body, var_types, ctx, expected_ty)
 }
 
 type PatternBinding = (String, String, Type);
@@ -3496,8 +4065,19 @@ fn pattern_condition_and_bindings(
                 Err("unsupported non-finite float literal pattern".into())
             }
         }
+        Pattern::Literal(Literal::Unit) => Ok((
+            vec![format!("(= {target_smt} {UNIT_CTOR_NAME})")],
+            Vec::new(),
+        )),
         Pattern::Wildcard => Ok((Vec::new(), Vec::new())),
         Pattern::Ident(id) => {
+            if is_option_none_ident_pattern(pattern, target_ty, ctx) {
+                let sort = ctx
+                    .smt_enum_key_for_type(target_ty.unwrap())
+                    .ok_or_else(|| "unsupported Option type in match pattern".to_string())?;
+                let ctor = enum_ctor_name(&sort, "None");
+                return Ok((vec![format!("((_ is {ctor}) {target_smt})")], Vec::new()));
+            }
             let mut bindings = Vec::new();
             if let Some(ty) = target_ty {
                 bindings.push((id.clone(), target_smt.to_string(), ty.clone()));
@@ -3543,8 +4123,10 @@ fn pattern_condition_smt_with_ctx(
     target_ty: Option<&Type>,
     ctx: &SmtContext,
 ) -> Result<(Option<String>, Option<String>), String> {
+    if is_catch_all_pattern(pattern, target_ty, ctx) {
+        return Ok((None, None));
+    }
     match pattern {
-        Pattern::Wildcard | Pattern::Ident(_) => Ok((None, None)),
         Pattern::Literal(Literal::Bool(true)) => Ok((
             Some(target_smt.to_string()),
             Some(format!("(not {})", target_smt)),
@@ -3586,10 +4168,11 @@ fn build_block_smt(
     tail: Option<&Expr>,
     var_types: &HashMap<String, String>,
     ctx: &SmtContext,
+    expected_ty: Option<&Type>,
 ) -> Result<String, String> {
     if statements.is_empty() {
         if let Some(t) = tail {
-            return expr_to_smt(t, var_types, ctx);
+            return expr_to_smt_with_expected(t, var_types, ctx, expected_ty);
         }
         return Ok("0".into());
     }
@@ -3598,11 +4181,16 @@ fn build_block_smt(
     let rest = &statements[1..];
 
     if let Expr::Let { name, value } = first {
+        let inferred_ty = ctx
+            .inlined_param_types
+            .borrow()
+            .get(name)
+            .cloned()
+            .or_else(|| ctx.infer_type(value));
         if is_record_expr(value, ctx) {
             let rec_fields = record_expr_to_field_smts(value, var_types, ctx)?;
             let mut child_ctx = ctx.clone();
             let mut child_var_types = var_types.clone();
-            let inferred_ty = ctx.infer_type(value);
             if let Some(ref mut env) = child_ctx.type_env {
                 env.push_scope();
             }
@@ -3613,13 +4201,13 @@ fn build_block_smt(
                 &mut child_ctx,
                 &mut child_var_types,
             );
-            let mut rest_smt = build_block_smt(rest, tail, &child_var_types, &child_ctx)?;
+            let mut rest_smt =
+                build_block_smt(rest, tail, &child_var_types, &child_ctx, expected_ty)?;
             wrap_with_let_group(&mut rest_smt, &bindings);
             return Ok(rest_smt);
         }
-        let val_smt = expr_to_smt(value, var_types, ctx)?;
+        let val_smt = expr_to_smt_with_expected(value, var_types, ctx, inferred_ty.as_ref())?;
         let empty_subs = HashMap::new();
-        let inferred_ty = ctx.infer_type(value);
         let val_ty = inferred_ty
             .as_ref()
             .map(axiom_type_to_smt_sort)
@@ -3627,7 +4215,7 @@ fn build_block_smt(
         let mut child_var_types = var_types.clone();
         child_var_types.insert(name.clone(), val_ty);
         let mut child_ctx = ctx.clone();
-        let is_dec = ctx.is_decimal(value);
+        let is_dec = inferred_ty == Some(Type::Decimal) || ctx.is_decimal(value);
         child_ctx.local_decimals.insert(name.clone(), is_dec);
         child_ctx.local_records.remove(name);
         child_ctx.local_dt_records.remove(name);
@@ -3638,10 +4226,10 @@ fn build_block_smt(
                 env.insert(name.clone(), v_ty);
             }
         }
-        let rest_smt = build_block_smt(rest, tail, &child_var_types, &child_ctx)?;
+        let rest_smt = build_block_smt(rest, tail, &child_var_types, &child_ctx, expected_ty)?;
         Ok(format!("(let (({} {})) {})", name, val_smt, rest_smt))
     } else {
-        build_block_smt(rest, tail, var_types, ctx)
+        build_block_smt(rest, tail, var_types, ctx, expected_ty)
     }
 }
 
@@ -4506,6 +5094,7 @@ fn collect_safety_obligations_recursive(
         Expr::Block { statements, tail } => {
             let mut curr_subs = subs.clone();
             let mut curr_ctx = ctx.clone();
+            let mut curr_var_types = var_types.clone();
             if let Some(ref mut env) = curr_ctx.type_env {
                 env.push_scope();
             }
@@ -4513,7 +5102,7 @@ fn collect_safety_obligations_recursive(
                 if let Expr::Let { name, value } = stmt {
                     collect_safety_obligations_recursive(
                         value,
-                        var_types,
+                        &curr_var_types,
                         &mut curr_subs,
                         path_conditions,
                         obligations,
@@ -4521,11 +5110,19 @@ fn collect_safety_obligations_recursive(
                         depth,
                     )?;
                     let expanded_val = substitute_expr_with_subs(value, &curr_subs);
-                    let is_dec = curr_ctx.is_decimal(value);
+                    let val_ty = curr_ctx
+                        .inlined_param_types
+                        .borrow()
+                        .get(name)
+                        .cloned()
+                        .or_else(|| curr_ctx.infer_type(value));
+                    let is_dec = val_ty == Some(Type::Decimal) || curr_ctx.is_decimal(value);
                     curr_ctx.local_decimals.insert(name.clone(), is_dec);
                     curr_ctx.local_dt_records.remove(name);
                     curr_ctx.local_smt_bindings.remove(name);
-                    let val_ty = curr_ctx.infer_type(value);
+                    if let Some(ref ty) = val_ty {
+                        curr_var_types.insert(name.clone(), axiom_type_to_smt_sort(ty));
+                    }
                     if let Some(ref mut env) = curr_ctx.type_env {
                         if let Some(ref ty) = val_ty {
                             env.insert(name.clone(), ty.clone());
@@ -4535,7 +5132,7 @@ fn collect_safety_obligations_recursive(
                 } else {
                     collect_safety_obligations_recursive(
                         stmt,
-                        var_types,
+                        &curr_var_types,
                         &mut curr_subs,
                         path_conditions,
                         obligations,
@@ -4547,7 +5144,7 @@ fn collect_safety_obligations_recursive(
             if let Some(t) = tail {
                 collect_safety_obligations_recursive(
                     t,
-                    var_types,
+                    &curr_var_types,
                     &mut curr_subs,
                     path_conditions,
                     obligations,
@@ -4592,7 +5189,9 @@ fn collect_safety_obligations_recursive(
                         ctx,
                     )?;
 
-                    if let Pattern::Ident(ref id) = arm.pattern {
+                    if is_option_none_ident_pattern(&arm.pattern, target_ty.as_ref(), ctx) {
+                        // Built-in Option `None` unit pattern — do not bind `None` as a variable.
+                    } else if let Pattern::Ident(ref id) = arm.pattern {
                         arm_subs.insert(id.clone(), target_expanded.clone());
                         let is_dec = ctx.is_decimal(target);
                         arm_ctx.local_decimals.insert(id.clone(), is_dec);
@@ -4651,7 +5250,7 @@ fn collect_safety_obligations_recursive(
                         arm_paths.push(mc);
                     }
 
-                    let is_catch_all = matches!(arm.pattern, Pattern::Wildcard | Pattern::Ident(_));
+                    let is_catch_all = is_catch_all_pattern(&arm.pattern, target_ty.as_ref(), ctx);
 
                     // 递归分析当前臂 body
                     collect_safety_obligations_recursive(
@@ -4679,7 +5278,9 @@ fn collect_safety_obligations_recursive(
                     let mut arm_subs = subs.clone();
                     let mut arm_var_types = var_types.clone();
                     let mut arm_ctx = ctx.clone();
-                    if let Pattern::Ident(ref id) = arm.pattern {
+                    if is_option_none_ident_pattern(&arm.pattern, target_ty.as_ref(), ctx) {
+                        // Built-in Option `None` unit pattern — do not bind `None` as a variable.
+                    } else if let Pattern::Ident(ref id) = arm.pattern {
                         if is_record_expr(target, ctx) {
                             arm_subs.insert(id.clone(), target_expanded.clone());
                         } else {
@@ -4701,7 +5302,7 @@ fn collect_safety_obligations_recursive(
                         remove_pattern_smt_bindings(&arm.pattern, &mut arm_ctx.local_smt_bindings);
                         remove_pattern_dt_bindings(&arm.pattern, &mut arm_ctx.local_dt_records);
                     }
-                    let is_catch_all = matches!(arm.pattern, Pattern::Wildcard | Pattern::Ident(_));
+                    let is_catch_all = is_catch_all_pattern(&arm.pattern, target_ty.as_ref(), ctx);
                     collect_safety_obligations_recursive(
                         &arm.body,
                         &arm_var_types,
@@ -4740,6 +5341,24 @@ fn collect_safety_obligations_recursive(
                 }
                 return Ok(());
             }
+            if let Some((kind, variant)) = is_builtin_option_result_callee(callee, ctx) {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "{kind}.{variant} constructor expects 1 argument, got {}",
+                        args.len()
+                    ));
+                }
+                collect_safety_obligations_recursive(
+                    &args[0],
+                    var_types,
+                    subs,
+                    path_conditions,
+                    obligations,
+                    ctx,
+                    depth,
+                )?;
+                return Ok(());
+            }
             collect_safety_obligations_recursive(
                 callee,
                 var_types,
@@ -4768,8 +5387,15 @@ fn collect_safety_obligations_recursive(
                             "cannot verify function calling effectful `{fn_name}`"
                         ));
                     }
+                    let call_id = ctx.next_call_id();
+                    let mut seq = 0usize;
                     let mut param_subs = HashMap::new();
                     let mut callee_path_conditions = path_conditions.to_vec();
+                    let mut call_ctx = ctx.clone();
+                    let mut call_var_types = var_types.clone();
+                    if let Some(ref mut env) = call_ctx.type_env {
+                        env.push_scope();
+                    }
                     for (param, arg) in target_func.params.iter().zip(args) {
                         let arg_expanded = substitute_expr_with_subs(arg, subs);
                         if let Some(module) = ctx.module {
@@ -4800,7 +5426,56 @@ fn collect_safety_obligations_recursive(
                                 callee_path_conditions.push(inv_smt);
                             }
                         }
-                        param_subs.insert(param.name.clone(), arg_expanded);
+                        if let Some(enum_key) = ctx.smt_enum_key_for_type(&param.ty) {
+                            let inlined_arg = inline_calls(&arg_expanded, ctx, depth + 1)?;
+                            let arg_smt = expr_to_smt_with_expected(
+                                &inlined_arg,
+                                var_types,
+                                ctx,
+                                Some(&param.ty),
+                            )?;
+                            for (kind, clause) in enum_payload_obligations(&arg_smt, &enum_key, ctx)
+                            {
+                                let desc = match &kind {
+                                    ObligationKind::TypeInvariant(rec_name) => format!(
+                                        "callee `{fn_name}` parameter `{}` payload record `{rec_name}` invariant satisfied",
+                                        param.name
+                                    ),
+                                    _ => format!(
+                                        "callee `{fn_name}` parameter `{}` payload fits in signed 64-bit integer range",
+                                        param.name
+                                    ),
+                                };
+                                emit_safety_obligation(
+                                    clause.clone(),
+                                    kind,
+                                    desc,
+                                    path_conditions,
+                                    obligations,
+                                );
+                                callee_path_conditions.push(clause);
+                            }
+                            if param.ty.smt_monomorphized_sort_name().is_some() {
+                                seq += 1;
+                                let fresh_arg = ctx.alloc_fresh_id(&param.name, call_id, seq);
+                                call_ctx
+                                    .local_smt_bindings
+                                    .insert(fresh_arg.clone(), arg_smt);
+                                call_ctx
+                                    .inlined_param_types
+                                    .borrow_mut()
+                                    .insert(fresh_arg.clone(), param.ty.clone());
+                                call_var_types.insert(fresh_arg.clone(), enum_key);
+                                if let Some(ref mut env) = call_ctx.type_env {
+                                    env.insert(fresh_arg.clone(), param.ty.clone());
+                                }
+                                param_subs.insert(param.name.clone(), Expr::Ident(fresh_arg));
+                            } else {
+                                param_subs.insert(param.name.clone(), arg_expanded);
+                            }
+                        } else {
+                            param_subs.insert(param.name.clone(), arg_expanded);
+                        }
                     }
                     if !target_func.requires.is_empty() {
                         for req in &target_func.requires {
@@ -4809,15 +5484,15 @@ fn collect_safety_obligations_recursive(
                                 substitute_expr_with_subs(&substituted_req, subs);
                             collect_safety_obligations_recursive(
                                 &fully_expanded_req,
-                                var_types,
+                                &call_var_types,
                                 subs,
                                 path_conditions,
                                 obligations,
-                                ctx,
+                                &call_ctx,
                                 depth + 1,
                             )?;
-                            let inlined_req = inline_calls(&fully_expanded_req, ctx, 0)?;
-                            let req_smt = expr_to_smt(&inlined_req, var_types, ctx)?;
+                            let inlined_req = inline_calls(&fully_expanded_req, &call_ctx, 0)?;
+                            let req_smt = expr_to_smt(&inlined_req, &call_var_types, &call_ctx)?;
                             emit_safety_obligation(
                                 req_smt.clone(),
                                 ObligationKind::RequiresWellFormedness,
@@ -4829,24 +5504,29 @@ fn collect_safety_obligations_recursive(
                         }
                     }
 
-                    let call_id = ctx.next_call_id();
-                    let mut seq = 0usize;
-                    let instantiated_body =
-                        instantiate_callee_body(target_func, &param_subs, call_id, &mut seq, ctx);
+                    let instantiated_body = instantiate_callee_body(
+                        target_func,
+                        &param_subs,
+                        call_id,
+                        &mut seq,
+                        &call_ctx,
+                    );
                     collect_safety_obligations_recursive(
                         &instantiated_body,
-                        var_types,
+                        &call_var_types,
                         &mut HashMap::new(),
                         &callee_path_conditions,
                         obligations,
-                        ctx,
+                        &call_ctx,
                         depth + 1,
                     )?;
                 }
             }
         }
         Expr::FieldAccess { target, .. } => {
-            if resolve_enum_unit_variant(expr, ctx).is_some() {
+            if resolve_enum_unit_variant(expr, ctx).is_some()
+                || is_builtin_option_none_expr(expr, ctx)
+            {
                 return Ok(());
             }
             if is_enum_payload_variant_missing_args(expr, ctx) {

@@ -85,8 +85,9 @@ fn check_contract_strength_impl(
     max_mutants: usize,
     mut solver: Option<(&SealedSolverBinary, &mut Z3PersistentWorker)>,
 ) -> FalsificationReport {
-    let has_return_invariant =
-        crate::smtlib2::return_type_invariant_record_name(func, module).is_some();
+    let has_return_invariant = crate::smtlib2::return_type_invariant_record_name(func, module)
+        .is_some()
+        || module.type_has_record_invariants(&func.return_type);
     if func.ensures.is_empty() && !has_return_invariant {
         return skipped_report("function has no ensures contracts");
     }
@@ -311,7 +312,13 @@ fn generate_mutants(
         }
     };
 
-    // 1. Top-level constant zero / false / unit-enum replacement
+    // 1. Top-level constant zero / false / None / unit-enum replacement
+    if func.return_type.as_option_inner().is_some() {
+        let none_expr = Expr::Ident("None".into());
+        if format_expr_compact(&none_expr) != original_rendered {
+            push("constant None replacement".into(), none_expr);
+        }
+    }
     match &func.return_type {
         Type::Int => {
             push(
