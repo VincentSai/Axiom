@@ -980,11 +980,7 @@ fn format_expr_compact(expr: &Expr) -> String {
             Literal::Int(n) => n.to_string(),
             Literal::Float(f) if f.fract() == 0.0 => format!("{f:.1}"),
             Literal::Float(f) => f.to_string(),
-            Literal::Decimal(micros) => {
-                let whole = micros / DECIMAL_SCALE;
-                let frac = (micros % DECIMAL_SCALE).abs();
-                format!("{whole}.{frac:06}d")
-            }
+            Literal::Decimal(micros) => axiom_ast::format_decimal_micros(*micros),
             Literal::Bool(b) => b.to_string(),
             Literal::String(s) => format!("{s:?}"),
             Literal::Unit => "()".into(),
@@ -1084,11 +1080,7 @@ fn format_pattern_compact(pattern: &axiom_ast::Pattern) -> String {
             Literal::Int(n) => n.to_string(),
             Literal::Float(f) if f.fract() == 0.0 => format!("{f:.1}"),
             Literal::Float(f) => f.to_string(),
-            Literal::Decimal(micros) => {
-                let whole = micros / DECIMAL_SCALE;
-                let frac = (micros % DECIMAL_SCALE).abs();
-                format!("{whole}.{frac:06}d")
-            }
+            Literal::Decimal(micros) => axiom_ast::format_decimal_micros(*micros),
             Literal::Bool(b) => b.to_string(),
             Literal::String(s) => format!("{s:?}"),
             Literal::Unit => "()".into(),
@@ -1115,5 +1107,48 @@ fn format_pattern_compact(pattern: &axiom_ast::Pattern) -> String {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_expr_compact, generate_mutants};
+    use axiom_ast::{BinaryOperator, Expr, FunctionDecl, FunctionParam, Literal, Module, Type};
+
+    #[test]
+    fn negative_fractional_decimal_mutant_is_not_deduplicated() {
+        let func = FunctionDecl {
+            name: "add_half".into(),
+            is_ghost: false,
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Decimal,
+            }],
+            return_type: Type::Decimal,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                left: Box::new(Expr::Ident("x".into())),
+                op: BinaryOperator::Add,
+                right: Box::new(Expr::Literal(Literal::Decimal(500_000))),
+            },
+        };
+        let module = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![func.clone()],
+        };
+
+        assert_eq!(
+            format_expr_compact(&Expr::Literal(Literal::Decimal(-500_000))),
+            "-0.500000d"
+        );
+        let (mutants, _total) = generate_mutants(&func, &module, 20);
+        let minus_one = mutants
+            .iter()
+            .find(|m| m.mutation == "decimal literal -1.0")
+            .expect("decimal literal -1.0 mutant should not be deduplicated away");
+        assert_eq!(format_expr_compact(&minus_one.body), "x + -0.500000d");
     }
 }

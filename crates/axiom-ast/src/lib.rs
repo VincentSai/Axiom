@@ -97,6 +97,13 @@ pub fn decimal_micros_to_float(micros: i64) -> f64 {
     (micros as f64) / (DECIMAL_SCALE as f64)
 }
 
+pub fn format_decimal_micros(micros: i64) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let abs = micros.unsigned_abs();
+    let scale = DECIMAL_SCALE as u64;
+    format!("{sign}{}.{:06}d", abs / scale, abs % scale)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Literal {
     Int(i64),
@@ -720,5 +727,21 @@ impl FunctionDecl {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_decimal_micros;
+
+    #[test]
+    fn format_decimal_micros_preserves_sign_and_handles_extremes() {
+        assert_eq!(format_decimal_micros(0), "0.000000d");
+        assert_eq!(format_decimal_micros(500_000), "0.500000d");
+        assert_eq!(format_decimal_micros(-500_000), "-0.500000d");
+        assert_eq!(format_decimal_micros(-1), "-0.000001d");
+        assert_eq!(format_decimal_micros(-1_250_000), "-1.250000d");
+        assert_eq!(format_decimal_micros(i64::MIN), "-9223372036854.775808d");
+        assert_eq!(format_decimal_micros(i64::MAX), "9223372036854.775807d");
     }
 }

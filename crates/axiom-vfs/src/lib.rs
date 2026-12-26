@@ -503,11 +503,7 @@ fn format_literal(literal: &Literal) -> String {
             }
             value
         }
-        Literal::Decimal(micros) => {
-            let whole = micros / 1_000_000;
-            let frac = (micros % 1_000_000).abs();
-            format!("{whole}.{frac:06}d")
-        }
+        Literal::Decimal(micros) => axiom_ast::format_decimal_micros(*micros),
         Literal::Bool(value) => value.to_string(),
         Literal::String(value) => format!("\"{}\"", escape_string(value)),
         Literal::Unit => "()".into(),
@@ -572,5 +568,24 @@ fn format_pattern(pattern: &Pattern) -> String {
             }
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_module_to_source;
+    use axiom_parser::parse_module;
+
+    #[test]
+    fn round_trip_negative_fractional_decimal_pattern_preserves_sign() {
+        let source = "fn f(x: Decimal) -> Int { match x { -0.5d => 1, _ => 0 } }";
+        let module = parse_module(source).expect("module should parse");
+        let projected = export_module_to_source(&module);
+        assert!(
+            projected.contains("-0.500000d"),
+            "expected -0.500000d in projected source, got: {projected}"
+        );
+        let reparsed = parse_module(&projected).expect("projected source should reparse");
+        assert_eq!(reparsed, module);
     }
 }

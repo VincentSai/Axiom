@@ -1443,11 +1443,7 @@ fn format_expr(expr: &Expr) -> String {
             Literal::Int(v) => v.to_string(),
             Literal::Float(v) if v.fract() == 0.0 => format!("{v:.1}"),
             Literal::Float(v) => v.to_string(),
-            Literal::Decimal(micros) => {
-                let whole = micros / 1_000_000;
-                let frac = (micros % 1_000_000).abs();
-                format!("{whole}.{frac:06}d")
-            }
+            Literal::Decimal(micros) => axiom_ast::format_decimal_micros(*micros),
             Literal::Bool(v) => v.to_string(),
             Literal::String(v) => serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\"")),
             Literal::Unit => "()".into(),
