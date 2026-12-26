@@ -17,7 +17,7 @@
 | `VacuousContract` | `[VACUOUS_FAIL]` | `requires` 前置条件自身逻辑不可满足（`unsat`），导致任意实现都会空洞通过。 | 1. 列出 `requires` 中的所有约束（含参数 Record 的 `invariant`）；<br>2. 找出互相矛盾的边界（如 `x > 10, x < 5`）；<br>3. 停止自动改函数体，向架构师/用户报告矛盾并修正前置规范。 |
 | `Skipped` | `[SKIPPED]` / `[SKIPPED_FAIL]` | 函数无契约（放行），或有契约但因不健全原因被 fail-closed 跳过（如传递 `Float` 污染、未知外部调用、类型不匹配）。 | 1. 阅读 `diagnosis`；<br>2. 若涉及 `Float` 污染：将金额/精确计算改为 `Decimal`，避免与 `Float` 混用；<br>3. 若涉及未知外部调用：将其抽象为 `effect` 或纯 Axiom 函数；<br>4. 若涉及返回/参数类型不匹配：先修复类型错误。 |
 | `Unknown` | `[UNKNOWN]` | Z3 超时、返回 `unknown`、进程异常退出或密封沙箱 TOCTOU 校验失败。 | 1. 阅读 `diagnosis` 区分超时与沙箱错误；<br>2. 若为非线性复杂表达式：拆分为简单纯辅助函数或收窄合理域边界（不得放宽业务语义）；<br>3. 若为 TOCTOU / 锁超时 / Z3 崩溃：重跑 `axiom solver-info --json` 并检查 Z3 安装完整性。 |
-| `TypeError` | `[TYPE_ERROR]` | 静态类型检查失败（如返回值类型不符、混用 `Decimal` 与 `Float`、契约函数含 `Expr::Raw`、非 ghost 函数体调用 `ghost fn`）。 | 1. 对照 `diagnosis` 修复类型不匹配；<br>2. 禁止在契约函数中使用 `Expr::Raw`；<br>3. 禁止混用 `Decimal` 与 `Float`；<br>4. 若为 `ghost fn` 调用违规，见第 5 节。 |
+| `TypeError` | `[TYPE_ERROR]` | 静态类型检查失败（如返回值类型不符、混用 `Decimal` 与 `Float`、混用 `Decimal`/`Int` 的 `+`/`-`/`%`、`match` 非完备或为空、契约函数含 `Expr::Raw`、非 ghost 函数体调用 `ghost fn`）。 | 1. 对照 `diagnosis` 修复类型不匹配或补齐缺失的 `match` 分支；<br>2. 禁止在契约函数中使用 `Expr::Raw`；<br>3. 禁止混用 `Decimal` 与 `Float`（`Decimal`/`Int` 仅允许 `*`/`/`）；<br>4. 若为 `ghost fn` 调用违规，见第 5 节。 |
 | `EffectViolation` | `[EFFECT_ERROR]` | 存在 `UndefinedEffect`、`UndeclaredEffect` 或 `DisallowedExternalCall`（如直接调用 `std::` / `core::` / `alloc::`）。 | 1. `UndefinedEffect`：在模块顶层补声明 `effect <Name> { ... }` 或从 `with [...]` 移除；<br>2. `UndeclaredEffect`：在函数签名 `with [...]` 中显式补充传播效应（注意：`ghost fn` **禁止** 声明 `with`）；<br>3. `DisallowedExternalCall`：删除原始宿主调用，改为 `effect` 操作包装。 |
 | `ParseError` | `[PARSE_ERROR]` | `.ax` 源码语法错误。 | 定位 `diagnosis` / `suggested_action` 给出的行号与列号，修正语法（如 Record 字段逗号分隔、`invariant { ... }` 位置、`ghost fn` 关键字）后重验。 |
 | `UnresolvedHole` | `[UNRESOLVED_HOLE]` | 模块仍包含未填充的 `?hole_id`。 | 运行 `axiom extract-holes <file>` 派发任务，使用 `axiom pool submit` 或填入纯表达式后重验。 |
@@ -56,7 +56,7 @@
 | :--- | :--- | :--- |
 | `RequiresWellFormedness` | `requires` 子句自身包含未定义操作（如前置条件里除以可能为零的变量、或计算溢出）。 | 调整 `requires` 断言顺序或先补充保护前提（例如在 `a / b > 0` 前加 `b != 0`）；此项属规范缺陷，需升级由架构师确认。 |
 | `PreconditionSatisfiability` | `requires`（合并参数 Record 的 `invariant` 后）无任何输入可同时满足。 | 同 `VacuousContract`：检查矛盾约束，报告架构师修正规范，切勿改函数体。 |
-| `DivByZero` | 函数体、契约或内联被调函数中出现除数/取模数为 `0` 的路径。 | 在除法/取模前注入显式守卫：`if d != 0 { n / d } else { <safe_default> }`（`Decimal` 用 `0.0`），并核对默认分支是否仍满足 `ensures` 与 `TypeInvariant`。 |
+| `DivByZero` | 函数体、契约或内联被调函数中出现除数/取模数为 `0` 的路径。 | 在除法/取模前注入显式守卫：`if d != 0 { n / d } else { <safe_default> }`（`Decimal` 用 `0.0d`），并核对默认分支是否仍满足 `ensures` 与 `TypeInvariant`。 |
 | `Overflow` | 64 位有符号整数（`i64`）运算结果或中间值超出 `[-9223372036854775808, 9223372036854775807]`。 | 1. 改写表达式避免中间溢出（如用 `a <= max - b` 而非 `a + b <= max`）；<br>2. 对函数体增加饱和/边界夹取分支；<br>3. 若确为调用方输入域过宽，仅在架构师批准后收紧 `requires`。 |
 | `DecimalScale` | 定点数 `Decimal`（`i64` micros，缩放因子 `1_000_000`）乘除或转换导致精度缩放溢出/失配。 | 1. 检查是否把 `Decimal` 与 `Float` 混用或写了未缩放的大数运算；<br>2. 避免连续放大乘法（如 `(a * b) / c` 中先确保中间值不溢出）；<br>3. 确保字面量与上下文类型一致（`Decimal` 字段/返回值）。 |
 | `EnsuresClause(usize)` | 第 `i` 条（0-based 索引）`ensures` 后置条件被反例破坏。 | 1. 按索引 `i` 精确锁定目标 `ensures` 子句；<br>2. 将 `counter_example` 代入函数体逐步演算；<br>3. 在触发路径注入 `if`/`match` 守卫或修正算术公式；<br>4. 若与参数域确实冲突，汇报架构师确认规范。 |
@@ -66,7 +66,7 @@
 
 ## 3. 契约强度检查 (`--check-contract-strength` / `FalsificationReport`)
 
-当运行 `axiom verify <file> --check-contract-strength` 时，结果附带 `DiagnosticReport.falsification`（无时 JSON 省略），包含 `status`、`mutants_tested`、`mutants_killed`、`surviving_mutants`、`summary`。
+当运行 `axiom verify <file> --check-contract-strength` 时，结果附带 `DiagnosticReport.falsification`（无时 JSON 省略），包含 `status`、`mutants_tested`、`mutants_killed`、`mutants_equivalent`、`mutants_total_generated`、`surviving_mutants`、`summary`。`--emit-cert` 默认不截断变异；若显式 `--max-mutants` 导致 `mutants_tested + mutants_equivalent < mutants_total_generated`，`audit-cert --require-strong` 会 fail-closed 拒审。
 
 | `FalsificationStatus` | 现象 | 根因 | 确定性修复 SOP |
 | :--- | :--- | :--- | :--- |
@@ -98,4 +98,4 @@
 | 在非 ghost 函数体中调用 `ghost fn` | `TypeError` | `ghost fn` 仅用于规约验证，在 transpiler / FFI / WIT / Unity bridge 中会被完全擦除，运行时不存在。 | 将该调用从函数体移除，替换为可编译的普通纯函数；仅在 `requires`、`ensures`、`invariant` 或其他 `ghost fn` 函数体中保留对 `ghost fn` 的调用。 |
 | `ghost fn` 声明 `with [...]` 效应 | `ParseError` / `TypeError` / `EffectViolation` | `ghost fn` 必须纯净无副作用，严禁声明 `with [...]` 或调用有效应操作。 | 移除 `ghost fn` 上的 `with [...]` 及内部效应调用；若确需 I/O，改用普通 `fn`。 |
 | Record `invariant` 字段引用错误 | `TypeError` / `ParseError` | 引用了不存在的字段或类型不匹配。 | 检查 Record 定义字段名（`invariant` 内可裸写字段名如 `balance`，也可写 `self.balance`），确保表达式求值类型为 `Bool`。 |
-| 修改了 Record 但未保持 `invariant` | `ContractViolation`（`ObligationKind::TypeInvariant(TypeName)`） | 函数返回的 Record 某字段越界（如更新后 `balance < 0.0`）。 | 在构造或更新 Record 前加入守卫分支/夹取逻辑；不要删除或放宽 `invariant`。 |
+| 修改了 Record 但未保持 `invariant` | `ContractViolation`（`ObligationKind::TypeInvariant(TypeName)`） | 函数返回的 Record 某字段越界（如更新后 `balance < 0.0d`）。 | 在构造或更新 Record 前加入守卫分支/夹取逻辑；不要删除或放宽 `invariant`。 |

@@ -25,5 +25,68 @@ namespace Axiom.Generated
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         internal static extern void axiom_reset(IntPtr instance);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern double axiom_distance_sq(Vec2 p1, Vec2 p2);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool axiom_check_collision(Vec2 p1, double r1, Vec2 p2, double r2);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_hp_after_delta_unclamped(long current, long delta);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_clamp_hp(long current, long delta, long max_hp);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_calc_damage_reduction(long armor, long raw_damage);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Vec2 axiom_move_position(Vec2 pos, double dir_x, double dir_y, double speed, double dt);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_exp_for_next_level(long current_level);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool axiom_can_level_up(long current_exp, long level);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Player axiom_step_player(Player player, PlayerInput input, double dt);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Projectile axiom_step_projectile(Projectile proj, double dt);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool axiom_is_projectile_alive(Projectile proj);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_apply_monster_damage_hp(long hp, long raw_damage, long armor);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Monster axiom_apply_damage_to_monster(Monster monster, long raw_damage, long armor);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern long axiom_apply_player_damage_hp(long hp, long max_hp, long raw_damage);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Player axiom_apply_damage_to_player(Player player, long raw_damage);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern PlayerStats axiom_apply_gem_pickup_stats(PlayerStats stats, long exp_gain);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern Player axiom_apply_gem_pickup(Player player, long exp_gain);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool axiom_is_hp_depleted(long hp);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        [return: MarshalAs(UnmanagedType.I1)]
+        internal static extern bool axiom_is_game_over(Player player);
+
     }
 }

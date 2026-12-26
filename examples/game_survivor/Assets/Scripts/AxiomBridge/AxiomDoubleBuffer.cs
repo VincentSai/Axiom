@@ -110,6 +110,15 @@ namespace Axiom.Generated
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct PlayerStats
+    {
+        public long hp;
+        public long max_hp;
+        public long exp;
+        public long level;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct AxiomSnapshotBatch
     {
         public IntPtr Data;

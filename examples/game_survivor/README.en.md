@@ -9,7 +9,7 @@
 ## Why this showcase matters
 
 - **100% pure-functional gameplay core**: every state transition in `ax/survivor_core.ax` depends only on explicit inputs. Clocks, random sources, renderers, and Unity objects do not leak into the rules layer.
-- **SMT-backed formal contracts**: collision, HP clamping, damage reduction, movement, and level progression declare `requires` / `ensures` contracts. `axiom verify` checks them statically and reports counterexamples on failure.
+- **SMT-backed formal contracts**: the pure integer combat, HP clamping, damage reduction, and progression kernels declare `requires` / `ensures` contracts proved by `axiom verify --strict` (reporting counterexamples on failure), while `Float`-based movement and collision helpers remain uncontracted per the fail-closed boundary.
 - **Low GC pressure on the core hot path**: the Rust runtime preallocates fixed-capacity buffers for 64 entities and 16 visual events, while C# reuses double-buffered snapshot arrays instead of creating a new collection every tick. Unity prefab spawning, particles, and destruction remain normal presentation-layer allocations.
 - **A real cross-language boundary**: this is not a C# port disguised as interop. `axiom bridge --target unity` generates P/Invoke declarations, data layouts, double buffering, an asset registry, and a `MonoBehaviour` runner that calls `axiom_survivor.dll`.
 

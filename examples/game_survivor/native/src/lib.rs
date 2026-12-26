@@ -306,7 +306,7 @@ impl SurvivorRuntime {
             self.proj_meta[i].lifetime = stepped_proj.lifetime;
 
             // Check if expired using SMT-verified Axiom predicate
-            if !generated_core::is_projectile_alive(stepped_proj.clone()) {
+            if !generated_core::is_projectile_alive(stepped_proj) {
                 self.entities[i].active = 0;
                 self.push_event(VisualEventKind::Despawn, self.entities[i].id, 0, 0);
                 continue;

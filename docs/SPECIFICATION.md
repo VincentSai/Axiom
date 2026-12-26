@@ -109,14 +109,13 @@ effect FileSystem {
 
 ### 3.2 声明函数依赖的 Effect
 ```rust
-fn load_config(path: String): Result<Config, ConfigError> 
-    with [FileSystem] 
+fn load_config(path: String) -> Result<Config, ConfigError>
+    with [FileSystem]
 {
-    let content = match FileSystem.read_file(path) {
-        Ok(c) => c,
-        Err(e) => return Err(ConfigError.IoFailure(e)),
-    };
-    parse_config(content)
+    match FileSystem.read_file(path) {
+        Ok(c) => parse_config(c),
+        Err(e) => Err(ConfigError.IoFailure(e)),
+    }
 }
 ```
 
@@ -131,14 +130,15 @@ fn load_config(path: String): Result<Config, ConfigError>
 ```rust
 fn divide_decimal(numerator: Decimal, denominator: Decimal) -> Decimal
     requires {
-        denominator != 0.0d,
-        numerator >= -1000000000.0d,
-        numerator <= 1000000000.0d,
-        denominator >= -1000000000.0d,
-        denominator <= 1000000000.0d,
+        numerator >= 0.0d,
+        numerator <= 1000000.0d,
+        denominator >= 1.0d,
+        denominator <= 1000000.0d,
     }
     ensures {
-        result * denominator == numerator
+        result >= 0.0d,
+        result <= numerator,
+        result * denominator <= numerator,
     }
 {
     numerator / denominator

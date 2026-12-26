@@ -9,7 +9,7 @@
 ## 为什么这个示例值得关注
 
 - **100% 纯函数玩法核心**：`ax/survivor_core.ax` 的状态转移只依赖显式输入；时钟、随机数、渲染器和 Unity 对象都不会渗入规则层。
-- **SMT 形式化契约**：冲突检测、HP 钳制、减伤、移动和升级规则都声明了 `requires` / `ensures`，可用 `axiom verify` 静态检查并在失败时返回反例。
+- **SMT 形式化契约**：纯整数战斗、HP 钳制、减伤与升级内核声明了 `requires` / `ensures`，由 `axiom verify --strict` 形式化证明并在失败时返回反例；含 `Float` 的移动与碰撞辅助函数保持无契约（Fail-Closed 边界）。
 - **核心热路径低 GC 压力**：Rust 运行时预分配 64 个实体与 16 个视觉事件的固定容量缓冲区，C# 端复用双缓冲快照数组，避免每个 tick 在数据桥上创建新集合。Unity 预制体生成、粒子和销毁仍属于表现层常规分配。
 - **真实跨语言边界**：不是伪造的 C# 移植。`axiom bridge --target unity` 生成 P/Invoke、结构体布局、双缓冲、资源注册表和 `MonoBehaviour` Runner，实际调用 `axiom_survivor.dll`。
 
