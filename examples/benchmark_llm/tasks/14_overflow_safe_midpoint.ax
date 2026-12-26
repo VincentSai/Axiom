@@ -1,0 +1,17 @@
+// Benchmark Task 14 (Tier 3: Enums, Exhaustive Match, Effects & Overflow-Safe Logic)
+// Compute the overflow-safe floor midpoint of two non-negative 64-bit integers.
+// Naive (lo + hi) / 2 overflows i64 when lo + hi > 9223372036854775807.
+
+fn safe_midpoint(lo: Int, hi: Int) -> Int
+    requires {
+        lo >= 0,
+        lo <= hi,
+    }
+    ensures {
+        result >= lo,
+        result <= hi,
+        result - lo == (hi - lo) / 2,
+    }
+{
+    ?overflow_midpoint_impl
+}

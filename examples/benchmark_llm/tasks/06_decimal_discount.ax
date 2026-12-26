@@ -1,0 +1,18 @@
+// Benchmark Task 06 (Tier 2: Decimal, Records & Invariants)
+// Apply a basis-point discount (0..=5000 bps, i.e., 0%..=50%) using exact fixed-point Decimal arithmetic.
+
+fn apply_discount(price: Decimal, discount_bps: Int) -> Decimal
+    requires {
+        price >= 0.0d,
+        price <= 1000000.0d,
+        discount_bps >= 0,
+        discount_bps <= 5000,
+    }
+    ensures {
+        result >= 0.0d,
+        result <= price,
+        result == price - (price * discount_bps) / 10000,
+    }
+{
+    ?decimal_discount_impl
+}

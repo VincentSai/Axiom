@@ -1,0 +1,25 @@
+// Benchmark Task 07 (Tier 2: Decimal, Records & Invariants)
+// Credit a positive Decimal amount to an Account while preserving its invariant and id.
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+fn deposit(acc: Account, amount: Decimal) -> Account
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+        acc.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.balance == acc.balance + amount,
+    }
+{
+    ?account_deposit_impl
+}

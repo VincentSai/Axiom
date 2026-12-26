@@ -1,0 +1,18 @@
+// Benchmark Task 05 (Tier 1: Scalar & Branching)
+// Subtract delta from value, saturating at zero instead of going negative.
+
+fn saturating_sub_nonneg(value: Int, delta: Int) -> Int
+    requires {
+        value >= 0,
+        value <= 1000000000,
+        delta >= 0,
+        delta <= 1000000000,
+    }
+    ensures {
+        result >= 0,
+        (value >= delta) => (result == value - delta),
+        (value < delta) => (result == 0),
+    }
+{
+    ?saturating_sub_impl
+}

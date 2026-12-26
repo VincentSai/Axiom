@@ -1,0 +1,27 @@
+// Benchmark Task 12 (Tier 3: Enums, Exhaustive Match, Effects & Overflow-Safe Logic)
+// Compute the net Decimal refund for a payload-carrying Payment enum.
+
+type Payment =
+    | Cash(amount: Decimal)
+    | Card(amount: Decimal, fee: Decimal)
+    | Waived
+
+fn net_refund(payment: Payment) -> Decimal
+    requires {
+        match payment {
+            Payment.Cash(amount) => amount >= 0.0d && amount <= 1000000.0d,
+            Payment.Card(amount, fee) => amount >= 0.0d && amount <= 1000000.0d && fee >= 0.0d && fee <= amount,
+            Payment.Waived => true,
+        },
+    }
+    ensures {
+        result >= 0.0d,
+        match payment {
+            Payment.Cash(amount) => result == amount,
+            Payment.Card(amount, fee) => result == amount - fee,
+            Payment.Waived => result == 0.0d,
+        },
+    }
+{
+    ?enum_refund_impl
+}

@@ -1,0 +1,16 @@
+// Benchmark Task 01 (Tier 1: Scalar & Branching)
+// Implement the exact absolute value of a bounded signed 64-bit integer.
+
+fn abs_i64(x: Int) -> Int
+    requires {
+        x > -1000000000,
+        x < 1000000000,
+    }
+    ensures {
+        result >= 0,
+        (x < 0) => (result == -x),
+        (x >= 0) => (result == x),
+    }
+{
+    ?abs_i64_impl
+}

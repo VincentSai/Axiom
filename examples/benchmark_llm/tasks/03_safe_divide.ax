@@ -1,0 +1,19 @@
+// Benchmark Task 03 (Tier 1: Scalar & Branching)
+// Return numerator / denominator when denominator is non-zero, otherwise fallback.
+
+fn safe_divide(numerator: Int, denominator: Int, fallback: Int) -> Int
+    requires {
+        numerator > -1000000000,
+        numerator < 1000000000,
+        denominator > -1000000000,
+        denominator < 1000000000,
+        fallback > -1000000000,
+        fallback < 1000000000,
+    }
+    ensures {
+        (denominator == 0) => (result == fallback),
+        (denominator != 0) => (result == numerator / denominator),
+    }
+{
+    ?safe_divide_impl
+}

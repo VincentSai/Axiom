@@ -1,0 +1,39 @@
+// Benchmark Task 08 (Tier 2: Decimal, Records & Invariants)
+// Transfer amount from sender to receiver with a flat fee debited from sender, conserving total value.
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+type TransferResult = {
+    sender: Account,
+    receiver: Account,
+    fee: Decimal,
+}
+
+fn transfer_with_fee(sender: Account, receiver: Account, amount: Decimal, fee: Decimal) -> TransferResult
+    requires {
+        sender.id != receiver.id,
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+        fee >= 0.0d,
+        fee <= 1000.0d,
+        sender.balance >= amount + fee,
+        receiver.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        result.sender.id == sender.id,
+        result.receiver.id == receiver.id,
+        result.fee == fee,
+        result.sender.balance == sender.balance - amount - fee,
+        result.receiver.balance == receiver.balance + amount,
+        result.sender.balance + result.receiver.balance + result.fee == sender.balance + receiver.balance,
+    }
+{
+    ?account_transfer_fee_impl
+}

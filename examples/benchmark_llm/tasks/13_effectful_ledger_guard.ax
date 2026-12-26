@@ -1,0 +1,48 @@
+// Benchmark Task 13 (Tier 3: Enums, Exhaustive Match, Effects & Overflow-Safe Logic)
+// Implement the pure withdrawal policy guard isolated from the AuditLog effectful shell.
+
+effect AuditLog {
+    fn record(msg: String): ()
+}
+
+type GuardDecision =
+    | Approve
+    | RejectFrozen
+    | RejectLimit
+
+type LedgerAccount = {
+    balance: Decimal,
+    daily_limit: Decimal,
+    frozen: Bool,
+} invariant {
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+    daily_limit >= 0.0d,
+    daily_limit <= 1000000000.0d,
+}
+
+fn evaluate_withdrawal(acc: LedgerAccount, amount: Decimal) -> GuardDecision
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+    }
+    ensures {
+        acc.frozen => (result == GuardDecision.RejectFrozen),
+        (!acc.frozen && (amount > acc.balance || amount > acc.daily_limit)) => (result == GuardDecision.RejectLimit),
+        (!acc.frozen && amount <= acc.balance && amount <= acc.daily_limit) => (result == GuardDecision.Approve),
+    }
+{
+    ?ledger_guard_impl
+}
+
+fn audited_withdrawal(acc: LedgerAccount, amount: Decimal) -> GuardDecision
+    with [AuditLog]
+{
+    let decision = evaluate_withdrawal(acc, amount);
+    let _logged = match decision {
+        GuardDecision.Approve => AuditLog.record("withdrawal approved"),
+        GuardDecision.RejectFrozen => AuditLog.record("withdrawal rejected: account frozen"),
+        GuardDecision.RejectLimit => AuditLog.record("withdrawal rejected: balance or daily limit"),
+    };
+    decision
+}

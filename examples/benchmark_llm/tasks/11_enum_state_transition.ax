@@ -1,0 +1,33 @@
+// Benchmark Task 11 (Tier 3: Enums, Exhaustive Match, Effects & Overflow-Safe Logic)
+// Compute the next OrderStatus for a given OrderEvent; invalid transitions remain in the current state.
+
+type OrderStatus =
+    | Draft
+    | Submitted
+    | Paid
+    | Shipped
+    | Cancelled
+
+type OrderEvent =
+    | Submit
+    | Pay
+    | Ship
+    | Cancel
+
+fn next_status(status: OrderStatus, event: OrderEvent) -> OrderStatus
+    ensures {
+        (status == OrderStatus.Draft && event == OrderEvent.Submit) => (result == OrderStatus.Submitted),
+        (status == OrderStatus.Draft && event == OrderEvent.Cancel) => (result == OrderStatus.Cancelled),
+        (status == OrderStatus.Draft && event != OrderEvent.Submit && event != OrderEvent.Cancel) => (result == OrderStatus.Draft),
+        (status == OrderStatus.Submitted && event == OrderEvent.Pay) => (result == OrderStatus.Paid),
+        (status == OrderStatus.Submitted && event == OrderEvent.Cancel) => (result == OrderStatus.Cancelled),
+        (status == OrderStatus.Submitted && event != OrderEvent.Pay && event != OrderEvent.Cancel) => (result == OrderStatus.Submitted),
+        (status == OrderStatus.Paid && event == OrderEvent.Ship) => (result == OrderStatus.Shipped),
+        (status == OrderStatus.Paid && event == OrderEvent.Cancel) => (result == OrderStatus.Cancelled),
+        (status == OrderStatus.Paid && event != OrderEvent.Ship && event != OrderEvent.Cancel) => (result == OrderStatus.Paid),
+        (status == OrderStatus.Shipped) => (result == OrderStatus.Shipped),
+        (status == OrderStatus.Cancelled) => (result == OrderStatus.Cancelled),
+    }
+{
+    ?enum_transition_impl
+}

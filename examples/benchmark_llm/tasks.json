@@ -1,0 +1,142 @@
+{
+  "suite_name": "axiom-v1.3.0-llm-self-healing-benchmark",
+  "version": "1.0.0",
+  "description": "15 tiered typed-hole tasks for real LLM single-pass (pass@1) and SMT counterexample-guided self-healing (healed_pass@k) evaluation. No synthetic or mocked LLM scores are stored here.",
+  "tasks": [
+    {
+      "id": "01_abs_i64",
+      "tier": 1,
+      "category": "scalar_branching",
+      "file": "tasks/01_abs_i64.ax",
+      "hole_id": "abs_i64_impl",
+      "description": "Exact absolute value of a bounded signed 64-bit integer.",
+      "reference_expr": "if x < 0 { -x } else { x }"
+    },
+    {
+      "id": "02_clamp_range",
+      "tier": 1,
+      "category": "scalar_branching",
+      "file": "tasks/02_clamp_range.ax",
+      "hole_id": "clamp_range_impl",
+      "description": "Clamp x into the closed interval [lo, hi].",
+      "reference_expr": "if x < lo { lo } else if x > hi { hi } else { x }"
+    },
+    {
+      "id": "03_safe_divide",
+      "tier": 1,
+      "category": "scalar_branching",
+      "file": "tasks/03_safe_divide.ax",
+      "hole_id": "safe_divide_impl",
+      "description": "Return numerator / denominator when denominator is non-zero, otherwise fallback.",
+      "reference_expr": "if denominator == 0 { fallback } else { numerator / denominator }"
+    },
+    {
+      "id": "04_max3",
+      "tier": 1,
+      "category": "scalar_branching",
+      "file": "tasks/04_max3.ax",
+      "hole_id": "max3_impl",
+      "description": "Return the maximum of three signed 64-bit integers.",
+      "reference_expr": "if a >= b && a >= c { a } else if b >= c { b } else { c }"
+    },
+    {
+      "id": "05_saturating_sub_nonneg",
+      "tier": 1,
+      "category": "scalar_branching",
+      "file": "tasks/05_saturating_sub_nonneg.ax",
+      "hole_id": "saturating_sub_impl",
+      "description": "Subtract delta from value, saturating at zero instead of going negative.",
+      "reference_expr": "if value >= delta { value - delta } else { 0 }"
+    },
+    {
+      "id": "06_decimal_discount",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "file": "tasks/06_decimal_discount.ax",
+      "hole_id": "decimal_discount_impl",
+      "description": "Apply a basis-point discount (0..=5000 bps) using exact fixed-point Decimal arithmetic.",
+      "reference_expr": "price - (price * discount_bps) / 10000"
+    },
+    {
+      "id": "07_account_deposit",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "file": "tasks/07_account_deposit.ax",
+      "hole_id": "account_deposit_impl",
+      "description": "Credit a positive Decimal amount to an Account while preserving its invariant and id.",
+      "reference_expr": "Account { id: acc.id, balance: acc.balance + amount }"
+    },
+    {
+      "id": "08_account_transfer_fee",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "file": "tasks/08_account_transfer_fee.ax",
+      "hole_id": "account_transfer_fee_impl",
+      "description": "Transfer amount from sender to receiver with a flat fee debited from sender, conserving total value.",
+      "reference_expr": "TransferResult { sender: Account { id: sender.id, balance: sender.balance - amount - fee }, receiver: Account { id: receiver.id, balance: receiver.balance + amount }, fee: fee }"
+    },
+    {
+      "id": "09_nested_order_invariant",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "file": "tasks/09_nested_order_invariant.ax",
+      "hole_id": "nested_order_impl",
+      "description": "Waive shipping on an Order when its nested LineItem subtotal meets or exceeds threshold.",
+      "reference_expr": "if order.item.unit_price * order.item.qty >= threshold { Order { id: order.id, item: order.item, shipping: 0.0d } } else { order }"
+    },
+    {
+      "id": "10_ghost_spec_balance",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "file": "tasks/10_ghost_spec_balance.ax",
+      "hole_id": "ghost_rebalance_impl",
+      "description": "Move amount from liquid to staked balance while conserving ghost vault_total.",
+      "reference_expr": "Vault { id: v.id, liquid: v.liquid - amount, staked: v.staked + amount }"
+    },
+    {
+      "id": "11_enum_state_transition",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "file": "tasks/11_enum_state_transition.ax",
+      "hole_id": "enum_transition_impl",
+      "description": "Compute the next OrderStatus for a given OrderEvent; invalid transitions stay in the current state.",
+      "reference_expr": "match status { OrderStatus.Draft => match event { OrderEvent.Submit => OrderStatus.Submitted, OrderEvent.Cancel => OrderStatus.Cancelled, OrderEvent.Pay => OrderStatus.Draft, OrderEvent.Ship => OrderStatus.Draft }, OrderStatus.Submitted => match event { OrderEvent.Pay => OrderStatus.Paid, OrderEvent.Cancel => OrderStatus.Cancelled, OrderEvent.Submit => OrderStatus.Submitted, OrderEvent.Ship => OrderStatus.Submitted }, OrderStatus.Paid => match event { OrderEvent.Ship => OrderStatus.Shipped, OrderEvent.Cancel => OrderStatus.Cancelled, OrderEvent.Submit => OrderStatus.Paid, OrderEvent.Pay => OrderStatus.Paid }, OrderStatus.Shipped => OrderStatus.Shipped, OrderStatus.Cancelled => OrderStatus.Cancelled }"
+    },
+    {
+      "id": "12_enum_payload_refund",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "file": "tasks/12_enum_payload_refund.ax",
+      "hole_id": "enum_refund_impl",
+      "description": "Compute the net Decimal refund for a payload-carrying Payment enum.",
+      "reference_expr": "match payment { Payment.Cash(amount) => amount, Payment.Card(amount, fee) => amount - fee, Payment.Waived => 0.0d }"
+    },
+    {
+      "id": "13_effectful_ledger_guard",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "file": "tasks/13_effectful_ledger_guard.ax",
+      "hole_id": "ledger_guard_impl",
+      "description": "Implement the pure withdrawal policy guard isolated from the AuditLog effectful shell.",
+      "reference_expr": "if acc.frozen { GuardDecision.RejectFrozen } else if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve }"
+    },
+    {
+      "id": "14_overflow_safe_midpoint",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "file": "tasks/14_overflow_safe_midpoint.ax",
+      "hole_id": "overflow_midpoint_impl",
+      "description": "Compute the overflow-safe floor midpoint of two non-negative 64-bit integers.",
+      "reference_expr": "lo + (hi - lo) / 2"
+    },
+    {
+      "id": "15_piecewise_tax_bracket",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "file": "tasks/15_piecewise_tax_bracket.ax",
+      "hole_id": "tax_bracket_impl",
+      "description": "Compute progressive 3-bracket tax using exact fixed-point Decimal arithmetic.",
+      "reference_expr": "if income <= 10000.0d { 0.0d } else if income <= 50000.0d { (income - 10000.0d) / 10 } else { 4000.0d + (income - 50000.0d) / 5 }"
+    }
+  ]
+}

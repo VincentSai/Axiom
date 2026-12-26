@@ -1,0 +1,37 @@
+// Benchmark Task 09 (Tier 2: Decimal, Records & Invariants)
+// Waive shipping on an Order when its line-item subtotal meets or exceeds threshold.
+
+type LineItem = {
+    qty: Int,
+    unit_price: Decimal,
+} invariant {
+    qty > 0,
+    qty <= 1000,
+    unit_price > 0.0d,
+    unit_price <= 100000.0d,
+}
+
+type Order = {
+    id: Int,
+    item: LineItem,
+    shipping: Decimal,
+} invariant {
+    id > 0,
+    shipping >= 0.0d,
+    shipping <= 10000.0d,
+}
+
+fn apply_free_shipping(order: Order, threshold: Decimal) -> Order
+    requires {
+        threshold > 0.0d,
+        threshold <= 100000000.0d,
+    }
+    ensures {
+        result.id == order.id,
+        result.item == order.item,
+        (order.item.unit_price * order.item.qty >= threshold) => (result.shipping == 0.0d),
+        (order.item.unit_price * order.item.qty < threshold) => (result.shipping == order.shipping),
+    }
+{
+    ?nested_order_impl
+}

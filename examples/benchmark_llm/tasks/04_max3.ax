@@ -1,0 +1,13 @@
+// Benchmark Task 04 (Tier 1: Scalar & Branching)
+// Return the maximum of three integers.
+
+fn max3(a: Int, b: Int, c: Int) -> Int
+    ensures {
+        result >= a,
+        result >= b,
+        result >= c,
+        result == a || result == b || result == c,
+    }
+{
+    ?max3_impl
+}

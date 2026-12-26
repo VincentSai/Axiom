@@ -1,0 +1,18 @@
+// Benchmark Task 15 (Tier 3: Enums, Exhaustive Match, Effects & Overflow-Safe Logic)
+// Compute progressive 3-bracket tax using exact fixed-point Decimal arithmetic:
+//   0% on [0, 10000], 10% on (10000, 50000], 20% above 50000.
+
+fn compute_tax(income: Decimal) -> Decimal
+    requires {
+        income >= 0.0d,
+        income <= 1000000.0d,
+    }
+    ensures {
+        result >= 0.0d,
+        (income <= 10000.0d) => (result == 0.0d),
+        (income > 10000.0d && income <= 50000.0d) => (result == (income - 10000.0d) / 10),
+        (income > 50000.0d) => (result == 4000.0d + (income - 50000.0d) / 5),
+    }
+{
+    ?tax_bracket_impl
+}
