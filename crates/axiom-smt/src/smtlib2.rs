@@ -3774,11 +3774,23 @@ pub fn generate_requires_well_formedness_smtlib2(
     let mut wf_obligations = Vec::new();
     let mut prior_paths = Vec::new();
 
-    for req in param_invariants
-        .iter()
-        .map(|(_, inv)| inv)
-        .chain(func.requires.iter())
-    {
+    for (_, inv) in &param_invariants {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
+        let mut req_subs = HashMap::new();
+        collect_safety_obligations_recursive(
+            &inlined_inv,
+            &var_types,
+            &mut req_subs,
+            &prior_paths,
+            &mut wf_obligations,
+            &ctx,
+            0,
+        )?;
+        if let Ok(req_smt) = expr_to_smt(&inlined_inv, &var_types, &ctx) {
+            prior_paths.push(req_smt);
+        }
+    }
+    for req in &func.requires {
         let mut req_subs = HashMap::new();
         collect_safety_obligations_recursive(
             req,

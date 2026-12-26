@@ -1581,61 +1581,120 @@ pub fn ast_contains_any_hole(module: &Module) -> bool {
         .any(|f| ast_contains_any_hole_in_expr(&f.body))
 }
 
+fn collect_type_symbols(ty: &axiom_ast::Type, out: &mut Vec<String>) {
+    if let axiom_ast::Type::Custom(name) = ty {
+        out.push(name.clone());
+        let mut current = String::new();
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                current.push(ch);
+            } else if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+}
+
+fn collect_expr_symbols(expr: &Expr, out: &mut Vec<String>) {
+    axiom_ast::visit_expr(expr, &mut |e| match e {
+        Expr::Ident(name) => out.push(name.clone()),
+        Expr::RecordInit {
+            ty_name: Some(name),
+            ..
+        } => out.push(name.clone()),
+        _ => {}
+    });
+}
+
 fn extract_function_dependencies(func: &axiom_ast::FunctionDecl, module: &Module) -> Vec<NodeHash> {
     let mut deps = Vec::new();
-    let mut symbols = HashSet::new();
+    let mut pending = Vec::new();
+    let mut visited_symbols = HashSet::new();
+    let mut visited_types = HashSet::new();
+    let mut visited_funcs = HashSet::new();
+    let mut visited_effects = HashSet::new();
 
     for param in &func.params {
-        if let axiom_ast::Type::Custom(ref name) = param.ty {
-            symbols.insert(name.clone());
-        }
+        collect_type_symbols(&param.ty, &mut pending);
     }
-    if let axiom_ast::Type::Custom(ref name) = func.return_type {
-        symbols.insert(name.clone());
-    }
-
-    let collect_expr_symbols = |expr: &Expr, syms: &mut HashSet<String>| {
-        axiom_ast::visit_expr(expr, &mut |e| match e {
-            Expr::Ident(name) => {
-                syms.insert(name.clone());
-            }
-            Expr::RecordInit {
-                ty_name: Some(name),
-                ..
-            } => {
-                syms.insert(name.clone());
-            }
-            _ => {}
-        });
-    };
-
+    collect_type_symbols(&func.return_type, &mut pending);
     for req in &func.requires {
-        collect_expr_symbols(req, &mut symbols);
+        collect_expr_symbols(req, &mut pending);
     }
     for ens in &func.ensures {
-        collect_expr_symbols(ens, &mut symbols);
+        collect_expr_symbols(ens, &mut pending);
     }
-    collect_expr_symbols(&func.body, &mut symbols);
-
-    for ty in &module.types {
-        let ty_name = match ty {
-            axiom_ast::TypeDef::Record { name, .. } => name,
-            axiom_ast::TypeDef::Enum { name, .. } => name,
-        };
-        if symbols.contains(ty_name) {
-            deps.push(axiom_db::compute_type_hash(ty));
-        }
-    }
-
-    for other_func in &module.functions {
-        if other_func.name != func.name && symbols.contains(&other_func.name) {
-            deps.push(compute_function_hash(other_func));
-        }
-    }
-
+    collect_expr_symbols(&func.body, &mut pending);
     for effect_name in &func.effects {
-        if let Some(eff) = module.effects.iter().find(|e| &e.name == effect_name) {
-            deps.push(axiom_db::compute_effect_hash(eff));
+        if visited_effects.insert(effect_name.clone()) {
+            if let Some(eff) = module.effects.iter().find(|e| &e.name == effect_name) {
+                deps.push(axiom_db::compute_effect_hash(eff));
+            }
+        }
+    }
+
+    while let Some(sym) = pending.pop() {
+        if !visited_symbols.insert(sym.clone()) {
+            continue;
+        }
+
+        if let Some(ty) = module.types.iter().find(|t| match t {
+            axiom_ast::TypeDef::Record { name, .. } => name == &sym,
+            axiom_ast::TypeDef::Enum { name, .. } => name == &sym,
+        }) {
+            if visited_types.insert(sym.clone()) {
+                deps.push(axiom_db::compute_type_hash(ty));
+                match ty {
+                    axiom_ast::TypeDef::Record {
+                        fields, invariants, ..
+                    } => {
+                        for field in fields {
+                            collect_type_symbols(&field.ty, &mut pending);
+                        }
+                        for inv in invariants {
+                            collect_expr_symbols(inv, &mut pending);
+                        }
+                    }
+                    axiom_ast::TypeDef::Enum { variants, .. } => {
+                        for variant in variants {
+                            for field in &variant.fields {
+                                collect_type_symbols(&field.ty, &mut pending);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if sym != func.name {
+            if let Some(other_func) = module.functions.iter().find(|f| f.name == sym) {
+                if visited_funcs.insert(sym.clone()) {
+                    deps.push(compute_function_hash(other_func));
+                    for param in &other_func.params {
+                        collect_type_symbols(&param.ty, &mut pending);
+                    }
+                    collect_type_symbols(&other_func.return_type, &mut pending);
+                    for req in &other_func.requires {
+                        collect_expr_symbols(req, &mut pending);
+                    }
+                    for ens in &other_func.ensures {
+                        collect_expr_symbols(ens, &mut pending);
+                    }
+                    collect_expr_symbols(&other_func.body, &mut pending);
+                    for effect_name in &other_func.effects {
+                        if visited_effects.insert(effect_name.clone()) {
+                            if let Some(eff) =
+                                module.effects.iter().find(|e| &e.name == effect_name)
+                            {
+                                deps.push(axiom_db::compute_effect_hash(eff));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1800,5 +1859,71 @@ impl VerifiedWorkspace {
     /// Current root module hash in CAS.
     pub fn current_root(&self) -> Option<NodeHash> {
         self.inner.current_root()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_dependency_hashes_track_nested_invariants_and_transitive_ghost_helpers() {
+        let base_source = r#"
+            ghost fn leaf_helper(v: Int) -> Bool {
+                v >= 0
+            }
+
+            ghost fn mid_helper(v: Int) -> Bool {
+                leaf_helper(v)
+            }
+
+            type Inner = {
+                x: Int,
+            } invariant {
+                mid_helper(x),
+            }
+
+            type Outer = {
+                inner: Inner,
+            }
+
+            fn use_outer(o: Outer) -> Int
+                ensures { result >= 0 }
+            {
+                ?body
+            }
+        "#;
+
+        let changed_invariant_source =
+            base_source.replace("mid_helper(x),", "mid_helper(x), x < 100,");
+        let changed_ghost_source = base_source.replace("v >= 0", "v >= 1");
+
+        let base_pool = AgentTaskPool::from_source(base_source).expect("base parses");
+        let inv_pool = AgentTaskPool::from_source(&changed_invariant_source)
+            .expect("changed invariant parses");
+        let ghost_pool =
+            AgentTaskPool::from_source(&changed_ghost_source).expect("changed ghost parses");
+
+        let base_deps = &base_pool
+            .envelope_for_hole("body")
+            .expect("base envelope")
+            .dependency_hashes;
+        let inv_deps = &inv_pool
+            .envelope_for_hole("body")
+            .expect("inv envelope")
+            .dependency_hashes;
+        let ghost_deps = &ghost_pool
+            .envelope_for_hole("body")
+            .expect("ghost envelope")
+            .dependency_hashes;
+
+        assert_ne!(
+            base_deps, inv_deps,
+            "changing a nested record invariant must change dependency_hashes"
+        );
+        assert_ne!(
+            base_deps, ghost_deps,
+            "changing a transitive ghost helper must change dependency_hashes"
+        );
     }
 }

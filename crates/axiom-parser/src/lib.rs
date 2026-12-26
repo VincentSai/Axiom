@@ -84,27 +84,34 @@ impl std::error::Error for ParseError {}
 pub fn parse_file_with_imports(source: &str) -> Result<ParsedFile, ParseError> {
     let mut parser = Parser::new(source);
     parser.skip_whitespace();
+    parser.check_unterminated_comment()?;
     let mut imports = Vec::new();
     let mut types = Vec::new();
     let mut functions = Vec::new();
     let mut effects = Vec::new();
     while !parser.is_at_end() {
-        if parser.starts_word("import") {
-            imports.push(parser.parse_import()?);
+        let step_res = if parser.starts_word("import") {
+            parser.parse_import().map(|v| imports.push(v))
         } else if parser.starts_word("type") {
-            types.push(parser.parse_type_definition()?);
+            parser.parse_type_definition().map(|v| types.push(v))
         } else if parser.starts_word("effect") {
-            effects.push(parser.parse_effect()?);
+            parser.parse_effect().map(|v| effects.push(v))
         } else if parser.starts_word("ghost") {
-            functions.push(parser.parse_ghost_function()?);
+            parser.parse_ghost_function().map(|v| functions.push(v))
         } else if parser.starts_word("fn") {
-            functions.push(parser.parse_function(false)?);
+            parser.parse_function(false).map(|v| functions.push(v))
         } else {
-            return Err(parser
-                .error("expected `import`, `type`, `effect`, `fn`, or `ghost fn` declaration"));
+            Err(parser
+                .error("expected `import`, `type`, `effect`, `fn`, or `ghost fn` declaration"))
+        };
+        if let Err(err) = step_res {
+            parser.check_unterminated_comment()?;
+            return Err(err);
         }
         parser.skip_whitespace();
+        parser.check_unterminated_comment()?;
     }
+    parser.check_unterminated_comment()?;
     Ok(ParsedFile {
         imports,
         module: Module {
@@ -313,14 +320,17 @@ fn load_parsed_module_recursive(
 pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
     let mut parser = Parser::new(source);
     parser.skip_whitespace();
+    parser.check_unterminated_comment()?;
 
     let start_offset = parser.offset;
     if let Ok(expr) = parser.parse_expression() {
         parser.skip_whitespace();
+        parser.check_unterminated_comment()?;
         if parser.is_at_end() {
             return Ok(expr);
         }
     }
+    parser.check_unterminated_comment()?;
 
     parser.offset = start_offset;
     if parser.peek_char() == Some('{') {
@@ -328,28 +338,35 @@ pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
         if let Ok(body) = parser.parse_block_contents() {
             if parser.consume_char('}') {
                 parser.skip_whitespace();
+                parser.check_unterminated_comment()?;
                 if parser.is_at_end() {
                     return Ok(body);
                 }
             }
         }
+        parser.check_unterminated_comment()?;
     }
 
     parser.offset = start_offset;
     if let Ok(block) = parser.parse_block_contents() {
         parser.skip_whitespace();
+        parser.check_unterminated_comment()?;
         if parser.is_at_end() {
             return Ok(block);
         }
     }
+    parser.check_unterminated_comment()?;
 
     let trimmed = source.trim();
     if trimmed.starts_with("if ") || trimmed.starts_with("match ") {
         Ok(Expr::Raw(trimmed.to_owned()))
     } else {
         parser.offset = start_offset;
-        let expr = parser.parse_expression()?;
+        let expr = parser
+            .parse_expression()
+            .map_err(|err| parser.check_unterminated_comment().err().unwrap_or(err))?;
         parser.skip_whitespace();
+        parser.check_unterminated_comment()?;
         if !parser.is_at_end() {
             return Err(parser.error("expected end of input"));
         }
@@ -361,6 +378,7 @@ struct Parser<'a> {
     source: &'a str,
     offset: usize,
     allow_record_init: bool,
+    unterminated_block_comment: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -458,6 +476,7 @@ impl<'a> Parser<'a> {
             source,
             offset: 0,
             allow_record_init: true,
+            unterminated_block_comment: None,
         }
     }
 
@@ -560,12 +579,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.source[self.offset..].starts_with("/*") {
+                let comment_start = self.offset;
                 self.offset += 2;
                 while !self.is_at_end() && !self.source[self.offset..].starts_with("*/") {
                     self.bump_char();
                 }
                 if self.is_at_end() {
-                    return Err(self.error("unterminated block comment"));
+                    return Err(self.error_at(comment_start, "unterminated block comment `/*`"));
                 }
                 self.offset += 2;
                 continue;
@@ -1052,6 +1072,15 @@ impl<'a> Parser<'a> {
             let expr = self.parse_string()?;
             return self.parse_literal_pattern_from_expr(expr);
         }
+        if self.peek_char() == Some('-')
+            && self.source[self.offset + 1..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+        {
+            let expr = self.parse_number_with_sign(true)?;
+            return self.parse_literal_pattern_from_expr(expr);
+        }
         if matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
             let expr = self.parse_number()?;
             return self.parse_literal_pattern_from_expr(expr);
@@ -1141,8 +1170,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_number(&mut self) -> Result<Expr, ParseError> {
+        self.parse_number_with_sign(false)
+    }
+
+    fn parse_number_with_sign(&mut self, allow_negative: bool) -> Result<Expr, ParseError> {
         self.skip_whitespace();
         let start = self.offset;
+        if allow_negative && self.peek_char() == Some('-') {
+            self.bump_char();
+        }
         while matches!(self.peek_char(), Some(ch) if ch.is_ascii_digit()) {
             self.bump_char();
         }
@@ -1157,8 +1193,7 @@ impl<'a> Parser<'a> {
         let is_decimal_suffix = matches!(self.peek_char(), Some('d' | 'D' | 'm' | 'M'));
         if is_decimal_suffix {
             self.bump_char();
-            let micros = parse_decimal_str_to_micros(num_text)
-                .map_err(|_| self.error(format!("invalid decimal `{num_text}`")))?;
+            let micros = parse_decimal_str_to_micros(num_text).map_err(|msg| self.error(msg))?;
             return Ok(Expr::Literal(Literal::Decimal(micros)));
         }
 
@@ -1305,11 +1340,14 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.source[self.offset..].starts_with("/*") {
+                let comment_start = self.offset;
                 self.offset += 2;
                 while !self.is_at_end() && !self.source[self.offset..].starts_with("*/") {
                     self.bump_char();
                 }
-                if !self.is_at_end() {
+                if self.is_at_end() {
+                    self.unterminated_block_comment.get_or_insert(comment_start);
+                } else {
                     self.offset += 2;
                 }
                 continue;
@@ -1332,8 +1370,8 @@ impl<'a> Parser<'a> {
         self.offset == self.source.len()
     }
 
-    fn error(&self, message: impl Into<String>) -> ParseError {
-        let before = &self.source[..self.offset];
+    fn error_at(&self, offset: usize, message: impl Into<String>) -> ParseError {
+        let before = &self.source[..offset];
         let line = before.chars().filter(|ch| *ch == '\n').count() + 1;
         let column = before
             .rsplit_once('\n')
@@ -1346,29 +1384,129 @@ impl<'a> Parser<'a> {
             message: message.into(),
         }
     }
+
+    fn error(&self, message: impl Into<String>) -> ParseError {
+        self.error_at(self.offset, message)
+    }
+
+    fn check_unterminated_comment(&self) -> Result<(), ParseError> {
+        if let Some(comment_start) = self.unterminated_block_comment {
+            return Err(self.error_at(comment_start, "unterminated block comment `/*`"));
+        }
+        Ok(())
+    }
 }
 
-fn parse_decimal_str_to_micros(s: &str) -> Result<i64, ()> {
+fn parse_decimal_str_to_micros(s: &str) -> Result<i64, String> {
     let mut parts = s.split('.');
     let whole_str = parts.next().unwrap_or("0");
     let frac_str = parts.next().unwrap_or("");
-    let whole: i64 = whole_str.parse().map_err(|_| ())?;
-    let mut frac_padded = String::from(frac_str);
-    if frac_padded.len() > 6 {
-        frac_padded.truncate(6);
-    } else {
-        while frac_padded.len() < 6 {
-            frac_padded.push('0');
-        }
+    if parts.next().is_some() {
+        return Err(format!("invalid decimal `{s}`: multiple decimal points"));
+    }
+    if frac_str.len() > 6 {
+        return Err(format!(
+            "decimal literal `{s}` exceeds 6 fractional digits (micro-scale precision limit)"
+        ));
+    }
+    let is_negative = whole_str.starts_with('-');
+    let whole: i64 = whole_str
+        .parse()
+        .map_err(|_| format!("invalid decimal `{s}`"))?;
+    let mut frac_padded = String::with_capacity(6);
+    frac_padded.push_str(frac_str);
+    while frac_padded.len() < 6 {
+        frac_padded.push('0');
     }
     let frac: i64 = if frac_padded.is_empty() {
         0
     } else {
-        frac_padded.parse().map_err(|_| ())?
+        frac_padded
+            .parse()
+            .map_err(|_| format!("invalid decimal `{s}`"))?
     };
-    if whole < 0 {
-        Ok(whole * 1_000_000 - frac)
+    let scaled_whole = whole
+        .checked_mul(1_000_000)
+        .ok_or_else(|| format!("decimal literal `{s}` overflows 64-bit micro-scale integer"))?;
+    if is_negative {
+        scaled_whole
+            .checked_sub(frac)
+            .ok_or_else(|| format!("decimal literal `{s}` overflows 64-bit micro-scale integer"))
     } else {
-        Ok(whole * 1_000_000 + frac)
+        scaled_whole
+            .checked_add(frac)
+            .ok_or_else(|| format!("decimal literal `{s}` overflows 64-bit micro-scale integer"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_literal_rejects_overflow_and_extra_precision() {
+        let overflow_err = parse_expr("9223372036855.0d")
+            .expect_err("overflowing decimal literal should fail to parse");
+        assert!(
+            overflow_err.message.contains("overflow"),
+            "unexpected error: {overflow_err}"
+        );
+
+        let precision_err =
+            parse_expr("0.0000009d").expect_err("7-digit fractional decimal should fail");
+        assert_eq!(
+            precision_err.message,
+            "decimal literal `0.0000009` exceeds 6 fractional digits (micro-scale precision limit)"
+        );
+
+        let exact = parse_expr("0.000001d").expect("6-digit fractional decimal should parse");
+        assert_eq!(exact, Expr::Literal(Literal::Decimal(1)));
+
+        assert!(parse_decimal_str_to_micros("1.2.3").is_err());
+        assert_eq!(parse_decimal_str_to_micros("-0.5"), Ok(-500_000));
+        assert_eq!(
+            parse_decimal_str_to_micros("-9223372036854.775808"),
+            Ok(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn unterminated_block_comment_between_functions_errors() {
+        let source = "fn a() -> Int { 1 }\n/* unterminated\nfn b() -> Int { 2 }\n";
+        let err = parse_module(source).expect_err("unterminated block comment should error");
+        assert_eq!(err.message, "unterminated block comment `/*`");
+        assert_eq!(err.line, 2);
+        assert_eq!(err.column, 1);
+
+        let expr_err =
+            parse_expr("1 + /* unterminated").expect_err("unterminated comment in expr errors");
+        assert_eq!(expr_err.message, "unterminated block comment `/*`");
+    }
+
+    #[test]
+    fn match_pattern_supports_negative_numeric_literals() {
+        let expr = parse_expr("match x { -1 => 10, _ => 0 }")
+            .expect("negative integer match pattern should parse");
+        match expr {
+            Expr::Match { arms, .. } => {
+                assert_eq!(arms[0].pattern, Pattern::Literal(Literal::Int(-1)));
+            }
+            other => panic!("expected Match expr, got {other:?}"),
+        }
+
+        let extra =
+            parse_expr("match x { -9223372036854775808 => 1, -1.5d => 2, -1.5 => 3, _ => 0 }")
+                .expect("negative min/decimal/float match patterns should parse");
+        match extra {
+            Expr::Match { arms, .. } => {
+                assert_eq!(arms[0].pattern, Pattern::Literal(Literal::Int(i64::MIN)));
+                assert_eq!(
+                    arms[1].pattern,
+                    Pattern::Literal(Literal::Decimal(-1_500_000))
+                );
+                assert_eq!(arms[2].pattern, Pattern::Literal(Literal::Float(-1.5)));
+            }
+            other => panic!("expected Match expr, got {other:?}"),
+        }
     }
 }

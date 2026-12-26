@@ -795,3 +795,88 @@ fn local_record_init_and_update_check_invariant_div_by_zero() {
         }
     }
 }
+
+#[test]
+fn param_record_invariant_with_ghost_predicate_verifies() {
+    let source = r#"
+        ghost fn is_valid(a: Account) -> Bool {
+            a.balance >= 0.0d
+        }
+
+        type Account = {
+            balance: Decimal,
+        } invariant {
+            is_valid(self),
+        }
+
+        fn read_balance(acc: Account) -> Decimal
+            ensures { result >= 0.0d }
+        {
+            acc.balance
+        }
+
+        fn faulty_balance(acc: Account) -> Decimal
+            ensures { result >= 0.0d }
+        {
+            acc.balance - 1.0d
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let valid_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "read_balance")
+        .unwrap();
+    let faulty_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "faulty_balance")
+        .unwrap();
+
+    if find_z3_executable().is_some() {
+        let (valid_res, valid_obs) = verify_function_with_obligations(valid_fn, &module);
+        assert!(
+            matches!(valid_res, SmtResult::Proved { .. }),
+            "expected read_balance to be Proved, got: {valid_res:?} (obs: {valid_obs:?})"
+        );
+        assert!(
+            valid_obs
+                .iter()
+                .all(|ob| ob.outcome == ObligationOutcome::Proved),
+            "expected all obligations for read_balance to be Proved: {valid_obs:?}"
+        );
+
+        let (faulty_res, _) = verify_function_with_obligations(faulty_fn, &module);
+        assert!(
+            matches!(faulty_res, SmtResult::CounterExample(_)),
+            "expected faulty_balance to return CounterExample, got: {faulty_res:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_int_match_pattern_verifies_under_z3() {
+    let source = r#"
+        fn classify(x: Int) -> Int
+            ensures {
+                (x == -1) => result == 1,
+                (x != -1) => result == 0,
+            }
+        {
+            match x {
+                -1 => 1,
+                _ => 0,
+            }
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    if find_z3_executable().is_some() {
+        assert!(
+            matches!(res, SmtResult::Proved { .. }),
+            "expected classify to be Proved under Z3, got: {res:?} (obs: {obs:?})"
+        );
+    }
+}

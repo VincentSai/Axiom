@@ -54,8 +54,19 @@ impl FromStr for NodeHash {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let valid_prefix = [
-            "#type_", "#fn_", "#effect_", "#mod_", "#env_", "#cand_", "#rcpt_", "#commit_",
-            "#obl_", "#vprof_", "#null_",
+            "#type_",
+            "#fn_",
+            "#contract_",
+            "#effect_",
+            "#mod_",
+            "#expr_",
+            "#env_",
+            "#cand_",
+            "#rcpt_",
+            "#commit_",
+            "#obl_",
+            "#vprof_",
+            "#null_",
         ]
         .iter()
         .find(|prefix| value.starts_with(**prefix));
@@ -2981,5 +2992,30 @@ mod tests {
             ev.solver_sha256(),
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
+    }
+
+    #[test]
+    fn node_hash_round_trips_contract_and_expr_prefixes() {
+        let func = FunctionDecl {
+            name: "f".into(),
+            params: vec![],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(axiom_ast::Literal::Int(42)),
+            is_ghost: false,
+        };
+        let contract_hash = compute_contract_hash(&func);
+        assert!(contract_hash.as_str().starts_with("#contract_"));
+        let parsed_contract = NodeHash::from_str(contract_hash.as_str())
+            .expect("contract hash should round-trip via FromStr");
+        assert_eq!(parsed_contract, contract_hash);
+
+        let expr_hash = compute_expr_hash(&func.body);
+        assert!(expr_hash.as_str().starts_with("#expr_"));
+        let parsed_expr = NodeHash::from_str(expr_hash.as_str())
+            .expect("expr hash should round-trip via FromStr");
+        assert_eq!(parsed_expr, expr_hash);
     }
 }

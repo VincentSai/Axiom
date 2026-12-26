@@ -11,7 +11,7 @@ use axiom_ast::Module;
 use serde::{Deserialize, Serialize};
 
 use crate::smtlib2::is_uncontracted_ghost_helper;
-use crate::{verify_function_with_obligations, ObligationOutcome, ObligationReport, SmtResult};
+use crate::{verify_module_with_obligations, ObligationOutcome, ObligationReport, SmtResult};
 
 /// 级联验证报告
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +90,8 @@ pub fn verify_dependent_closure(
 
     let trigger_sym = changed_symbols.first().copied().unwrap_or("unknown");
 
+    let mut ready_funcs = Vec::new();
+
     for func in &module.functions {
         let has_return_invariant = !module
             .expand_record_invariants_for_var("result", &func.return_type)
@@ -113,41 +115,45 @@ pub fn verify_dependent_closure(
                 continue;
             }
 
-            let (result, obligations) = verify_function_with_obligations(func, module);
-            if !result.is_proved() {
-                let reason = match &result {
-                    SmtResult::CounterExample(ce) => {
-                        format!("SMT counterexample found: {ce:?}")
-                    }
-                    SmtResult::VacuousContract { reason } => {
-                        format!("vacuous contract: {reason}")
-                    }
-                    SmtResult::Unknown(r) => format!("solver unknown: {r}"),
-                    SmtResult::Skipped(r) => format!("verification skipped: {r}"),
-                    SmtResult::Sampled { points_checked } => {
-                        format!("sampled {points_checked} points but not strictly proved")
-                    }
-                    SmtResult::Proved { .. } => unreachable!(),
-                };
-                let failed_obligations = obligations
-                    .into_iter()
-                    .filter(|o| {
-                        matches!(
-                            o.outcome,
-                            ObligationOutcome::Failed { .. } | ObligationOutcome::Unknown(_)
-                        )
-                    })
-                    .collect();
-
-                report.failures.push(CascadeFailure {
-                    function_name: func.name.clone(),
-                    trigger_symbol: trigger_sym.to_string(),
-                    reason,
-                    failed_obligations,
-                });
-            }
-            report.results.insert(func.name.clone(), result);
+            ready_funcs.push(func);
         }
+    }
+
+    let batch_results = verify_module_with_obligations(module, &ready_funcs, false, 0);
+    for (func_name, result, obligations, _falsification) in batch_results {
+        if !result.is_proved() {
+            let reason = match &result {
+                SmtResult::CounterExample(ce) => {
+                    format!("SMT counterexample found: {ce:?}")
+                }
+                SmtResult::VacuousContract { reason } => {
+                    format!("vacuous contract: {reason}")
+                }
+                SmtResult::Unknown(r) => format!("solver unknown: {r}"),
+                SmtResult::Skipped(r) => format!("verification skipped: {r}"),
+                SmtResult::Sampled { points_checked } => {
+                    format!("sampled {points_checked} points but not strictly proved")
+                }
+                SmtResult::Proved { .. } => unreachable!(),
+            };
+            let failed_obligations = obligations
+                .into_iter()
+                .filter(|o| {
+                    matches!(
+                        o.outcome,
+                        ObligationOutcome::Failed { .. } | ObligationOutcome::Unknown(_)
+                    )
+                })
+                .collect();
+
+            report.failures.push(CascadeFailure {
+                function_name: func_name.clone(),
+                trigger_symbol: trigger_sym.to_string(),
+                reason,
+                failed_obligations,
+            });
+        }
+        report.results.insert(func_name, result);
     }
 
     report
