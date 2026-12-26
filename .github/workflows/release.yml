@@ -48,12 +48,25 @@ jobs:
           fi
 
       - name: Verify release gate modules and emit certificate
-        run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax examples/escrow_ledger.ax examples/rbac_policy.ax examples/rate_limiter.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json
+        run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax examples/escrow_ledger.ax examples/rbac_policy.ax examples/rate_limiter.ax examples/transfer.ax examples/multi_file_ledger/ledger.ax examples/game_survivor/ax/survivor_core.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json
 
       - name: Audit release gate certificate
         run: |
           cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
           sha256sum release_gate.cert.json > release_gate.cert.json.sha256
+
+      - name: Run LSP & VS Code extension provider smoke tests
+        run: |
+          cargo build -p axiom-cli
+          node editors/vscode-axiom/test/lsp_client_smoke.js target/debug/axiom
+          node editors/vscode-axiom/extension_providers_test.js target/debug/axiom
+
+      - name: Verify standalone FFI C-ABI compilation
+        run: |
+          target/debug/axiom export-ffi examples/escrow_ledger.ax --lang rust-adapter -o /tmp/axiom_ffi_smoke.rs
+          rustc --crate-type staticlib --edition=2021 /tmp/axiom_ffi_smoke.rs -o /tmp/libaxiom_ffi_smoke.a
+          target/debug/axiom export-ffi examples/escrow_ledger.ax --lang c --self-contained -o /tmp/axiom_ffi_smoke.h
+          cc -fsyntax-only -x c /tmp/axiom_ffi_smoke.h
 
       - name: Create GitHub Release and upload proof certificate
         uses: softprops/action-gh-release@v2

@@ -29,6 +29,122 @@ function mapSeverity(lspSeverity) {
   }
 }
 
+function mapCompletionItemKind(lspKind) {
+  switch (lspKind) {
+    case 1:
+      return vscode.CompletionItemKind.Text;
+    case 2:
+      return vscode.CompletionItemKind.Method;
+    case 3:
+      return vscode.CompletionItemKind.Function;
+    case 4:
+      return vscode.CompletionItemKind.Constructor;
+    case 5:
+      return vscode.CompletionItemKind.Field;
+    case 6:
+      return vscode.CompletionItemKind.Variable;
+    case 7:
+      return vscode.CompletionItemKind.Class;
+    case 8:
+      return vscode.CompletionItemKind.Interface;
+    case 9:
+      return vscode.CompletionItemKind.Module;
+    case 10:
+      return vscode.CompletionItemKind.Property;
+    case 11:
+      return vscode.CompletionItemKind.Unit;
+    case 12:
+      return vscode.CompletionItemKind.Value;
+    case 13:
+      return vscode.CompletionItemKind.Enum;
+    case 14:
+      return vscode.CompletionItemKind.Keyword;
+    case 15:
+      return vscode.CompletionItemKind.Snippet;
+    case 16:
+      return vscode.CompletionItemKind.Color;
+    case 17:
+      return vscode.CompletionItemKind.File;
+    case 18:
+      return vscode.CompletionItemKind.Reference;
+    case 19:
+      return vscode.CompletionItemKind.Folder;
+    case 20:
+      return vscode.CompletionItemKind.EnumMember;
+    case 21:
+      return vscode.CompletionItemKind.Constant;
+    case 22:
+      return vscode.CompletionItemKind.Struct;
+    case 23:
+      return vscode.CompletionItemKind.Event;
+    case 24:
+      return vscode.CompletionItemKind.Operator;
+    case 25:
+      return vscode.CompletionItemKind.TypeParameter;
+    default:
+      return vscode.CompletionItemKind.Text;
+  }
+}
+
+function mapSymbolKind(lspKind) {
+  switch (lspKind) {
+    case 1:
+      return vscode.SymbolKind.File;
+    case 2:
+      return vscode.SymbolKind.Module;
+    case 3:
+      return vscode.SymbolKind.Namespace;
+    case 4:
+      return vscode.SymbolKind.Package;
+    case 5:
+      return vscode.SymbolKind.Class;
+    case 6:
+      return vscode.SymbolKind.Method;
+    case 7:
+      return vscode.SymbolKind.Property;
+    case 8:
+      return vscode.SymbolKind.Field;
+    case 9:
+      return vscode.SymbolKind.Constructor;
+    case 10:
+      return vscode.SymbolKind.Enum;
+    case 11:
+      return vscode.SymbolKind.Interface;
+    case 12:
+      return vscode.SymbolKind.Function;
+    case 13:
+      return vscode.SymbolKind.Variable;
+    case 14:
+      return vscode.SymbolKind.Constant;
+    case 15:
+      return vscode.SymbolKind.String;
+    case 16:
+      return vscode.SymbolKind.Number;
+    case 17:
+      return vscode.SymbolKind.Boolean;
+    case 18:
+      return vscode.SymbolKind.Array;
+    case 19:
+      return vscode.SymbolKind.Object;
+    case 20:
+      return vscode.SymbolKind.Key;
+    case 21:
+      return vscode.SymbolKind.Null;
+    case 22:
+      return vscode.SymbolKind.EnumMember;
+    case 23:
+      return vscode.SymbolKind.Struct;
+    case 24:
+      return vscode.SymbolKind.Event;
+    case 25:
+      return vscode.SymbolKind.Operator;
+    case 26:
+      return vscode.SymbolKind.TypeParameter;
+    default:
+      return vscode.SymbolKind.Variable;
+  }
+}
+
 function toVsCodeRange(range) {
   if (!range || !range.start || !range.end) {
     return new vscode.Range(0, 0, 0, 1);
@@ -39,6 +155,34 @@ function toVsCodeRange(range) {
     range.end.line || 0,
     range.end.character || 0
   );
+}
+
+function toVsCodeLocation(loc) {
+  if (!loc || !loc.uri) {
+    return null;
+  }
+  return new vscode.Location(vscode.Uri.parse(loc.uri), toVsCodeRange(loc.range));
+}
+
+function toVsCodeDocumentSymbol(sym) {
+  if (!sym || !sym.name) {
+    return null;
+  }
+  const rangeSource = sym.range || (sym.location && sym.location.range);
+  const selectionSource = sym.selectionRange || rangeSource;
+  const symbol = new vscode.DocumentSymbol(
+    sym.name,
+    sym.detail || "",
+    mapSymbolKind(sym.kind),
+    toVsCodeRange(rangeSource),
+    toVsCodeRange(selectionSource)
+  );
+  if (Array.isArray(sym.children) && sym.children.length > 0) {
+    symbol.children = sym.children
+      .map((child) => toVsCodeDocumentSymbol(child))
+      .filter(Boolean);
+  }
+  return symbol;
 }
 
 function handlePublishDiagnostics(params) {
@@ -269,6 +413,96 @@ function activate(context) {
           );
         } catch (err) {
           log(`Formatting failed: ${err.message}`);
+          return [];
+        }
+      },
+    }),
+    vscode.languages.registerDefinitionProvider("axiom", {
+      async provideDefinition(document, position) {
+        if (!client || !serverReady) {
+          return null;
+        }
+        try {
+          const result = await client.request("textDocument/definition", {
+            textDocument: { uri: document.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!result) {
+            return null;
+          }
+          if (Array.isArray(result)) {
+            const locations = result.map((loc) => toVsCodeLocation(loc)).filter(Boolean);
+            return locations.length > 0 ? locations : null;
+          }
+          return toVsCodeLocation(result);
+        } catch (err) {
+          log(`Definition failed: ${err.message}`);
+          return null;
+        }
+      },
+    }),
+    vscode.languages.registerCompletionItemProvider(
+      "axiom",
+      {
+        async provideCompletionItems(document, position) {
+          if (!client || !serverReady) {
+            return [];
+          }
+          try {
+            const result = await client.request("textDocument/completion", {
+              textDocument: { uri: document.uri.toString() },
+              position: { line: position.line, character: position.character },
+            });
+            const rawItems = Array.isArray(result)
+              ? result
+              : result && Array.isArray(result.items)
+                ? result.items
+                : [];
+            return rawItems
+              .filter((entry) => entry && typeof entry.label === "string")
+              .map((entry) => {
+                const item = new vscode.CompletionItem(
+                  entry.label,
+                  mapCompletionItemKind(entry.kind)
+                );
+                if (entry.detail !== undefined && entry.detail !== null) {
+                  item.detail = String(entry.detail);
+                }
+                if (entry.documentation !== undefined && entry.documentation !== null) {
+                  if (typeof entry.documentation === "string") {
+                    item.documentation = entry.documentation;
+                  } else if (typeof entry.documentation.value === "string") {
+                    item.documentation =
+                      entry.documentation.kind === "markdown"
+                        ? new vscode.MarkdownString(entry.documentation.value)
+                        : entry.documentation.value;
+                  }
+                }
+                return item;
+              });
+          } catch (err) {
+            log(`Completion failed: ${err.message}`);
+            return [];
+          }
+        },
+      },
+      "."
+    ),
+    vscode.languages.registerDocumentSymbolProvider("axiom", {
+      async provideDocumentSymbols(document) {
+        if (!client || !serverReady) {
+          return [];
+        }
+        try {
+          const result = await client.request("textDocument/documentSymbol", {
+            textDocument: { uri: document.uri.toString() },
+          });
+          if (!Array.isArray(result)) {
+            return [];
+          }
+          return result.map((sym) => toVsCodeDocumentSymbol(sym)).filter(Boolean);
+        } catch (err) {
+          log(`Document symbols failed: ${err.message}`);
           return [];
         }
       },
