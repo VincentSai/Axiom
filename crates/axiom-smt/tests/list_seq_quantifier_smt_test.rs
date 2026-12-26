@@ -444,5 +444,39 @@ fn list_quantifier_demo_example_all_proved_and_strong() {
             "expected `{}` in list_quantifier_demo.ax Strong, got {fals:?}",
             func.name
         );
+        assert_eq!(
+            fals.mutants_tested + fals.mutants_equivalent,
+            fals.mutants_total_generated,
+            "expected `{}` to have complete untruncated mutant coverage, got {fals:?}",
+            func.name
+        );
     }
+}
+
+#[test]
+fn push_nonneg_buggy_mutant_found_by_bounded_seq_witness() {
+    require_z3();
+    let src = r#"
+        fn push_nonneg_buggy(xs: List<Int>, v: Int) -> List<Int>
+            requires {
+                len(xs) < 1000000,
+                forall i in 0..len(xs) { xs[i] >= 0 },
+                v >= 0,
+            }
+            ensures {
+                len(result) == len(xs) + 1,
+                result[len(xs)] == v,
+                forall i in 0..len(xs) { result[i] == xs[i] },
+                forall i in 0..len(result) { result[i] >= 0 },
+            }
+        {
+            push(xs, 0)
+        }
+    "#;
+    let module = parse_module(src).expect("parse push_nonneg_buggy");
+    let (res, _obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for push(xs, 0) via bounded-Seq witness fallback, got {res:?}"
+    );
 }

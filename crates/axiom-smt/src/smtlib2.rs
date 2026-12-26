@@ -30,6 +30,9 @@ pub struct StructuredSmtQuery {
     pub combined_query: String,
     /// Ordered list of all obligations combined in `combined_query`.
     pub obligations: Vec<GeneratedObligation>,
+    /// Flattened `(Seq ...)` parameter constant names declared in `preamble`,
+    /// used strictly for refutation-only bounded witness fallback on `Unknown`.
+    pub seq_param_names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -850,6 +853,9 @@ fn emit_result_seq_indexing_lemma(
             let Ok(val_smt) = val_res else {
                 return;
             };
+            out.push_str(&format!(
+                "(assert (= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt}))\n"
+            ));
             out.push_str(&format!(
                 "(assert (forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) {val_smt})))))\n"
             ));
@@ -2174,10 +2180,17 @@ pub fn generate_structured_smtlib2_with_module(
     // 6. Check satisfiability and retrieve model on counterexample
     combined_query.push_str("(check-sat)\n(get-model)\n");
 
+    let seq_param_names: Vec<String> = flat_params
+        .iter()
+        .filter(|(_, smt_ty)| smt_ty.starts_with("(Seq "))
+        .map(|(name, _)| name.clone())
+        .collect();
+
     Ok(StructuredSmtQuery {
         preamble,
         combined_query,
         obligations,
+        seq_param_names,
     })
 }
 

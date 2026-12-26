@@ -9,7 +9,7 @@ use axiom_ast::{
 use serde::{Deserialize, Serialize};
 
 use crate::z3_solver::{SealedSolverBinary, Z3PersistentWorker};
-use crate::{verify_function_in_module, SmtResult};
+use crate::SmtResult;
 
 /// Default maximum number of deterministic AST mutants evaluated per function.
 pub const DEFAULT_MAX_MUTANTS: usize = 10;
@@ -148,7 +148,10 @@ fn check_contract_strength_impl(
                 )
                 .0
             }
-            None => verify_function_in_module(&mutated_func, &mutated_module),
+            None => {
+                crate::obligations::verify_function_with_obligations(&mutated_func, &mutated_module)
+                    .0
+            }
         };
 
         match verify_res {

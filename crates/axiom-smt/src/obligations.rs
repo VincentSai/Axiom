@@ -583,7 +583,34 @@ fn verify_function_with_obligations_runner(
                     Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
                         counter_example: ob_ce,
                     },
-                    Ok(Z3Result::Unknown(r)) => ObligationOutcome::Unknown(r),
+                    Ok(Z3Result::Unknown(r)) => {
+                        let mut found_ce = None;
+                        if !structured.seq_param_names.is_empty() {
+                            for bound in [0usize, 1, 2] {
+                                let mut bound_asserts = String::new();
+                                for p in &structured.seq_param_names {
+                                    bound_asserts.push_str(&format!(
+                                        "(assert (<= (seq.len {p}) {bound}))\n"
+                                    ));
+                                }
+                                let bounded_query = format!(
+                                    "{}\n; Refutation-only bounded-Seq witness fallback (len <= {bound}) for {}\n{bound_asserts}(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+                                    structured.preamble, ob.id, ob.smt_expr
+                                );
+                                if let Ok(Z3Result::Sat(ob_ce)) = run_query(&bounded_query) {
+                                    found_ce = Some(ob_ce);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(ob_ce) = found_ce {
+                            ObligationOutcome::Failed {
+                                counter_example: ob_ce,
+                            }
+                        } else {
+                            ObligationOutcome::Unknown(r)
+                        }
+                    }
                     Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
                 };
                 reports.push(ObligationReport {
@@ -601,6 +628,13 @@ fn verify_function_with_obligations_runner(
                     ),
                     reports,
                 );
+            }
+            if let Some(ObligationOutcome::Failed { counter_example }) = reports
+                .iter()
+                .map(|r| &r.outcome)
+                .find(|o| matches!(o, ObligationOutcome::Failed { .. }))
+            {
+                return (SmtResult::CounterExample(counter_example.clone()), reports);
             }
             (SmtResult::Unknown(reason), reports)
         }
