@@ -68,7 +68,7 @@ axiom solver-info [--json]
    - Pass `--check-contract-strength` (or `--fail-on-weak`) and optional `--max-mutants <n>` (default `10`) to run contract falsification / mutation testing (prioritizing `"swap if/else branches"`, `"drop logical negation (!)"`, and `if`-`condition:` boundary flips, with truncation notice in `summary`) and catch weak specifications (`FalsificationStatus::WeakContract`).
    - Pass `--format sarif` for SARIF 2.1.0 CI output (rules `AX001`–`AX009`), `--emit-cert <path>` to emit an offline-auditable `ProofCertificate` (schema `1.0.0`) recording transitive `imported_files` digests and uncapped mutation counts (`mutants_equivalent`, `mutants_total_generated`) by default, and `--pin-solver-sha256 <hex>` on `doctor`, `verify`, and `audit-cert` to pin the expected Z3 binary digest.
    - Use `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]` to audit certificates offline via the self-hosted `cert_audit_allows` kernel (fails closed on unrecorded/tampered `imported_files` or truncated `mutants_total_generated` coverage under `--require-strong`).
-   - Multi-file projects use `import "path.ax";` (resolved via `axiom_parser::load_module_with_imports` with cycle and root-dir `LoadError::PathTraversal` checks rejecting absolute and escaping relative imports).
+   - Multi-file projects use `import "path.ax";` or aliased `import "path.ax" as Alias;` (resolved via `axiom_parser::load_module_with_imports` with 2-pass canonical lowering, cycle checks, and root-dir `LoadError::PathTraversal` checks rejecting absolute and escaping relative imports).
    - Never pass `--unsafe-unverified` to `emit-rust`, `run`, `export-ffi`, `export-wit`, or `bridge` in production workflows (all five share the fail-closed effect, typecheck, hole, and SMT verification gate).
    - `axiom pool` enforces effect and typecheck gates on `submit`, `assemble`, and auto-heal candidates and supports multi-file `import`s via `AgentTaskPool::from_file` (comment-preserving `pool assemble --solutions` when entry-file patching applies).
 3. **Fail-Closed Floats & Decimal Discipline**:
@@ -99,7 +99,7 @@ axiom solver-info [--json]
    - `ghost fn` is completely erased (omitted) in `axiom-transpiler`, `axiom-ffi-gen`, `axiom-wit`, and Unity bridge codegen.
 8. **Verification Profile & Solver Provenance**:
    - Never bypass `SealedSolverBinary` SHA-256 sealing (incl. `verify_post_integrity()` after persistent parallel Z3 batches) or `VerificationReceipt::is_currently_valid_proved` checks.
-   - Current profile: `axiom-smt-v12-sound-records-invariants-and-decimal-discipline`. When SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` so stale receipts are invalidated and re-verified.
+   - Current profile: `axiom-smt-v13-native-option-result-and-strict-generics`. When SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` so stale receipts are invalidated and re-verified.
 9. **Respect Scoped Work**: Only modify files required for your task. Do not commit untracked temp files or unrelated `graphify-out/` churn.
 
 ## 3. Workspace Map
@@ -111,8 +111,8 @@ axiom solver-info [--json]
 | `crates/axiom-effects` | Effect checking (`UndefinedEffect`, `UndeclaredEffect`, `DisallowedExternalCall`, pure contract enforcement) and handlers |
 | `crates/axiom-hole-extractor` | Extracts `?hole` definitions into isolated `HoleTask` v2 JSON contexts (`type_definitions`, `effect_signatures`, `available_helpers`, `local_bindings`) |
 | `crates/axiom-smt` | SMT-LIB2 encoder (recursive/nested/call-site/local Record invariants, `Enum(Record)`, structural `Record == Record`), persistent parallel `SealedSolverBinary` Z3 runner, process watchdog, `if`-condition falsification, and cascade verifier |
-| `crates/axiom-diagnostics` | Strict `typecheck` (incl. duplicate-declaration & `Decimal`/`Int` discipline checks), 3-function self-hosted `generated_gate_policy.rs`, incremental diagnostics, and pipeline orchestrator returning `DiagnosticReport` |
-| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profile (`v12`), and `ProofCertificate` (`certificate.rs`) |
+| `crates/axiom-diagnostics` | Strict `typecheck` (incl. duplicate-declaration, `Decimal`/`Int` discipline, and strict generic `Option<T>`/`Result<T, E>`/`List<T>` checks), 3-function self-hosted `generated_gate_policy.rs`, incremental diagnostics, and pipeline orchestrator returning `DiagnosticReport` |
+| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profile (`v13`), and `ProofCertificate` (`certificate.rs`) |
 | `crates/axiom-vfs` | Lossless comment-preserving formatter (`format_source` in `fmt.rs`, incl. `import` lines) and deterministic sync/export between `.ax` source files and `AstDatabase` (`--canonical-ast` idiomatic `if / else if / else` projection) |
 | `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop with comment-preserving `--apply` patcher, and zero-dep universal LLM engine (`llm.rs`: `openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`) |
 | `crates/axiom-transpiler` | Transpiles verified, hole-free Axiom AST to Rust (recursive `Pattern::Variant` typing, scoped `RecordUpdate`, strict `Decimal`/`Int`, erases `ghost fn`) |

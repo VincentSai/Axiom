@@ -1254,26 +1254,18 @@ impl AgentTaskPool {
 fn is_uncontracted_ghost_helper(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
     func.is_ghost
         && func.ensures.is_empty()
-        && module
-            .expand_record_invariants_for_var("result", &func.return_type)
-            .is_empty()
+        && !module.type_has_record_invariants(&func.return_type)
 }
 
 fn has_effective_postconditions(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
-    !func.ensures.is_empty()
-        || !module
-            .expand_record_invariants_for_var("result", &func.return_type)
-            .is_empty()
+    !func.ensures.is_empty() || module.type_has_record_invariants(&func.return_type)
 }
 
 fn has_effective_contracts(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
     if is_uncontracted_ghost_helper(func, module) {
         return false;
     }
-    func.has_contracts()
-        || !module
-            .expand_record_invariants_for_var("result", &func.return_type)
-            .is_empty()
+    func.has_contracts() || module.type_has_record_invariants(&func.return_type)
 }
 
 fn extract_failed_obligations(obligations: &[ObligationReport]) -> Vec<ObligationReport> {

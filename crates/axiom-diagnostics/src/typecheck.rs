@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axiom_ast::{
-    expr_contains_hole, BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type,
-    TypeDef, UnaryOperator,
+    expr_contains_hole, split_generic_args, types_compatible_with_wildcards, unify_inferred_types,
+    BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,7 +93,40 @@ impl ModuleContext {
     }
 
     pub fn type_has_invariants(&self, ty: &Type) -> bool {
-        matches!(ty, Type::Custom(name) if self.records_with_invariants.contains(name))
+        let mut visiting = HashSet::new();
+        self.type_has_invariants_inner(ty, &mut visiting)
+    }
+
+    fn type_has_invariants_inner(&self, ty: &Type, visiting: &mut HashSet<String>) -> bool {
+        if let Some(inner) = ty.as_option_inner() {
+            return self.type_has_invariants_inner(&inner, visiting);
+        }
+        if let Some((ok, err)) = ty.as_result_parts() {
+            return self.type_has_invariants_inner(&ok, visiting)
+                || self.type_has_invariants_inner(&err, visiting);
+        }
+        let Type::Custom(type_name) = ty else {
+            return false;
+        };
+        if !visiting.insert(type_name.clone()) {
+            return false;
+        }
+        let found = if self.records_with_invariants.contains(type_name) {
+            true
+        } else if let Some(fields) = self.records.get(type_name) {
+            fields
+                .values()
+                .any(|f| self.type_has_invariants_inner(f, visiting))
+        } else if let Some(variants) = self.enums.get(type_name) {
+            variants.values().any(|ftys| {
+                ftys.iter()
+                    .any(|f| self.type_has_invariants_inner(f, visiting))
+            })
+        } else {
+            false
+        };
+        visiting.remove(type_name);
+        found
     }
 
     pub fn function_has_invariants(&self, func: &FunctionDecl) -> bool {
@@ -126,6 +159,78 @@ fn check_no_unresolved_qualified_type(
 ) -> Result<(), TypeError> {
     if let Type::Custom(raw) = ty {
         check_no_unresolved_qualified_type_str(raw, owner_name, context)?;
+    }
+    Ok(())
+}
+
+fn validate_generic_type_arities(
+    ty: &Type,
+    owner_name: &str,
+    context: &str,
+) -> Result<(), TypeError> {
+    let Type::Custom(raw) = ty else {
+        return Ok(());
+    };
+    let s = raw.trim();
+    if let Some((base, args)) = split_generic_args(s) {
+        match base {
+            "Option" if args.len() != 1 => {
+                return Err(TypeError {
+                    function_name: owner_name.to_string(),
+                    message: format!(
+                        "generic type `Option` expects 1 type argument, got {} in {context}",
+                        args.len()
+                    ),
+                });
+            }
+            "Result" if args.len() != 2 => {
+                return Err(TypeError {
+                    function_name: owner_name.to_string(),
+                    message: format!(
+                        "generic type `Result` expects 2 type arguments, got {} in {context}",
+                        args.len()
+                    ),
+                });
+            }
+            "List" if args.len() != 1 => {
+                return Err(TypeError {
+                    function_name: owner_name.to_string(),
+                    message: format!(
+                        "generic type `List` expects 1 type argument, got {} in {context}",
+                        args.len()
+                    ),
+                });
+            }
+            _ => {}
+        }
+        for arg in &args {
+            validate_generic_type_arities(arg, owner_name, context)?;
+        }
+        return Ok(());
+    }
+    if s == "Option" || s.starts_with("Option<") {
+        return Err(TypeError {
+            function_name: owner_name.to_string(),
+            message: format!(
+                "generic type `Option` expects 1 type argument in {context} (got `{s}`)"
+            ),
+        });
+    }
+    if s == "Result" || s.starts_with("Result<") {
+        return Err(TypeError {
+            function_name: owner_name.to_string(),
+            message: format!(
+                "generic type `Result` expects 2 type arguments in {context} (got `{s}`)"
+            ),
+        });
+    }
+    if s == "List" || s.starts_with("List<") {
+        return Err(TypeError {
+            function_name: owner_name.to_string(),
+            message: format!(
+                "generic type `List` expects 1 type argument in {context} (got `{s}`)"
+            ),
+        });
     }
     Ok(())
 }
@@ -193,11 +298,9 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                             message: format!("duplicate field `{}` in record `{name}`", field.name),
                         });
                     }
-                    check_no_unresolved_qualified_type(
-                        &field.ty,
-                        name,
-                        &format!("record `{name}` field `{}`", field.name),
-                    )?;
+                    let field_ctx = format!("record `{name}` field `{}`", field.name);
+                    check_no_unresolved_qualified_type(&field.ty, name, &field_ctx)?;
+                    validate_generic_type_arities(&field.ty, name, &field_ctx)?;
                 }
             }
             TypeDef::Enum { name, variants } => {
@@ -219,11 +322,10 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                         });
                     }
                     for field in &variant.fields {
-                        check_no_unresolved_qualified_type(
-                            &field.ty,
-                            name,
-                            &format!("enum `{name}.{}` field `{}`", variant.name, field.name),
-                        )?;
+                        let field_ctx =
+                            format!("enum `{name}.{}` field `{}`", variant.name, field.name);
+                        check_no_unresolved_qualified_type(&field.ty, name, &field_ctx)?;
+                        validate_generic_type_arities(&field.ty, name, &field_ctx)?;
                     }
                 }
             }
@@ -252,20 +354,16 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                 &format!("effect operation `{}.{}`", eff.name, op.name),
             )?;
             for param in &op.params {
-                check_no_unresolved_qualified_type(
-                    &param.ty,
-                    &eff.name,
-                    &format!(
-                        "effect operation `{}.{}` parameter `{}`",
-                        eff.name, op.name, param.name
-                    ),
-                )?;
+                let param_ctx = format!(
+                    "effect operation `{}.{}` parameter `{}`",
+                    eff.name, op.name, param.name
+                );
+                check_no_unresolved_qualified_type(&param.ty, &eff.name, &param_ctx)?;
+                validate_generic_type_arities(&param.ty, &eff.name, &param_ctx)?;
             }
-            check_no_unresolved_qualified_type(
-                &op.return_type,
-                &eff.name,
-                &format!("effect operation `{}.{}` return type", eff.name, op.name),
-            )?;
+            let ret_ctx = format!("effect operation `{}.{}` return type", eff.name, op.name);
+            check_no_unresolved_qualified_type(&op.return_type, &eff.name, &ret_ctx)?;
+            validate_generic_type_arities(&op.return_type, &eff.name, &ret_ctx)?;
         }
     }
 
@@ -283,17 +381,13 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
             &format!("function `{}`", func.name),
         )?;
         for param in &func.params {
-            check_no_unresolved_qualified_type(
-                &param.ty,
-                &func.name,
-                &format!("function `{}` parameter `{}`", func.name, param.name),
-            )?;
+            let param_ctx = format!("function `{}` parameter `{}`", func.name, param.name);
+            check_no_unresolved_qualified_type(&param.ty, &func.name, &param_ctx)?;
+            validate_generic_type_arities(&param.ty, &func.name, &param_ctx)?;
         }
-        check_no_unresolved_qualified_type(
-            &func.return_type,
-            &func.name,
-            &format!("function `{}` return type", func.name),
-        )?;
+        let ret_ctx = format!("function `{}` return type", func.name);
+        check_no_unresolved_qualified_type(&func.return_type, &func.name, &ret_ctx)?;
+        validate_generic_type_arities(&func.return_type, &func.name, &ret_ctx)?;
     }
 
     Ok(())
@@ -505,20 +599,21 @@ fn infer_expr_type_with_mode(
         Expr::Literal(Literal::Unit) => Ok(Type::Unit),
         Expr::Ident(name) => {
             if let Some(ty) = env.get(name) {
-                Ok(ty.clone())
-            } else if name == "Ok" || name == "Err" {
-                Ok(Type::Custom("Result".to_string()))
-            } else if name == "Some" || name == "None" {
-                Ok(Type::Custom("Option".to_string()))
-            } else {
-                // Check if it corresponds to an enum unit variant
-                for (enum_name, variants) in &ctx.enums {
-                    if let Some(fields) = variants.get(name) {
-                        if fields.is_empty() {
-                            return Ok(Type::Custom(enum_name.clone()));
-                        }
+                return Ok(ty.clone());
+            }
+            // Check if it corresponds to a user-defined enum unit variant
+            for (enum_name, variants) in &ctx.enums {
+                if let Some(fields) = variants.get(name) {
+                    if fields.is_empty() {
+                        return Ok(Type::Custom(enum_name.clone()));
                     }
                 }
+            }
+            if name == "None" {
+                Ok(Type::make_option(Type::Custom("_".to_string())))
+            } else if name == "Some" || name == "Ok" || name == "Err" {
+                Err(format!("constructor `{name}` requires 1 argument"))
+            } else {
                 Err(format!("undefined variable `{}`", name))
             }
         }
@@ -570,10 +665,31 @@ fn infer_expr_type_with_mode(
                 let is_variant_match = match right.as_ref() {
                     Expr::Ident(name) => {
                         let name_str = name.as_str();
-                        if name_str == "Ok" || name_str == "Err" {
-                            matches!(&l, Type::Custom(s) if s.starts_with("Result"))
+                        let is_user_enum_variant = if let Type::Custom(enum_name) = &l {
+                            ctx.enums
+                                .get(enum_name)
+                                .is_some_and(|variants| variants.contains_key(name_str))
+                        } else {
+                            false
+                        };
+                        if is_user_enum_variant {
+                            true
+                        } else if name_str == "Ok" || name_str == "Err" {
+                            if l.as_result_parts().is_some() {
+                                true
+                            } else {
+                                return Err(format!(
+                                    "cannot test variant `{name_str}` with `is` on non-Result type `{l:?}`"
+                                ));
+                            }
                         } else if name_str == "Some" || name_str == "None" {
-                            matches!(&l, Type::Custom(s) if s.starts_with("Option"))
+                            if l.as_option_inner().is_some() {
+                                true
+                            } else {
+                                return Err(format!(
+                                    "cannot test variant `{name_str}` with `is` on non-Option type `{l:?}`"
+                                ));
+                            }
                         } else if let Type::Custom(enum_name) = &l {
                             if let Some(variants) = ctx.enums.get(enum_name) {
                                 variants.contains_key(name_str)
@@ -589,6 +705,26 @@ fn infer_expr_type_with_mode(
                         if let Expr::Ident(enum_name) = target.as_ref() {
                             if let Some(variants) = ctx.enums.get(enum_name) {
                                 variants.contains_key(field_str)
+                            } else if enum_name == "Option"
+                                && (field_str == "Some" || field_str == "None")
+                            {
+                                if l.as_option_inner().is_some() {
+                                    true
+                                } else {
+                                    return Err(format!(
+                                        "cannot test variant `Option.{field_str}` with `is` on non-Option type `{l:?}`"
+                                    ));
+                                }
+                            } else if enum_name == "Result"
+                                && (field_str == "Ok" || field_str == "Err")
+                            {
+                                if l.as_result_parts().is_some() {
+                                    true
+                                } else {
+                                    return Err(format!(
+                                        "cannot test variant `Result.{field_str}` with `is` on non-Result type `{l:?}`"
+                                    ));
+                                }
                             } else {
                                 false
                             }
@@ -726,26 +862,27 @@ fn infer_expr_type_with_mode(
             if arms.is_empty() {
                 return Err("match expression must have at least one arm".to_string());
             }
-            let mut first_ty = None;
+            let mut acc_ty: Option<Type> = None;
             for arm in arms {
                 let mut arm_env = env.clone();
                 bind_pattern_types(&arm.pattern, &target_ty, &mut arm_env, ctx)?;
                 let arm_ty = infer_expr_type_with_mode(&arm.body, &mut arm_env, ctx, allow_ghost)?;
-                if let Some(ref prev_ty) = first_ty {
-                    if !is_type_compatible(prev_ty, &arm_ty)
-                        && !is_type_compatible(&arm_ty, prev_ty)
-                    {
-                        return Err(format!(
-                            "match arms return incompatible types `{:?}` and `{:?}`",
-                            prev_ty, arm_ty
-                        ));
+                if let Some(ref prev_ty) = acc_ty {
+                    match unify_inferred_types(prev_ty, &arm_ty) {
+                        Some(unified) => acc_ty = Some(unified),
+                        None => {
+                            return Err(format!(
+                                "match arms return incompatible types `{:?}` and `{:?}`",
+                                prev_ty, arm_ty
+                            ));
+                        }
                     }
                 } else {
-                    first_ty = Some(arm_ty);
+                    acc_ty = Some(arm_ty);
                 }
             }
             check_match_exhaustiveness(&target_ty, arms, ctx)?;
-            Ok(first_ty.unwrap_or(Type::Unit))
+            Ok(acc_ty.unwrap_or(Type::Unit))
         }
         Expr::RecordInit { ty_name, fields } => {
             let mut seen_fields = HashSet::new();
@@ -856,6 +993,17 @@ fn infer_expr_type_with_mode(
                         return Ok(ret_ty.clone());
                     }
                 }
+                if !env.contains_key(name) {
+                    if name == "Option" && field == "None" {
+                        return Ok(Type::make_option(Type::Custom("_".to_string())));
+                    }
+                    if name == "Option" && field == "Some" {
+                        return Err("constructor `Option.Some` requires 1 argument".to_string());
+                    }
+                    if name == "Result" && (field == "Ok" || field == "Err") {
+                        return Err(format!("constructor `Result.{field}` requires 1 argument"));
+                    }
+                }
             }
             let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
             if let Type::Custom(ref name) = target_ty {
@@ -883,12 +1031,6 @@ fn infer_expr_type_with_mode(
                         callee_name
                     ));
                 }
-                if callee_name == "Ok" || callee_name == "Err" {
-                    return Ok(Type::Custom("Result".to_string()));
-                }
-                if callee_name == "Some" || callee_name == "None" {
-                    return Ok(Type::Custom("Option".to_string()));
-                }
                 for (enum_name, variants) in &ctx.enums {
                     if let Some(field_tys) = variants.get(callee_name) {
                         check_call_args("enum variant", callee_name, field_tys, &arg_types)?;
@@ -898,6 +1040,50 @@ fn infer_expr_type_with_mode(
                 if let Some((param_tys, ret_ty)) = ctx.functions.get(callee_name) {
                     check_call_args("function", callee_name, param_tys, &arg_types)?;
                     return Ok(ret_ty.clone());
+                }
+                if !env.contains_key(callee_name) {
+                    match callee_name.as_str() {
+                        "Some" => {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Some` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_option(arg_types[0].clone()));
+                        }
+                        "Ok" => {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Ok` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_result(
+                                arg_types[0].clone(),
+                                Type::Custom("_".to_string()),
+                            ));
+                        }
+                        "Err" => {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Err` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_result(
+                                Type::Custom("_".to_string()),
+                                arg_types[0].clone(),
+                            ));
+                        }
+                        "None" => {
+                            return Err(format!(
+                                "constructor `None` takes 0 arguments, got {}",
+                                arg_types.len()
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
                 return Err(format!("undefined function `{callee_name}`"));
             }
@@ -930,6 +1116,47 @@ fn infer_expr_type_with_mode(
                             return Ok(Type::Custom(target_name.clone()));
                         }
                         return Err(format!("enum `{target_name}` has no variant `{field}`"));
+                    }
+                    if !env.contains_key(target_name) {
+                        if target_name == "Option" && field == "Some" {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Option.Some` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_option(arg_types[0].clone()));
+                        }
+                        if target_name == "Option" && field == "None" {
+                            return Err(format!(
+                                "constructor `Option.None` takes 0 arguments, got {}",
+                                arg_types.len()
+                            ));
+                        }
+                        if target_name == "Result" && field == "Ok" {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Result.Ok` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_result(
+                                arg_types[0].clone(),
+                                Type::Custom("_".to_string()),
+                            ));
+                        }
+                        if target_name == "Result" && field == "Err" {
+                            if arg_types.len() != 1 {
+                                return Err(format!(
+                                    "constructor `Result.Err` expects 1 argument, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            return Ok(Type::make_result(
+                                Type::Custom("_".to_string()),
+                                arg_types[0].clone(),
+                            ));
+                        }
                     }
                     return Err(format!("undefined callee `{target_name}.{field}`"));
                 }
@@ -965,46 +1192,6 @@ fn check_call_args(
     Ok(())
 }
 
-fn parse_type_str(s: &str) -> Type {
-    match s.trim() {
-        "Int" => Type::Int,
-        "Float" => Type::Float,
-        "Decimal" => Type::Decimal,
-        "Bool" => Type::Bool,
-        "String" => Type::String,
-        "()" => Type::Unit,
-        other => Type::Custom(other.to_string()),
-    }
-}
-
-fn extract_first_type_arg(ty: &Type) -> Option<Type> {
-    if let Type::Custom(ref s) = ty {
-        if let Some(start) = s.find('<') {
-            if let Some(end) = s.rfind('>') {
-                let inner = &s[start + 1..end];
-                let first = inner.split(',').next()?.trim();
-                return Some(parse_type_str(first));
-            }
-        }
-    }
-    None
-}
-
-fn extract_second_type_arg(ty: &Type) -> Option<Type> {
-    if let Type::Custom(ref s) = ty {
-        if let Some(start) = s.find('<') {
-            if let Some(end) = s.rfind('>') {
-                let inner = &s[start + 1..end];
-                let mut parts = inner.split(',');
-                let _ = parts.next()?;
-                let second = parts.next()?.trim();
-                return Some(parse_type_str(second));
-            }
-        }
-    }
-    None
-}
-
 fn bind_pattern_types(
     pattern: &Pattern,
     target_ty: &Type,
@@ -1038,6 +1225,9 @@ fn bind_pattern_types(
                     }
                 }
             }
+            if target_ty.as_option_inner().is_some() && name == "None" {
+                return Ok(());
+            }
             env.insert(name.clone(), target_ty.clone());
             Ok(())
         }
@@ -1058,37 +1248,59 @@ fn bind_pattern_types(
                 .get(enum_key)
                 .is_some_and(|variants| variants.contains_key(variant_name));
             if !is_user_enum_variant {
-                if variant_name == "Some" {
-                    if let Some(inner_ty) = extract_first_type_arg(target_ty) {
-                        if let Some(first_field) = fields.first() {
-                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
+                let is_builtin_option = (enum_name.is_none()
+                    || enum_name.as_deref() == Some("Option"))
+                    && matches!(variant_name.as_str(), "Some" | "None");
+                let is_builtin_result = (enum_name.is_none()
+                    || enum_name.as_deref() == Some("Result"))
+                    && matches!(variant_name.as_str(), "Ok" | "Err");
+
+                if is_builtin_option {
+                    let Some(inner_ty) = target_ty.as_option_inner() else {
+                        return Err(format!(
+                            "pattern `{variant_name}` does not match non-Option type `{target_ty:?}`"
+                        ));
+                    };
+                    match variant_name.as_str() {
+                        "Some" => {
+                            if fields.len() != 1 {
+                                return Err(format!(
+                                    "pattern `Some` expects 1 field, got {}",
+                                    fields.len()
+                                ));
+                            }
+                            return bind_pattern_types(&fields[0], &inner_ty, env, ctx);
                         }
-                    }
-                    for pat in fields {
-                        if let Pattern::Ident(pname) = pat {
-                            env.insert(pname.clone(), Type::Int);
+                        "None" => {
+                            if !fields.is_empty() {
+                                return Err(format!(
+                                    "pattern `None` expects 0 fields, got {}",
+                                    fields.len()
+                                ));
+                            }
+                            return Ok(());
                         }
+                        _ => unreachable!(),
                     }
-                    return Ok(());
                 }
-                if variant_name == "None" {
-                    return Ok(());
-                }
-                if variant_name == "Ok" {
-                    if let Some(inner_ty) = extract_first_type_arg(target_ty) {
-                        if let Some(first_field) = fields.first() {
-                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
-                        }
+                if is_builtin_result {
+                    let Some((ok_ty, err_ty)) = target_ty.as_result_parts() else {
+                        return Err(format!(
+                            "pattern `{variant_name}` does not match non-Result type `{target_ty:?}`"
+                        ));
+                    };
+                    if fields.len() != 1 {
+                        return Err(format!(
+                            "pattern `{variant_name}` expects 1 field, got {}",
+                            fields.len()
+                        ));
                     }
-                    return Ok(());
-                }
-                if variant_name == "Err" {
-                    if let Some(inner_ty) = extract_second_type_arg(target_ty) {
-                        if let Some(first_field) = fields.first() {
-                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
-                        }
-                    }
-                    return Ok(());
+                    let payload_ty = if variant_name == "Ok" {
+                        &ok_ty
+                    } else {
+                        &err_ty
+                    };
+                    return bind_pattern_types(&fields[0], payload_ty, env, ctx);
                 }
             }
             if let Some(variants) = ctx.enums.get(enum_key) {
@@ -1127,11 +1339,8 @@ fn is_pattern_irrefutable(pattern: &Pattern, ty: &Type, ctx: &ModuleContext) -> 
                         return false;
                     }
                 }
-                if (enum_name == "Option" || enum_name.starts_with("Option<")) && name == "None" {
-                    return false;
-                }
             }
-            true
+            !(ty.as_option_inner().is_some() && name == "None")
         }
         Pattern::Literal(Literal::Unit) => *ty == Type::Unit,
         Pattern::Literal(_) => false,
@@ -1168,45 +1377,27 @@ fn check_match_exhaustiveness(
     arms: &[axiom_ast::MatchArm],
     ctx: &ModuleContext,
 ) -> Result<(), String> {
-    if arms
+    let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern).collect();
+    check_patterns_exhaustive(target_ty, &patterns, ctx)
+}
+
+fn check_patterns_exhaustive(
+    target_ty: &Type,
+    patterns: &[&Pattern],
+    ctx: &ModuleContext,
+) -> Result<(), String> {
+    if patterns
         .iter()
-        .any(|arm| is_pattern_irrefutable(&arm.pattern, target_ty, ctx))
+        .any(|pat| is_pattern_irrefutable(pat, target_ty, ctx))
     {
         return Ok(());
     }
 
-    match target_ty {
-        Type::Bool => {
-            let mut has_true = false;
-            let mut has_false = false;
-            for arm in arms {
-                match &arm.pattern {
-                    Pattern::Literal(Literal::Bool(true)) => has_true = true,
-                    Pattern::Literal(Literal::Bool(false)) => has_false = true,
-                    _ => {}
-                }
-            }
-            if has_true && has_false {
-                Ok(())
-            } else {
-                let mut missing = Vec::new();
-                if !has_true {
-                    missing.push("true");
-                }
-                if !has_false {
-                    missing.push("false");
-                }
-                Err(format!(
-                    "non-exhaustive match on Bool: missing {}",
-                    missing.join(", ")
-                ))
-            }
-        }
-        Type::Custom(enum_name) if ctx.enums.contains_key(enum_name) => {
-            let variants = &ctx.enums[enum_name];
+    if let Type::Custom(enum_name) = target_ty {
+        if let Some(variants) = ctx.enums.get(enum_name) {
             let mut covered: HashSet<&str> = HashSet::new();
-            for arm in arms {
-                match &arm.pattern {
+            for pat in patterns {
+                match pat {
                     Pattern::Ident(name) => {
                         if let Some(field_tys) = variants.get(name) {
                             if field_tys.is_empty() {
@@ -1241,7 +1432,7 @@ fn check_match_exhaustiveness(
                 .map(String::as_str)
                 .filter(|v| !covered.contains(v))
                 .collect();
-            if missing.is_empty() {
+            return if missing.is_empty() {
                 Ok(())
             } else {
                 missing.sort_unstable();
@@ -1249,96 +1440,130 @@ fn check_match_exhaustiveness(
                     "non-exhaustive match on enum `{enum_name}`: missing variant(s): {}",
                     missing.join(", ")
                 ))
-            }
+            };
         }
-        Type::Custom(s) if s == "Option" || s.starts_with("Option<") => {
-            let inner_ty = extract_first_type_arg(target_ty);
-            let mut has_some = false;
-            let mut has_none = false;
-            for arm in arms {
-                match &arm.pattern {
-                    Pattern::Ident(name) if name == "None" => has_none = true,
-                    Pattern::Variant {
-                        enum_name,
-                        variant_name,
-                        fields,
-                    } if enum_name.is_none() || enum_name.as_deref() == Some("Option") => {
-                        if variant_name == "None" && fields.is_empty() {
-                            has_none = true;
-                        } else if variant_name == "Some" && fields.len() == 1 {
-                            let sub_ok = match inner_ty {
-                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
-                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
-                            };
-                            if sub_ok {
-                                has_some = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if has_some && has_none {
-                Ok(())
-            } else {
-                let mut missing = Vec::new();
-                if !has_none {
-                    missing.push("None");
-                }
-                if !has_some {
-                    missing.push("Some");
-                }
-                Err(format!(
-                    "non-exhaustive match on `{s}`: missing variant(s): {}",
-                    missing.join(", ")
-                ))
-            }
-        }
-        Type::Custom(s) if s == "Result" || s.starts_with("Result<") => {
-            let ok_ty = extract_first_type_arg(target_ty);
-            let err_ty = extract_second_type_arg(target_ty);
-            let mut has_ok = false;
-            let mut has_err = false;
-            for arm in arms {
-                if let Pattern::Variant {
+    }
+
+    if let Some(inner_ty) = target_ty.as_option_inner() {
+        let mut has_some = false;
+        let mut has_none = false;
+        let mut some_subs: Vec<&Pattern> = Vec::new();
+        for pat in patterns {
+            match pat {
+                Pattern::Ident(name) if name == "None" => has_none = true,
+                Pattern::Variant {
                     enum_name,
                     variant_name,
                     fields,
-                } = &arm.pattern
-                {
-                    if enum_name.is_none() || enum_name.as_deref() == Some("Result") {
-                        if variant_name == "Ok" && fields.len() == 1 {
-                            let sub_ok = match ok_ty {
-                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
-                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
-                            };
-                            if sub_ok {
-                                has_ok = true;
-                            }
-                        } else if variant_name == "Err" && fields.len() == 1 {
-                            let sub_ok = match err_ty {
-                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
-                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
-                            };
-                            if sub_ok {
-                                has_err = true;
-                            }
+                } if enum_name.is_none() || enum_name.as_deref() == Some("Option") => {
+                    if variant_name == "None" && fields.is_empty() {
+                        has_none = true;
+                    } else if variant_name == "Some" && fields.len() == 1 {
+                        if is_pattern_irrefutable(&fields[0], &inner_ty, ctx) {
+                            has_some = true;
+                        } else {
+                            some_subs.push(&fields[0]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let some_covered = has_some
+            || (!some_subs.is_empty()
+                && check_patterns_exhaustive(&inner_ty, &some_subs, ctx).is_ok());
+        return if some_covered && has_none {
+            Ok(())
+        } else {
+            let mut missing = Vec::new();
+            if !has_none {
+                missing.push("None");
+            }
+            if !some_covered {
+                missing.push("Some");
+            }
+            Err(format!(
+                "non-exhaustive match on `{}`: missing variant(s): {}",
+                target_ty.format_canonical(),
+                missing.join(", ")
+            ))
+        };
+    }
+
+    if let Some((ok_ty, err_ty)) = target_ty.as_result_parts() {
+        let mut has_ok = false;
+        let mut has_err = false;
+        let mut ok_subs: Vec<&Pattern> = Vec::new();
+        let mut err_subs: Vec<&Pattern> = Vec::new();
+        for pat in patterns {
+            if let Pattern::Variant {
+                enum_name,
+                variant_name,
+                fields,
+            } = pat
+            {
+                if enum_name.is_none() || enum_name.as_deref() == Some("Result") {
+                    if variant_name == "Ok" && fields.len() == 1 {
+                        if is_pattern_irrefutable(&fields[0], &ok_ty, ctx) {
+                            has_ok = true;
+                        } else {
+                            ok_subs.push(&fields[0]);
+                        }
+                    } else if variant_name == "Err" && fields.len() == 1 {
+                        if is_pattern_irrefutable(&fields[0], &err_ty, ctx) {
+                            has_err = true;
+                        } else {
+                            err_subs.push(&fields[0]);
                         }
                     }
                 }
             }
-            if has_ok && has_err {
+        }
+        let ok_covered = has_ok
+            || (!ok_subs.is_empty() && check_patterns_exhaustive(&ok_ty, &ok_subs, ctx).is_ok());
+        let err_covered = has_err
+            || (!err_subs.is_empty() && check_patterns_exhaustive(&err_ty, &err_subs, ctx).is_ok());
+        return if ok_covered && err_covered {
+            Ok(())
+        } else {
+            let mut missing = Vec::new();
+            if !err_covered {
+                missing.push("Err");
+            }
+            if !ok_covered {
+                missing.push("Ok");
+            }
+            Err(format!(
+                "non-exhaustive match on `{}`: missing variant(s): {}",
+                target_ty.format_canonical(),
+                missing.join(", ")
+            ))
+        };
+    }
+
+    match target_ty {
+        Type::Bool => {
+            let mut has_true = false;
+            let mut has_false = false;
+            for pat in patterns {
+                match pat {
+                    Pattern::Literal(Literal::Bool(true)) => has_true = true,
+                    Pattern::Literal(Literal::Bool(false)) => has_false = true,
+                    _ => {}
+                }
+            }
+            if has_true && has_false {
                 Ok(())
             } else {
                 let mut missing = Vec::new();
-                if !has_err {
-                    missing.push("Err");
+                if !has_true {
+                    missing.push("true");
                 }
-                if !has_ok {
-                    missing.push("Ok");
+                if !has_false {
+                    missing.push("false");
                 }
                 Err(format!(
-                    "non-exhaustive match on `{s}`: missing variant(s): {}",
+                    "non-exhaustive match on Bool: missing {}",
                     missing.join(", ")
                 ))
             }
@@ -1354,25 +1579,7 @@ fn is_numeric(ty: &Type) -> bool {
 }
 
 fn is_type_compatible(expected: &Type, actual: &Type) -> bool {
-    if expected == actual {
-        return true;
-    }
-    match (expected, actual) {
-        (Type::Float, Type::Int) => true,
-        (Type::Custom(e), Type::Custom(a)) => {
-            if e == a {
-                return true;
-            }
-            if e.starts_with("Result") && a.starts_with("Result") {
-                return true;
-            }
-            if e.starts_with("Option") && a.starts_with("Option") {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
+    types_compatible_with_wildcards(expected, actual)
 }
 
 #[cfg(test)]
@@ -1980,5 +2187,920 @@ mod tests {
         };
         let err = check_function_types(&bad_res).expect_err("Result missing Err must fail");
         assert!(err.message.contains("Err"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn generic_type_arities_validated_in_declarations() {
+        let mk_mod_with_fn_ret = |ty: Type| Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![FunctionDecl {
+                name: "f".into(),
+                params: vec![],
+                return_type: ty,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Hole("h".into()),
+                is_ghost: false,
+            }],
+        };
+
+        for (bad_ty, expected) in [
+            (Type::Custom("Option".into()), "`Option` expects 1"),
+            (
+                Type::Custom("Option<Int, Bool>".into()),
+                "`Option` expects 1",
+            ),
+            (Type::Custom("Option<>".into()), "`Option` expects 1"),
+            (Type::Custom("Result".into()), "`Result` expects 2"),
+            (Type::Custom("Result<Int>".into()), "`Result` expects 2"),
+            (
+                Type::Custom("Result<Int, Bool, String>".into()),
+                "`Result` expects 2",
+            ),
+            (Type::Custom("List".into()), "`List` expects 1"),
+            (Type::Custom("List<Int, Bool>".into()), "`List` expects 1"),
+            (
+                Type::Custom("Result<Option<Int, Bool>, Int>".into()),
+                "`Option` expects 1",
+            ),
+            (Type::Custom("Option<List>".into()), "`List` expects 1"),
+        ] {
+            let err = check_module_types_skip_holes(&mk_mod_with_fn_ret(bad_ty.clone()))
+                .unwrap_err_or_else(|| panic!("expected arity error for {bad_ty:?}"));
+            assert!(
+                err.message.contains(expected),
+                "for {bad_ty:?}, expected `{expected}`, got: {}",
+                err.message
+            );
+        }
+
+        // Also checked in record fields, enum variant fields, and effect ops.
+        let bad_record = Module {
+            types: vec![TypeDef::Record {
+                name: "R".into(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "x".into(),
+                    ty: Type::Custom("Result<Int>".into()),
+                }],
+                invariants: vec![],
+            }],
+            effects: vec![],
+            functions: vec![],
+        };
+        assert!(check_module_types(&bad_record).is_err());
+
+        let bad_enum = Module {
+            types: vec![TypeDef::Enum {
+                name: "E".into(),
+                variants: vec![axiom_ast::VariantDef {
+                    name: "V".into(),
+                    fields: vec![axiom_ast::FieldDef {
+                        name: "x".into(),
+                        ty: Type::Custom("Option<Int, Int>".into()),
+                    }],
+                }],
+            }],
+            effects: vec![],
+            functions: vec![],
+        };
+        assert!(check_module_types(&bad_enum).is_err());
+
+        let bad_eff = Module {
+            types: vec![],
+            effects: vec![axiom_ast::EffectDecl {
+                name: "IO".into(),
+                operations: vec![axiom_ast::EffectOp {
+                    name: "read".into(),
+                    params: vec![],
+                    return_type: Type::Custom("List".into()),
+                }],
+            }],
+            functions: vec![],
+        };
+        assert!(check_module_types(&bad_eff).is_err());
+    }
+
+    trait ExpectErrHelper<E> {
+        fn unwrap_err_or_else<F: FnOnce() -> String>(self, msg: F) -> E;
+    }
+
+    impl<T, E> ExpectErrHelper<E> for Result<T, E> {
+        fn unwrap_err_or_else<F: FnOnce() -> String>(self, msg: F) -> E {
+            match self {
+                Err(e) => e,
+                Ok(_) => panic!("{}", msg()),
+            }
+        }
+    }
+
+    #[test]
+    fn option_and_result_mismatch_rejected_across_contexts() {
+        // Return type mismatch: Option<Int> vs Option<Bool>
+        let bad_opt_ret = FunctionDecl {
+            name: "bad_opt_ret".into(),
+            params: vec![],
+            return_type: Type::Custom("Option<Int>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Call {
+                callee: Box::new(Expr::Ident("Some".into())),
+                args: vec![Expr::Literal(Literal::Bool(true))],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_opt_ret).is_err());
+
+        // Return type ok: None matches Option<Int>
+        let good_opt_none = FunctionDecl {
+            name: "good_opt_none".into(),
+            params: vec![],
+            return_type: Type::Custom("Option<Int>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Ident("None".into()),
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good_opt_none).is_ok());
+
+        // Qualified Option.None matches Option<Int>
+        let good_opt_qual_none = FunctionDecl {
+            name: "good_opt_qual_none".into(),
+            params: vec![],
+            return_type: Type::Custom("Option<Int>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Option".into())),
+                field: "None".into(),
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good_opt_qual_none).is_ok());
+
+        // Call arg mismatch: takes_opt(Some(true)) where takes_opt(Option<Int>)
+        let takes_opt = FunctionDecl {
+            name: "takes_opt".into(),
+            params: vec![FunctionParam {
+                name: "o".into(),
+                ty: Type::Custom("Option<Int>".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(Literal::Int(0)),
+            is_ghost: false,
+        };
+        let bad_call = FunctionDecl {
+            name: "bad_call".into(),
+            params: vec![],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Call {
+                callee: Box::new(Expr::Ident("takes_opt".into())),
+                args: vec![Expr::Call {
+                    callee: Box::new(Expr::Ident("Some".into())),
+                    args: vec![Expr::Literal(Literal::Bool(true))],
+                }],
+            },
+            is_ghost: false,
+        };
+        let call_mod = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![takes_opt, bad_call],
+        };
+        assert!(check_module_types(&call_mod).is_err());
+
+        // Match arm mismatch: Some(1) vs Some(true) (even with leading None arm)
+        let bad_match_arms = FunctionDecl {
+            name: "bad_match_arms".into(),
+            params: vec![FunctionParam {
+                name: "n".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Custom("Option<Int>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("n".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Int(0)),
+                        body: Expr::Ident("None".into()),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Int(1)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Some".into())),
+                            args: vec![Expr::Literal(Literal::Int(1))],
+                        },
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Wildcard,
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Some".into())),
+                            args: vec![Expr::Literal(Literal::Bool(true))],
+                        },
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_match_arms).is_err());
+
+        // Equality mismatch: Option<Int> == Option<Bool>
+        let bad_opt_eq = FunctionDecl {
+            name: "bad_opt_eq".into(),
+            params: vec![
+                FunctionParam {
+                    name: "a".into(),
+                    ty: Type::Custom("Option<Int>".into()),
+                },
+                FunctionParam {
+                    name: "b".into(),
+                    ty: Type::Custom("Option<Bool>".into()),
+                },
+            ],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                left: Box::new(Expr::Ident("a".into())),
+                op: BinaryOperator::Equal,
+                right: Box::new(Expr::Ident("b".into())),
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_opt_eq).is_err());
+
+        // Equality ok: Option<Int> == None
+        let good_opt_eq = FunctionDecl {
+            name: "good_opt_eq".into(),
+            params: vec![FunctionParam {
+                name: "a".into(),
+                ty: Type::Custom("Option<Int>".into()),
+            }],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                left: Box::new(Expr::Ident("a".into())),
+                op: BinaryOperator::Equal,
+                right: Box::new(Expr::Ident("None".into())),
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good_opt_eq).is_ok());
+
+        // Result<Int, Bool> vs Result<Int, Int> and Result<Bool, Bool>
+        for (expected, actual_fn, arg_lit) in [
+            ("Result<Int, Bool>", "Err", Literal::Int(1)),
+            ("Result<Int, Bool>", "Ok", Literal::Bool(true)),
+        ] {
+            let f = FunctionDecl {
+                name: "bad_res".into(),
+                params: vec![],
+                return_type: Type::Custom(expected.into()),
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Call {
+                    callee: Box::new(Expr::Ident(actual_fn.into())),
+                    args: vec![Expr::Literal(arg_lit)],
+                },
+                is_ghost: false,
+            };
+            assert!(
+                check_function_types(&f).is_err(),
+                "expected {expected} vs {actual_fn} mismatch to fail"
+            );
+        }
+
+        // Result equality mismatch: Result<Int, Bool> == Result<Int, Int>
+        let bad_res_eq = FunctionDecl {
+            name: "bad_res_eq".into(),
+            params: vec![
+                FunctionParam {
+                    name: "a".into(),
+                    ty: Type::Custom("Result<Int, Bool>".into()),
+                },
+                FunctionParam {
+                    name: "b".into(),
+                    ty: Type::Custom("Result<Int, Int>".into()),
+                },
+            ],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                left: Box::new(Expr::Ident("a".into())),
+                op: BinaryOperator::Equal,
+                right: Box::new(Expr::Ident("b".into())),
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_res_eq).is_err());
+
+        // Result match arms unify Ok(1) and Err(true) -> Result<Int, Bool>
+        let good_res_unify = FunctionDecl {
+            name: "good_res_unify".into(),
+            params: vec![FunctionParam {
+                name: "b".into(),
+                ty: Type::Bool,
+            }],
+            return_type: Type::Custom("Result<Int, Bool>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("b".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(true)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Ok".into())),
+                            args: vec![Expr::Literal(Literal::Int(1))],
+                        },
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(false)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Err".into())),
+                            args: vec![Expr::Literal(Literal::Bool(true))],
+                        },
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good_res_unify).is_ok());
+
+        // Result match arms Ok(1) vs Ok(true) rejected
+        let bad_res_match = FunctionDecl {
+            name: "bad_res_match".into(),
+            params: vec![FunctionParam {
+                name: "b".into(),
+                ty: Type::Bool,
+            }],
+            return_type: Type::Custom("Result<Int, Bool>".into()),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("b".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(true)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Ok".into())),
+                            args: vec![Expr::Literal(Literal::Int(1))],
+                        },
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(false)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Ok".into())),
+                            args: vec![Expr::Literal(Literal::Bool(true))],
+                        },
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_res_match).is_err());
+    }
+
+    #[test]
+    fn nested_result_pattern_binding_and_exhaustiveness() {
+        let nested_ty = Type::Custom("Result<Result<Int, Bool>, Decimal>".into());
+
+        // Exhaustive nested match with exact inner variable types
+        let good = FunctionDecl {
+            name: "nested_ok".into(),
+            params: vec![FunctionParam {
+                name: "r".into(),
+                ty: nested_ty.clone(),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("r".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: Some("Result".into()),
+                            variant_name: "Ok".into(),
+                            fields: vec![Pattern::Variant {
+                                enum_name: None,
+                                variant_name: "Ok".into(),
+                                fields: vec![Pattern::Ident("n".into())],
+                            }],
+                        },
+                        body: Expr::BinaryOp {
+                            left: Box::new(Expr::Ident("n".into())),
+                            op: BinaryOperator::Add,
+                            right: Box::new(Expr::Literal(Literal::Int(1))),
+                        },
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Ok".into(),
+                            fields: vec![Pattern::Variant {
+                                enum_name: Some("Result".into()),
+                                variant_name: "Err".into(),
+                                fields: vec![Pattern::Ident("flag".into())],
+                            }],
+                        },
+                        body: Expr::Match {
+                            target: Box::new(Expr::Ident("flag".into())),
+                            arms: vec![
+                                axiom_ast::MatchArm {
+                                    pattern: Pattern::Literal(Literal::Bool(true)),
+                                    body: Expr::Literal(Literal::Int(1)),
+                                },
+                                axiom_ast::MatchArm {
+                                    pattern: Pattern::Literal(Literal::Bool(false)),
+                                    body: Expr::Literal(Literal::Int(0)),
+                                },
+                            ],
+                        },
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Err".into(),
+                            fields: vec![Pattern::Ident("d".into())],
+                        },
+                        body: Expr::Match {
+                            target: Box::new(Expr::BinaryOp {
+                                left: Box::new(Expr::Ident("d".into())),
+                                op: BinaryOperator::GreaterThan,
+                                right: Box::new(Expr::Literal(Literal::Decimal(0))),
+                            }),
+                            arms: vec![
+                                axiom_ast::MatchArm {
+                                    pattern: Pattern::Literal(Literal::Bool(true)),
+                                    body: Expr::Literal(Literal::Int(2)),
+                                },
+                                axiom_ast::MatchArm {
+                                    pattern: Pattern::Literal(Literal::Bool(false)),
+                                    body: Expr::Literal(Literal::Int(3)),
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good).is_ok());
+
+        // Non-exhaustive: missing Ok(Err(_))
+        let missing_inner = FunctionDecl {
+            name: "missing_inner".into(),
+            params: vec![FunctionParam {
+                name: "r".into(),
+                ty: nested_ty.clone(),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("r".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Ok".into(),
+                            fields: vec![Pattern::Variant {
+                                enum_name: None,
+                                variant_name: "Ok".into(),
+                                fields: vec![Pattern::Ident("n".into())],
+                            }],
+                        },
+                        body: Expr::Ident("n".into()),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Err".into(),
+                            fields: vec![Pattern::Wildcard],
+                        },
+                        body: Expr::Literal(Literal::Int(0)),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&missing_inner).expect_err("missing Ok(Err) must fail");
+        assert!(err.message.contains("Ok"), "got: {}", err.message);
+
+        // Wrong inner binding type: `d` is Decimal, not Int
+        let bad_binding = FunctionDecl {
+            name: "bad_binding".into(),
+            params: vec![FunctionParam {
+                name: "r".into(),
+                ty: nested_ty,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("r".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Ok".into(),
+                            fields: vec![Pattern::Wildcard],
+                        },
+                        body: Expr::Literal(Literal::Int(0)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Err".into(),
+                            fields: vec![Pattern::Ident("d".into())],
+                        },
+                        body: Expr::Ident("d".into()),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_binding).is_err());
+    }
+
+    #[test]
+    fn constructor_call_arity_and_bare_identifiers_enforced() {
+        for (name, args) in [
+            ("Some", vec![]),
+            (
+                "Some",
+                vec![
+                    Expr::Literal(Literal::Int(1)),
+                    Expr::Literal(Literal::Int(2)),
+                ],
+            ),
+            ("Ok", vec![]),
+            (
+                "Err",
+                vec![
+                    Expr::Literal(Literal::Int(1)),
+                    Expr::Literal(Literal::Int(2)),
+                ],
+            ),
+            ("None", vec![Expr::Literal(Literal::Int(1))]),
+        ] {
+            let f = FunctionDecl {
+                name: "bad_ctor".into(),
+                params: vec![],
+                return_type: Type::Int,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Call {
+                    callee: Box::new(Expr::Ident(name.into())),
+                    args,
+                },
+                is_ghost: false,
+            };
+            let err = check_function_types(&f)
+                .unwrap_err_or_else(|| panic!("expected arity error for `{name}`"));
+            assert!(
+                err.message.contains("constructor"),
+                "unexpected error for `{name}`: {}",
+                err.message
+            );
+        }
+
+        // Bare Some / Ok / Err as standalone value identifiers must fail
+        for bare in ["Some", "Ok", "Err"] {
+            let f = FunctionDecl {
+                name: "bare_ctor".into(),
+                params: vec![],
+                return_type: Type::Int,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Ident(bare.into()),
+                is_ghost: false,
+            };
+            let err = check_function_types(&f)
+                .unwrap_err_or_else(|| panic!("expected error for bare `{bare}`"));
+            assert!(
+                err.message.contains("requires 1 argument"),
+                "unexpected error for bare `{bare}`: {}",
+                err.message
+            );
+        }
+
+        // Qualified Option.Some / Result.Ok / Result.Err / Option.None arity checks
+        for (en, vn, args) in [
+            ("Option", "Some", vec![]),
+            ("Option", "None", vec![Expr::Literal(Literal::Int(1))]),
+            (
+                "Result",
+                "Ok",
+                vec![
+                    Expr::Literal(Literal::Int(1)),
+                    Expr::Literal(Literal::Int(2)),
+                ],
+            ),
+            ("Result", "Err", vec![]),
+        ] {
+            let f = FunctionDecl {
+                name: "bad_qual_ctor".into(),
+                params: vec![],
+                return_type: Type::Int,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Call {
+                    callee: Box::new(Expr::FieldAccess {
+                        target: Box::new(Expr::Ident(en.into())),
+                        field: vn.into(),
+                    }),
+                    args,
+                },
+                is_ghost: false,
+            };
+            assert!(
+                check_function_types(&f).is_err(),
+                "expected arity error for {en}.{vn}"
+            );
+        }
+
+        // Pattern arity and target type mismatch
+        let bad_pat_on_int = FunctionDecl {
+            name: "bad_pat_on_int".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("x".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: None,
+                        variant_name: "Some".into(),
+                        fields: vec![Pattern::Wildcard],
+                    },
+                    body: Expr::Literal(Literal::Int(0)),
+                }],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_pat_on_int).is_err());
+
+        let bad_pat_arity = FunctionDecl {
+            name: "bad_pat_arity".into(),
+            params: vec![FunctionParam {
+                name: "o".into(),
+                ty: Type::Custom("Option<Int>".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("o".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Some".into(),
+                            fields: vec![Pattern::Wildcard, Pattern::Wildcard],
+                        },
+                        body: Expr::Literal(Literal::Int(1)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "None".into(),
+                            fields: vec![],
+                        },
+                        body: Expr::Literal(Literal::Int(0)),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_pat_arity).is_err());
+    }
+
+    #[test]
+    fn binary_is_strict_for_option_and_result_and_preserves_user_enums() {
+        let mk_is_fn = |param_ty: Type, right: Expr| FunctionDecl {
+            name: "test_is".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: param_ty,
+            }],
+            return_type: Type::Bool,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::BinaryOp {
+                left: Box::new(Expr::Ident("x".into())),
+                op: BinaryOperator::Is,
+                right: Box::new(right),
+            },
+            is_ghost: false,
+        };
+
+        // Accepted
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Option<Int>".into()),
+            Expr::Ident("Some".into())
+        ))
+        .is_ok());
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Option<Int>".into()),
+            Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Option".into())),
+                field: "None".into(),
+            }
+        ))
+        .is_ok());
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Result<Int, Bool>".into()),
+            Expr::Ident("Ok".into())
+        ))
+        .is_ok());
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Result<Int, Bool>".into()),
+            Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Result".into())),
+                field: "Err".into(),
+            }
+        ))
+        .is_ok());
+
+        // Rejected
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Result<Int, Int>".into()),
+            Expr::Ident("Some".into())
+        ))
+        .is_err());
+        assert!(check_function_types(&mk_is_fn(Type::Int, Expr::Ident("Some".into()))).is_err());
+        assert!(check_function_types(&mk_is_fn(
+            Type::Custom("Option<Int>".into()),
+            Expr::Ident("Ok".into())
+        ))
+        .is_err());
+        assert!(check_function_types(&mk_is_fn(Type::Int, Expr::Ident("Err".into()))).is_err());
+        assert!(check_function_types(&mk_is_fn(
+            Type::Int,
+            Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Option".into())),
+                field: "Some".into(),
+            }
+        ))
+        .is_err());
+
+        // User-defined enum with Ok / Err variants still works!
+        let user_enum_mod = Module {
+            types: vec![TypeDef::Enum {
+                name: "MyStatus".into(),
+                variants: vec![
+                    axiom_ast::VariantDef {
+                        name: "Ok".into(),
+                        fields: vec![],
+                    },
+                    axiom_ast::VariantDef {
+                        name: "Err".into(),
+                        fields: vec![axiom_ast::FieldDef {
+                            name: "code".into(),
+                            ty: Type::Int,
+                        }],
+                    },
+                ],
+            }],
+            effects: vec![],
+            functions: vec![
+                mk_is_fn(Type::Custom("MyStatus".into()), Expr::Ident("Ok".into())),
+                FunctionDecl {
+                    name: "mk_ok".into(),
+                    params: vec![],
+                    return_type: Type::Custom("MyStatus".into()),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Ident("Ok".into()),
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "mk_err".into(),
+                    params: vec![],
+                    return_type: Type::Custom("MyStatus".into()),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::Ident("Err".into())),
+                        args: vec![Expr::Literal(Literal::Int(42))],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "match_status".into(),
+                    params: vec![FunctionParam {
+                        name: "s".into(),
+                        ty: Type::Custom("MyStatus".into()),
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Match {
+                        target: Box::new(Expr::Ident("s".into())),
+                        arms: vec![
+                            axiom_ast::MatchArm {
+                                pattern: Pattern::Ident("Ok".into()),
+                                body: Expr::Literal(Literal::Int(0)),
+                            },
+                            axiom_ast::MatchArm {
+                                pattern: Pattern::Variant {
+                                    enum_name: None,
+                                    variant_name: "Err".into(),
+                                    fields: vec![Pattern::Ident("code".into())],
+                                },
+                                body: Expr::Ident("code".into()),
+                            },
+                        ],
+                    },
+                    is_ghost: false,
+                },
+            ],
+        };
+        assert!(check_module_types(&user_enum_mod).is_ok());
+    }
+
+    #[test]
+    fn type_has_invariants_recurses_through_option_result_and_enum() {
+        let module = Module {
+            types: vec![
+                TypeDef::Record {
+                    name: "Pos".into(),
+                    fields: vec![axiom_ast::FieldDef {
+                        name: "v".into(),
+                        ty: Type::Int,
+                    }],
+                    invariants: vec![Expr::BinaryOp {
+                        left: Box::new(Expr::Ident("v".into())),
+                        op: BinaryOperator::GreaterThan,
+                        right: Box::new(Expr::Literal(Literal::Int(0))),
+                    }],
+                },
+                TypeDef::Enum {
+                    name: "Wrap".into(),
+                    variants: vec![
+                        axiom_ast::VariantDef {
+                            name: "Empty".into(),
+                            fields: vec![],
+                        },
+                        axiom_ast::VariantDef {
+                            name: "HasPos".into(),
+                            fields: vec![axiom_ast::FieldDef {
+                                name: "p".into(),
+                                ty: Type::Custom("Pos".into()),
+                            }],
+                        },
+                    ],
+                },
+            ],
+            effects: vec![],
+            functions: vec![],
+        };
+        let ctx = ModuleContext::from_module(&module);
+        assert!(ctx.type_has_invariants(&Type::Custom("Pos".into())));
+        assert!(ctx.type_has_invariants(&Type::Custom("Option<Pos>".into())));
+        assert!(ctx.type_has_invariants(&Type::Custom("Result<Pos, Int>".into())));
+        assert!(ctx.type_has_invariants(&Type::Custom("Result<Int, Option<Pos>>".into())));
+        assert!(ctx.type_has_invariants(&Type::Custom("Wrap".into())));
+        assert!(!ctx.type_has_invariants(&Type::Custom("Option<Int>".into())));
+        assert!(!ctx.type_has_invariants(&Type::Custom("Result<Int, Bool>".into())));
     }
 }

@@ -288,9 +288,7 @@ pub fn diagnose_module_with_config(
             continue;
         }
 
-        let has_return_invariant = !module
-            .expand_record_invariants_for_var("result", &function.return_type)
-            .is_empty();
+        let has_return_invariant = module.type_has_record_invariants(&function.return_type);
         let is_uncontracted_ghost =
             function.is_ghost && function.ensures.is_empty() && !has_return_invariant;
         let has_contracts = !is_uncontracted_ghost

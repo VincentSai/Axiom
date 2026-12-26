@@ -11,7 +11,7 @@
 - **注释**：单行 `//`，多行 `/* ... */`
 - **标识符**：小写驼峰或蛇形命名 `variable_name`，类型与 Effect 采用大驼峰 `TypeName`
 - **代码块**：强制使用大括号 `{ ... }`，分号 `;` 为语句分隔符（代码块最后一个表达式自动作为返回值）。
-- **多文件模块导入 (`import`)**：文件顶层或声明之间支持 `import "path/to/types.ax";`（分号可选），由 `axiom_parser::load_module_with_imports` 按拓扑顺序递归解析并去重（支持菱形依赖），自动检测循环导入与路径越界并 Fail-Closed 报错；无损格式化器 `axiom fmt` 会完整保留 `import` 行及其周围注释。
+- **多文件模块导入 (`import`)**：文件顶层或声明之间支持 `import "path/to/types.ax";` 或带别名 `import "path/to/types.ax" as Alias;`（分号可选），由 `axiom_parser::load_module_with_imports` 按拓扑顺序递归解析并去重（支持菱形依赖），自动检测循环导入与路径越界并 Fail-Closed 报错；带别名的导入通过两阶段规范化降级展开限定名称；无损格式化器 `axiom fmt` 会完整保留 `import` 行及其周围注释。
 
 ---
 
@@ -84,6 +84,11 @@ type Event =
 
 #### 内置泛型容器类型
 语言内置 `Option<T>`（`Some(value)` / `None`）、`Result<T, E>`（`Ok(value)` / `Err(error)`）与 `List<T>` 泛型容器类型供签名、字段与 `effect` 操作使用。用户源码**不支持**声明自定义泛型类型（例如暂不支持 `type MyOption<T> = ...` 语法）。
+
+自 `v1.3.0`（Profile `v13`）起，类型检查器与 SMT 验证器对内置泛型提供严格支持：
+- **精确类型参数与实参 arity 检查**：拒绝裸 `Option`/`Result`/`List` 与错误元数（如 `Option<Int, Bool>`、`Result<Int>`）；拒绝裸 `Some`/`Ok`/`Err` 标识符（用户自定义枚举同名单元变体除外）与错误构造/模式 arity。
+- **泛型统一与模式绑定**：通过 `Option<T>` / `Result<T, E>` 构造推断与递归统一检查返回类型、调用参数、`match` 分支与 `==`/`!=`；`match` 与 `is` 支持嵌套泛型（如 `Result<Result<Int, Bool>, Decimal>`）及 `Option.Some`/`Option.None`/`Result.Ok`/`Result.Err` 限定形式。
+- **原生单态化 SMT 编码**：SMT 编码器支持可表示类型参数的单态化 `Option<T>` / `Result<T, E>` 并递归传播嵌套 `Record` 不变式。
 
 ### 2.3 重复声明检查 (Duplicate-Declaration Rules)
 静态类型检查器（`crates/axiom-diagnostics/src/typecheck.rs`）在验证前强制拒绝模块内的重复声明（返回 `TypeError`）：
@@ -302,7 +307,7 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.2.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v12-sound-records-invariants-and-decimal-discipline`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.2.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v13-native-option-result-and-strict-generics`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
 - `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、`import` 声明、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
 - `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--max-mutants <n>] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件（含 `import` 依赖解析）或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--max-mutants <n>` 控制每个函数的最大变异测试数（默认 `10`）；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。

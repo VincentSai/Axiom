@@ -1823,9 +1823,7 @@ fn export_smt2(file: &Path, output: Option<&Path>) -> Result<(), CliError> {
     let mut exported_count = 0;
 
     for func in &module.functions {
-        let has_return_invariant = !module
-            .expand_record_invariants_for_var("result", &func.return_type)
-            .is_empty();
+        let has_return_invariant = module.type_has_record_invariants(&func.return_type);
         if !func.effects.is_empty()
             || (func.ensures.is_empty() && !has_return_invariant)
             || (func.is_ghost && func.ensures.is_empty() && !has_return_invariant)
@@ -1950,9 +1948,7 @@ fn enforce_code_emission_gate(
     }
 
     let has_effective_contracts = |f: &axiom_ast::FunctionDecl| {
-        let has_return_invariant = !module
-            .expand_record_invariants_for_var("result", &f.return_type)
-            .is_empty();
+        let has_return_invariant = module.type_has_record_invariants(&f.return_type);
         let is_uncontracted_ghost = f.is_ghost && f.ensures.is_empty() && !has_return_invariant;
         !is_uncontracted_ghost && (f.has_contracts() || has_return_invariant)
     };
