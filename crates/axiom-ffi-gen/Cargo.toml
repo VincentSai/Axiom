@@ -13,6 +13,4 @@ categories = ["development-tools", "ffi"]
 [dependencies]
 axiom-ast = { path = "../axiom-ast" }
 axiom-parser = { path = "../axiom-parser" }
-
-[dev-dependencies]
 axiom-transpiler = { path = "../axiom-transpiler" }
