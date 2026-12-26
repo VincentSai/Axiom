@@ -112,6 +112,7 @@ fn unity_bridge_erases_ghost_functions_and_ignores_record_invariants() {
         path_text(&output_dir),
         "--library-name",
         "axiom_ghost_test",
+        "--unsafe-unverified",
     ]);
     assert_success(&output);
 

@@ -14,11 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axiom_agent_pool::{AgentTaskPool, PoolError, PoolVerificationPolicy, SmtResult};
 use axiom_db::certificate::{
-    audit_certificate_with_policy, sha256_hex, source_ast_module_hash, CertAuditOptions,
-    CertSolverInfo, CertifiedFile, CertifiedFunction, ProofCertificate,
+    audit_certificate_with_policy, sha256_hex, CertAuditOptions, CertSolverInfo, CertifiedFile,
+    CertifiedFunction, CertifiedImport, ProofCertificate,
 };
 use axiom_db::{
-    current_verification_profile_hash, AstDatabase, DbError, NodeHash, CURRENT_VERIFICATION_PROFILE,
+    compute_module_hash, current_verification_profile_hash, AstDatabase, DbError, NodeHash,
+    CURRENT_VERIFICATION_PROFILE,
 };
 use axiom_diagnostics::{
     diagnose_module, diagnose_module_with_config, DiagnosticReport, DiagnosticStatus,
@@ -37,7 +38,7 @@ use axiom_vfs::{
     export_database_module, export_module_to_source, format_source, sync_source_to_database,
     VfsError,
 };
-use axiom_wit::{generate_wit, WitError};
+use axiom_wit::{generate_wit, generate_wit_guest_rust_glue, WitError};
 use bridge::generate_unity_bridge;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -203,6 +204,14 @@ pub enum Commands {
         /// WIT package ID. Defaults to the source file name in the `axiom` namespace.
         #[arg(long)]
         package: Option<String>,
+
+        /// Emit `wit-bindgen` guest Rust glue instead of a `.wit` interface file.
+        #[arg(long)]
+        guest_rust: bool,
+
+        /// Bypass formal verification gate (DANGEROUS: emits unverified bindings with warning).
+        #[arg(long)]
+        unsafe_unverified: bool,
     },
 
     /// Generate TypeScript declarations, C header files, or Rust C-ABI glue.
@@ -228,6 +237,10 @@ pub enum Commands {
         /// Map `Int` and `Decimal` to `bigint` in generated TypeScript bindings.
         #[arg(long)]
         ts_bigint: bool,
+
+        /// Bypass formal verification gate (DANGEROUS: emits unverified bindings with warning).
+        #[arg(long)]
+        unsafe_unverified: bool,
     },
 
     /// Scaffold a new Axiom project structure.
@@ -259,6 +272,10 @@ pub enum Commands {
         /// Native library name used by generated P/Invoke declarations.
         #[arg(long, default_value = "axiom")]
         library_name: String,
+
+        /// Bypass formal verification gate (DANGEROUS: emits unverified bridge with warning).
+        #[arg(long)]
+        unsafe_unverified: bool,
     },
 
     /// Store and retrieve content-addressed modules in the AST database.
@@ -688,7 +705,15 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             file,
             output,
             package,
-        } => export_wit(&file, output.as_deref(), package.as_deref()),
+            guest_rust,
+            unsafe_unverified,
+        } => export_wit(
+            &file,
+            output.as_deref(),
+            package.as_deref(),
+            guest_rust,
+            unsafe_unverified,
+        ),
         Commands::ExportFfi {
             file,
             lang,
@@ -696,6 +721,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             guard,
             self_contained,
             ts_bigint,
+            unsafe_unverified,
         } => export_ffi(
             &file,
             &lang,
@@ -703,6 +729,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             guard.as_deref(),
             self_contained,
             ts_bigint,
+            unsafe_unverified,
         ),
         Commands::Scaffold {
             name,
@@ -714,7 +741,8 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             target,
             out,
             library_name,
-        } => generate_bridge(&source, &target, &out, &library_name),
+            unsafe_unverified,
+        } => generate_bridge(&source, &target, &out, &library_name, unsafe_unverified),
         Commands::Db { command } => match command {
             DatabaseCommands::Put { file, db } => database_put(&file, &db),
             DatabaseCommands::Export { hash, db, out } => {
@@ -1118,12 +1146,14 @@ fn generate_bridge(
     target: &str,
     out: &Path,
     library_name: &str,
+    unsafe_unverified: bool,
 ) -> Result<(), CliError> {
     if !target.eq_ignore_ascii_case("unity") {
         return Err(CliError::InvalidBridgeTarget(target.to_owned()));
     }
 
     let (module, _) = load_module_for_cli(source_path)?;
+    enforce_code_emission_gate(&module, unsafe_unverified)?;
     let files = generate_unity_bridge(&module, library_name);
 
     fs::create_dir_all(out).map_err(|source| CliError::CreateDirectory {
@@ -1145,13 +1175,25 @@ fn generate_bridge(
     Ok(())
 }
 
-fn export_wit(file: &Path, output: Option<&Path>, package: Option<&str>) -> Result<(), CliError> {
+fn export_wit(
+    file: &Path,
+    output: Option<&Path>,
+    package: Option<&str>,
+    guest_rust: bool,
+    unsafe_unverified: bool,
+) -> Result<(), CliError> {
     let (module, _) = load_module_for_cli(file)?;
+    enforce_code_emission_gate(&module, unsafe_unverified)?;
     let default_package = file
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("component");
-    let wit = generate_wit(&module, package.unwrap_or(default_package)).map_err(CliError::Wit)?;
+    let pkg = package.unwrap_or(default_package);
+    let wit = if guest_rust {
+        generate_wit_guest_rust_glue(&module, pkg).map_err(CliError::Wit)?
+    } else {
+        generate_wit(&module, pkg).map_err(CliError::Wit)?
+    };
 
     if let Some(output) = output {
         fs::write(output, wit).map_err(|source| CliError::WriteFile {
@@ -1176,8 +1218,17 @@ fn export_ffi(
     guard: Option<&str>,
     self_contained: bool,
     ts_bigint: bool,
+    unsafe_unverified: bool,
 ) -> Result<(), CliError> {
     let (module, _) = load_module_for_cli(file)?;
+    let normalized_lang = lang.to_ascii_lowercase();
+    if !matches!(
+        normalized_lang.as_str(),
+        "ts" | "typescript" | "c" | "header" | "c-prefixed" | "rust" | "c-abi" | "rust-adapter"
+    ) {
+        return Err(CliError::InvalidFfiLanguage(normalized_lang));
+    }
+    enforce_code_emission_gate(&module, unsafe_unverified)?;
     let default_guard = file
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1186,7 +1237,7 @@ fn export_ffi(
         + "_H";
     let guard_name = guard.unwrap_or(&default_guard);
 
-    let code = match lang.to_ascii_lowercase().as_str() {
+    let code = match normalized_lang.as_str() {
         "ts" | "typescript" => {
             generate_typescript_bindings_with_options(&module, ts_bigint).map_err(CliError::Ffi)?
         }
@@ -1209,7 +1260,7 @@ fn export_ffi(
             }
         }
         "rust-adapter" => generate_standalone_c_abi_rust_adapter(&module).map_err(CliError::Ffi)?,
-        other => return Err(CliError::InvalidFfiLanguage(other.to_string())),
+        _ => unreachable!(),
     };
 
     if let Some(output) = output {
@@ -1394,6 +1445,15 @@ fn verify(
     let files = discover_ax_files(paths)?;
     let single_file_mode = paths.len() == 1 && paths[0].is_file();
     let run_falsification = check_contract_strength || fail_on_weak;
+    let effective_max_mutants = if emit_cert.is_some() && run_falsification && max_mutants.is_none()
+    {
+        Some(usize::MAX)
+    } else {
+        max_mutants
+    };
+    let canonical_cwd = std::env::current_dir()
+        .ok()
+        .and_then(|dir| fs::canonicalize(dir).ok());
 
     let mut all_ok = true;
     let mut proved_count = 0usize;
@@ -1419,8 +1479,14 @@ fn verify(
             path: file.to_owned(),
             source: io::Error::new(io::ErrorKind::InvalidData, err),
         })?;
+        let mut loaded_module_info: Option<(axiom_ast::Module, Vec<PathBuf>)> = None;
         let reports = match load_module_with_imports(file) {
-            Ok((module, _)) => diagnose_module_with_config(&module, run_falsification, max_mutants),
+            Ok((module, loaded_paths)) => {
+                let diag =
+                    diagnose_module_with_config(&module, run_falsification, effective_max_mutants);
+                loaded_module_info = Some((module, loaded_paths));
+                diag
+            }
             Err(err) => {
                 let suggested_action = match &err {
                     LoadError::Parse { error, .. } => format!(
@@ -1429,6 +1495,9 @@ fn verify(
                     ),
                     LoadError::CircularImport { .. } => {
                         "Break the circular `import` cycle between the reported files.".into()
+                    }
+                    LoadError::PathTraversal { .. } => {
+                        "Keep all `import` paths relative and inside the project directory.".into()
                     }
                     LoadError::Io { .. } => {
                         "Ensure every imported `.ax` file exists and is readable.".into()
@@ -1504,12 +1573,44 @@ fn verify(
                         .map(|f| format!("{:?}", f.status)),
                     mutants_killed: r.falsification.as_ref().map(|f| f.mutants_killed),
                     mutants_tested: r.falsification.as_ref().map(|f| f.mutants_tested),
+                    mutants_equivalent: r.falsification.as_ref().map(|f| f.mutants_equivalent),
+                    mutants_total_generated: r
+                        .falsification
+                        .as_ref()
+                        .map(|f| f.mutants_total_generated),
                 })
                 .collect();
+            let canonical_entry = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+            let mut imported_files = Vec::new();
+            let mut ast_module_hash = None;
+            if let Some((ref module, ref loaded_paths)) = loaded_module_info {
+                ast_module_hash = Some(compute_module_hash(module).as_str().to_owned());
+                for dep_path in loaded_paths {
+                    if dep_path == &canonical_entry {
+                        continue;
+                    }
+                    let portable_path = canonical_cwd
+                        .as_ref()
+                        .and_then(|cwd| dep_path.strip_prefix(cwd).ok())
+                        .map_or_else(
+                            || sarif::format_artifact_uri(dep_path),
+                            sarif::format_artifact_uri,
+                        );
+                    let dep_bytes = fs::read(dep_path).map_err(|source| CliError::ReadSource {
+                        path: dep_path.clone(),
+                        source,
+                    })?;
+                    imported_files.push(CertifiedImport {
+                        path: portable_path,
+                        source_sha256: sha256_hex(&dep_bytes),
+                    });
+                }
+            }
             certified_files.push(CertifiedFile {
                 path: sarif::format_artifact_uri(file),
                 source_sha256: sha256_hex(&raw_bytes),
-                ast_module_hash: source_ast_module_hash(&source),
+                ast_module_hash,
+                imported_files,
                 functions,
             });
         }
@@ -1597,7 +1698,9 @@ fn verify(
                         }
                     }
                     if let Some(f) = &r.falsification {
-                        let trunc_note = if f.mutants_total_generated > f.mutants_tested {
+                        let trunc_note = if f.mutants_total_generated
+                            > f.mutants_tested.saturating_add(f.mutants_equivalent)
+                        {
                             format!(
                                 " (truncated from {} generated mutant(s); pass --max-mutants to inspect more)",
                                 f.mutants_total_generated
@@ -1796,24 +1899,31 @@ fn load_module_for_cli(file: &Path) -> Result<(axiom_ast::Module, Vec<PathBuf>),
     })
 }
 
-fn verify_and_transpile_module(
-    file: &Path,
+fn enforce_code_emission_gate(
     module: &axiom_ast::Module,
     unsafe_unverified: bool,
-) -> Result<String, CliError> {
+) -> Result<bool, CliError> {
     // Always enforce effect isolation and static type soundness (including duplicate
     // declarations and ghost-call restrictions), even for uncontracted functions.
     if let Err(err) = check_module_effects(module) {
         return Err(CliError::EffectViolation(err.to_string()));
     }
 
-    if extract_holes(module).is_empty() {
+    let holes = extract_holes(module);
+    if holes.is_empty() {
         if let Err(err) = axiom_diagnostics::typecheck::check_module_types(module) {
             return Err(CliError::TypeError(format!(
                 "in `{}`: {}",
                 err.function_name, err.message
             )));
         }
+    } else if !unsafe_unverified {
+        return Err(CliError::UnverifiedContracts {
+            message: format!(
+                "module contains unresolved hole `?{}`. Pass `--unsafe-unverified` to override.",
+                holes[0].hole_id
+            ),
+        });
     }
 
     let has_effective_contracts = |f: &axiom_ast::FunctionDecl| {
@@ -1862,6 +1972,16 @@ fn verify_and_transpile_module(
             }
         }
     }
+
+    Ok(has_contracted)
+}
+
+fn verify_and_transpile_module(
+    file: &Path,
+    module: &axiom_ast::Module,
+    unsafe_unverified: bool,
+) -> Result<String, CliError> {
+    let has_contracted = enforce_code_emission_gate(module, unsafe_unverified)?;
 
     let mut rust = transpile_to_rust(module).map_err(|source| CliError::Transpile {
         path: file.to_owned(),
@@ -1982,8 +2102,7 @@ fn create_task_pool(
     let pool = if let Some(db_path) = db {
         AgentTaskPool::open_persisted(file, db_path).map_err(CliError::Pool)?
     } else {
-        let source = read_source(file)?;
-        AgentTaskPool::from_source(&source).map_err(CliError::Pool)?
+        AgentTaskPool::from_file(file).map_err(CliError::Pool)?
     };
     Ok(pool.with_policy(policy))
 }
@@ -2118,6 +2237,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 PoolVerificationPolicy::Permissive
             };
             let mut pool = create_task_pool(&file, db.as_deref(), policy)?;
+            let mut applied_solutions: Option<std::collections::HashMap<String, String>> = None;
             if let Some(solutions_path) = solutions {
                 let sol_content =
                     fs::read_to_string(&solutions_path).map_err(|source| CliError::ReadSource {
@@ -2126,10 +2246,10 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     })?;
                 let map: std::collections::HashMap<String, String> =
                     serde_json::from_str(&sol_content).map_err(CliError::Serialize)?;
-                for (hole_id, expr_str) in map {
+                for (hole_id, expr_str) in &map {
                     println!("Applying solution for ?{hole_id}...");
                     let res = pool
-                        .submit_solution(&hole_id, &expr_str)
+                        .submit_solution(hole_id, expr_str)
                         .map_err(CliError::Pool)?;
                     match res {
                         SmtResult::CounterExample(inputs) => {
@@ -2145,9 +2265,29 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                         _ => {}
                     }
                 }
+                applied_solutions = Some(map);
             }
             let verified_module = pool.assemble_verified_module().map_err(CliError::Pool)?;
-            let assembled_source = export_module_to_source(&verified_module);
+            let patched_source = applied_solutions.as_ref().and_then(|map| {
+                if map.is_empty() {
+                    return None;
+                }
+                let mut src = read_source(&file).ok()?;
+                let mut hole_ids: Vec<&String> = map.keys().collect();
+                hole_ids.sort();
+                for hole_id in hole_ids {
+                    let expr_str = &map[hole_id];
+                    src = axiom_agent_pool::patch_hole_in_source(&src, hole_id, expr_str).ok()?;
+                }
+                let parsed = axiom_parser::parse_file_with_imports(&src).ok()?;
+                if extract_holes(&parsed.module).is_empty() {
+                    Some(src)
+                } else {
+                    None
+                }
+            });
+            let assembled_source =
+                patched_source.unwrap_or_else(|| export_module_to_source(&verified_module));
             if let Some(out_path) = output {
                 fs::write(&out_path, &assembled_source).map_err(|source| CliError::WriteFile {
                     path: out_path.clone(),

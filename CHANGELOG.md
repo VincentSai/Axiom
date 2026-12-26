@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-No unreleased changes yet.
+### Added
+- **`export-wit --guest-rust`**: Wired `axiom_wit::generate_wit_guest_rust_glue` to the `axiom export-wit` CLI behind `--guest-rust`.
+- **`--unsafe-unverified` Override on Binding Generators**: Added explicit opt-in `--unsafe-unverified` flags to `export-ffi`, `export-wit`, and `bridge` after bringing them under the shared fail-closed code-emission gate.
+
+### Fixed
+- **Fail-Closed Code-Emission Gate Across All Backends**: Factored `enforce_code_emission_gate` and applied effect, typecheck, unresolved-hole, and SMT proof checks to `emit-rust`, `run`, `export-ffi`, `export-wit`, and `bridge`.
+- **Multi-File & Non-Truncated Proof Certificates**: `axiom verify --emit-cert` now records transitive `imported_files` SHA-256 digests and merged `ast_module_hash`, defaults to uncapped mutation testing when `--max-mutants` is omitted, and records `mutants_equivalent` / `mutants_total_generated`. `axiom audit-cert --require-strong` rejects unrecorded/tampered imports and truncated mutation coverage.
+- **Import Root-Dir Path-Traversal Containment**: `load_module_with_imports` rejects absolute and escaping relative `import` paths with `LoadError::PathTraversal`, surfaced with actionable hints in `axiom verify` and `axiom check`.
+- **Z3 Persistent Worker Stderr Fail-Closed Guarantee**: `Z3PersistentWorker` now treats solver stderr errors fail-closed rather than accepting potentially corrupted responses.
+- **Pool Multi-File, Comment-Preserving Assembly & Soundness Gates**: `axiom pool` loads multi-file `import`s via `AgentTaskPool::from_file`, enforces effect/typecheck gates across submissions and assembly, and preserves entry-file comments on `pool assemble --solutions` when patching applies cleanly.
 
 ## [1.2.0] - 2026-12-26
 

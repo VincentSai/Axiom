@@ -46,10 +46,10 @@ axiom export-smt2 <file> [-o <output>]
 axiom extract-holes <file> [--out-dir <dir>]
 axiom emit-rust <file> [-o <output>] [--unsafe-unverified]
 axiom run <file> [--unsafe-unverified]
-axiom export-wit <file> [-o <output>] [--package <pkg>] [--guest-rust]
-axiom export-ffi <file> --lang <ts|c|rust|rust-adapter> [-o <output>] [--guard <name>] [--self-contained] [--ts-bigint]
+axiom export-wit <file> [-o <output>] [--package <pkg>] [--guest-rust] [--unsafe-unverified]
+axiom export-ffi <file> --lang <ts|c|rust|rust-adapter> [-o <output>] [--guard <name>] [--self-contained] [--ts-bigint] [--unsafe-unverified]
 axiom scaffold <name> [--target <web|native|ffi>] [--out-dir <dir>]
-axiom bridge <source> --target unity --out <dir> [--library-name <name>]
+axiom bridge <source> --target unity --out <dir> [--library-name <name>] [--unsafe-unverified]
 axiom db put <file> [--db .axiom/astdb.json]
 axiom db export <hash> [--db .axiom/astdb.json] [--out <file>]
 axiom pool status <file> [--db <path>] [--strict] [--json]
@@ -66,10 +66,11 @@ axiom solver-info [--json]
    - `axiom verify` hard-fails on `ParseError`, `TypeError` (including duplicate types across records+enums, duplicate record fields, enum variants, effects, effect ops, functions, and params), `EffectViolation`, `UnresolvedHole`, `ContractViolation`, `VacuousContract`, `Unknown`, and `Skipped` (when `has_contracts == true`).
    - Pass `--strict` to require `Proved` (reject `Sampled`).
    - Pass `--check-contract-strength` (or `--fail-on-weak`) and optional `--max-mutants <n>` (default `10`) to run contract falsification / mutation testing (prioritizing `"swap if/else branches"`, `"drop logical negation (!)"`, and `if`-`condition:` boundary flips, with truncation notice in `summary`) and catch weak specifications (`FalsificationStatus::WeakContract`).
-   - Pass `--format sarif` for SARIF 2.1.0 CI output (rules `AX001`–`AX009`), `--emit-cert <path>` to emit an offline-auditable `ProofCertificate` (schema `1.0.0`), and `--pin-solver-sha256 <hex>` on `doctor`, `verify`, and `audit-cert` to pin the expected Z3 binary digest.
-   - Use `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]` to audit certificates offline via the self-hosted `cert_audit_allows` kernel.
-   - Multi-file projects use `import "path.ax";` (resolved via `axiom_parser::load_module_with_imports` with cycle and path-traversal checks).
-   - Never pass `--unsafe-unverified` to `emit-rust` or `run` in production workflows (`emit-rust` and `run` enforce both effect and typecheck gates).
+   - Pass `--format sarif` for SARIF 2.1.0 CI output (rules `AX001`–`AX009`), `--emit-cert <path>` to emit an offline-auditable `ProofCertificate` (schema `1.0.0`) recording transitive `imported_files` digests and uncapped mutation counts (`mutants_equivalent`, `mutants_total_generated`) by default, and `--pin-solver-sha256 <hex>` on `doctor`, `verify`, and `audit-cert` to pin the expected Z3 binary digest.
+   - Use `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]` to audit certificates offline via the self-hosted `cert_audit_allows` kernel (fails closed on unrecorded/tampered `imported_files` or truncated `mutants_total_generated` coverage under `--require-strong`).
+   - Multi-file projects use `import "path.ax";` (resolved via `axiom_parser::load_module_with_imports` with cycle and root-dir `LoadError::PathTraversal` checks rejecting absolute and escaping relative imports).
+   - Never pass `--unsafe-unverified` to `emit-rust`, `run`, `export-ffi`, `export-wit`, or `bridge` in production workflows (all five share the fail-closed effect, typecheck, hole, and SMT verification gate).
+   - `axiom pool` enforces effect and typecheck gates on `submit`, `assemble`, and auto-heal candidates and supports multi-file `import`s via `AgentTaskPool::from_file` (comment-preserving `pool assemble --solutions` when entry-file patching applies).
 3. **Fail-Closed Floats & Decimal Discipline**:
    - IEEE-754 `Float` is **not** verified soundly under Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `SmtResult::Skipped` (fail-closed) rather than emitting a false proof.
    - `Decimal` is fixed-point (`i64` micros, scale `1_000_000`; use `0.0d` / `d` suffix literals). Mixing `Decimal` and `Float`, or mixing `Decimal` and `Int` with `+`, `-`, or `%`, is rejected with `TypeError` (only `*` and `/` allow `Decimal`/`Int` scaling). Use `Decimal` for monetary or exact-precision contracted logic.
