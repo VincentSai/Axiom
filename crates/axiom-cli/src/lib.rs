@@ -22,8 +22,8 @@ use axiom_db::{
     CURRENT_VERIFICATION_PROFILE,
 };
 use axiom_diagnostics::{
-    diagnose_module, diagnose_module_with_config, DiagnosticReport, DiagnosticStatus,
-    FalsificationStatus, ObligationOutcome,
+    diagnose_module_with_config, DiagnosticReport, DiagnosticStatus, FalsificationStatus,
+    ObligationOutcome,
 };
 use axiom_effects::check_module_effects;
 use axiom_ffi_gen::{
@@ -1393,21 +1393,24 @@ fn open_database(path: &Path) -> Result<AstDatabase, CliError> {
 fn check(file: &Path) -> Result<(), CliError> {
     let (module, _) = load_module_for_cli(file)?;
 
-    let reports = diagnose_module(&module);
-    let mut has_semantic_error = false;
-
-    for r in &reports {
-        match r.status {
-            DiagnosticStatus::EffectViolation | DiagnosticStatus::TypeError => {
-                eprintln!("error in `{}`: {}", file.display(), r.diagnosis);
-                eprintln!("  hint: {}", r.suggested_action);
-                has_semantic_error = true;
-            }
-            _ => {}
-        }
+    if let Err(err) = check_module_effects(&module) {
+        eprintln!("error in `{}`: {}", file.display(), err);
+        eprintln!(
+            "  hint: Declare required effects in `with [...]` or remove disallowed external calls."
+        );
+        return Err(CliError::VerificationFailed);
     }
 
-    if has_semantic_error {
+    if let Err(err) = axiom_diagnostics::typecheck::check_module_types_skip_holes(&module) {
+        eprintln!(
+            "error in `{}` (in `{}`): {}",
+            file.display(),
+            err.function_name,
+            err.message
+        );
+        eprintln!(
+            "  hint: Ensure declarations, invariants, and expressions match their declared types."
+        );
         return Err(CliError::VerificationFailed);
     }
 
@@ -1917,7 +1920,14 @@ fn enforce_code_emission_gate(
                 err.function_name, err.message
             )));
         }
-    } else if !unsafe_unverified {
+    } else if unsafe_unverified {
+        if let Err(err) = axiom_diagnostics::typecheck::check_module_types_skip_holes(module) {
+            return Err(CliError::TypeError(format!(
+                "in `{}`: {}",
+                err.function_name, err.message
+            )));
+        }
+    } else {
         return Err(CliError::UnverifiedContracts {
             message: format!(
                 "module contains unresolved hole `?{}`. Pass `--unsafe-unverified` to override.",

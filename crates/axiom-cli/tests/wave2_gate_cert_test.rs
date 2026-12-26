@@ -305,3 +305,100 @@ fn export_wit_guest_rust_emits_bindgen_glue_for_escrow_ledger() {
         "expected export!(AxiomGuest); in guest glue:\n{stdout}"
     );
 }
+
+#[test]
+fn check_detects_effect_violation_and_type_error_with_holes() {
+    let temp = TestDir::new("check_static_with_holes");
+
+    let effect_bad = temp.write(
+        "effect_bad.ax",
+        r#"
+        effect Log {
+            fn write(msg: String) -> Unit;
+        }
+
+        fn pending(x: Int) -> Int {
+            ?todo_impl
+        }
+
+        fn bad_caller() -> Unit {
+            Log.write("hi")
+        }
+        "#,
+    );
+    let effect_out = run_axiom(&["check", path_str(&effect_bad)]);
+    assert_fail(&effect_out, "check with EffectViolation and hole");
+    let effect_stderr = String::from_utf8_lossy(&effect_out.stderr);
+    assert!(
+        effect_stderr.contains("error in `") && effect_stderr.contains("hint:"),
+        "expected error and hint on stderr for EffectViolation, got:\n{effect_stderr}"
+    );
+
+    let type_bad = temp.write(
+        "type_bad.ax",
+        r#"
+        fn pending(x: Int) -> Int {
+            ?todo_impl
+        }
+
+        fn wrong_return() -> Int {
+            true
+        }
+        "#,
+    );
+    let type_out = run_axiom(&["check", path_str(&type_bad)]);
+    assert_fail(&type_out, "check with TypeError and hole");
+    let type_stderr = String::from_utf8_lossy(&type_out.stderr);
+    assert!(
+        type_stderr.contains("error in `")
+            && type_stderr.contains("wrong_return")
+            && type_stderr.contains("hint:"),
+        "expected error and hint on stderr for TypeError, got:\n{type_stderr}"
+    );
+}
+
+#[test]
+fn check_succeeds_on_multi_file_ledger() {
+    let ledger = repo_root()
+        .join("examples")
+        .join("multi_file_ledger")
+        .join("ledger.ax");
+    let out = run_axiom(&["check", path_str(&ledger)]);
+    assert_ok(&out, "axiom check multi_file_ledger/ledger.ax");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.starts_with("OK ")
+            && stdout.contains("type(s),")
+            && stdout.contains("effect(s),")
+            && stdout.contains("function(s),")
+            && stdout.contains("0 unresolved hole(s)"),
+        "unexpected axiom check output:\n{stdout}"
+    );
+}
+
+#[test]
+fn unsafe_unverified_emission_still_typechecks_sibling_hole_free_functions() {
+    let temp = TestDir::new("unsafe_hole_typecheck");
+    let src = temp.write(
+        "hole_and_type_error.ax",
+        r#"
+        fn pending(x: Int) -> Int {
+            ?todo_impl
+        }
+
+        fn wrong_return() -> Int {
+            true
+        }
+        "#,
+    );
+    let out = run_axiom(&["emit-rust", path_str(&src), "--unsafe-unverified"]);
+    assert_fail(
+        &out,
+        "emit-rust --unsafe-unverified with hole and sibling TypeError",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("wrong_return"),
+        "expected sibling TypeError for wrong_return, got:\n{stderr}"
+    );
+}
