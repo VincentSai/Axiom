@@ -1,6 +1,6 @@
 //! Lossless, comment-preserving formatter for Axiom (`.ax`) source code.
 
-use axiom_parser::{parse_module, ParseError};
+use axiom_parser::{parse_file_with_imports, ParseError};
 
 /// Formats valid Axiom source code while preserving every comment verbatim,
 /// declaration order, intentional single blank lines, and idiomatic syntax
@@ -9,7 +9,7 @@ use axiom_parser::{parse_module, ParseError};
 /// Returns `Err(ParseError)` immediately if `source` fails to parse.
 /// Empty or whitespace-only input returns `Ok(String::new())`.
 pub fn format_source(source: &str) -> Result<String, ParseError> {
-    let _original_ast = parse_module(source)?;
+    let _original_parsed = parse_file_with_imports(source)?;
     let normalized = normalize_line_endings(source);
     let (tokens, eof_trivia) = lex(&normalized);
 
@@ -350,6 +350,7 @@ enum BraceRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopState {
     Idle,
+    Import,
     TypeName,
     TypeAfterEq,
     EnumSingleLine,
@@ -453,7 +454,10 @@ impl Formatter {
 
     fn is_top_decl_keyword(tok: &Token) -> bool {
         tok.kind == TokenKind::Ident
-            && matches!(tok.text.as_str(), "type" | "effect" | "fn" | "ghost")
+            && matches!(
+                tok.text.as_str(),
+                "import" | "type" | "effect" | "fn" | "ghost"
+            )
     }
 
     fn is_fn_clause_keyword(tok: &Token) -> bool {
@@ -1086,9 +1090,15 @@ impl Formatter {
                     }
                 }
             }
+            TokenKind::StringLit => {
+                if self.is_top_level() && self.top_state == TopState::Import {
+                    self.top_state = TopState::Idle;
+                }
+            }
             TokenKind::Ident => {
                 if self.is_top_level() {
                     match tok.text.as_str() {
+                        "import" => self.top_state = TopState::Import,
                         "type" => self.top_state = TopState::TypeName,
                         "effect" => self.top_state = TopState::EffectName,
                         "ghost" | "fn" => {
@@ -1203,7 +1213,10 @@ fn compute_enum_multiline(tokens: &[Token], matching_close: &[Option<usize>]) ->
                     let t = &tokens[end];
                     if d == 0
                         && t.kind == TokenKind::Ident
-                        && matches!(t.text.as_str(), "type" | "effect" | "fn" | "ghost")
+                        && matches!(
+                            t.text.as_str(),
+                            "import" | "type" | "effect" | "fn" | "ghost"
+                        )
                     {
                         break;
                     }

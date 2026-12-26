@@ -1,11 +1,57 @@
 //! Pure parsing entry points for Axiom source code.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use axiom_ast::{
     BinaryOperator, EffectDecl, EffectOp, Expr, FieldDef, FunctionDecl, FunctionParam, Literal,
     MatchArm, Module, Pattern, Type, TypeDef, UnaryOperator, VariantDef,
 };
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedFile {
+    pub imports: Vec<String>,
+    pub module: Module,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    Io { path: PathBuf, message: String },
+    Parse { path: PathBuf, error: ParseError },
+    CircularImport { chain: Vec<PathBuf> },
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => {
+                write!(formatter, "failed to load `{}`: {message}", path.display())
+            }
+            Self::Parse { path, error } => {
+                write!(formatter, "failed to parse `{}`: {error}", path.display())
+            }
+            Self::CircularImport { chain } => {
+                let rendered = chain
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                write!(formatter, "circular import detected: {rendered}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse { error, .. } => Some(error),
+            Self::Io { .. } | Self::CircularImport { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
@@ -26,14 +72,17 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-pub fn parse_module(source: &str) -> Result<Module, ParseError> {
+pub fn parse_file_with_imports(source: &str) -> Result<ParsedFile, ParseError> {
     let mut parser = Parser::new(source);
     parser.skip_whitespace();
+    let mut imports = Vec::new();
     let mut types = Vec::new();
     let mut functions = Vec::new();
     let mut effects = Vec::new();
     while !parser.is_at_end() {
-        if parser.starts_word("type") {
+        if parser.starts_word("import") {
+            imports.push(parser.parse_import()?);
+        } else if parser.starts_word("type") {
             types.push(parser.parse_type_definition()?);
         } else if parser.starts_word("effect") {
             effects.push(parser.parse_effect()?);
@@ -42,15 +91,104 @@ pub fn parse_module(source: &str) -> Result<Module, ParseError> {
         } else if parser.starts_word("fn") {
             functions.push(parser.parse_function(false)?);
         } else {
-            return Err(parser.error("expected `type`, `effect`, `fn`, or `ghost fn` declaration"));
+            return Err(parser
+                .error("expected `import`, `type`, `effect`, `fn`, or `ghost fn` declaration"));
         }
         parser.skip_whitespace();
     }
-    Ok(Module {
-        types,
-        functions,
-        effects,
+    Ok(ParsedFile {
+        imports,
+        module: Module {
+            types,
+            functions,
+            effects,
+        },
     })
+}
+
+pub fn parse_module(source: &str) -> Result<Module, ParseError> {
+    parse_file_with_imports(source).map(|parsed| parsed.module)
+}
+
+pub fn load_module_with_imports(entry_path: &Path) -> Result<(Module, Vec<PathBuf>), LoadError> {
+    let canonical_entry = fs::canonicalize(entry_path).map_err(|error| LoadError::Io {
+        path: entry_path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+
+    let mut visited = HashSet::new();
+    let mut in_progress = Vec::new();
+    let mut loaded_paths = Vec::new();
+    let mut merged = Module {
+        types: Vec::new(),
+        functions: Vec::new(),
+        effects: Vec::new(),
+    };
+
+    load_module_recursive(
+        &canonical_entry,
+        &mut visited,
+        &mut in_progress,
+        &mut loaded_paths,
+        &mut merged,
+    )?;
+
+    Ok((merged, loaded_paths))
+}
+
+fn load_module_recursive(
+    canonical_path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    in_progress: &mut Vec<PathBuf>,
+    loaded_paths: &mut Vec<PathBuf>,
+    merged: &mut Module,
+) -> Result<(), LoadError> {
+    if let Some(cycle_start) = in_progress.iter().position(|path| path == canonical_path) {
+        let mut chain = in_progress[cycle_start..].to_vec();
+        chain.push(canonical_path.to_path_buf());
+        return Err(LoadError::CircularImport { chain });
+    }
+
+    if visited.contains(canonical_path) {
+        return Ok(());
+    }
+
+    in_progress.push(canonical_path.to_path_buf());
+
+    let source = fs::read_to_string(canonical_path).map_err(|error| LoadError::Io {
+        path: canonical_path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    let parsed = parse_file_with_imports(&source).map_err(|error| LoadError::Parse {
+        path: canonical_path.to_path_buf(),
+        error,
+    })?;
+
+    let base_dir = canonical_path.parent().unwrap_or_else(|| Path::new("."));
+    for import_path in parsed.imports {
+        let candidate = base_dir.join(&import_path);
+        let canonical_import = fs::canonicalize(&candidate).map_err(|error| LoadError::Io {
+            path: candidate,
+            message: error.to_string(),
+        })?;
+        load_module_recursive(
+            &canonical_import,
+            visited,
+            in_progress,
+            loaded_paths,
+            merged,
+        )?;
+    }
+
+    in_progress.pop();
+    visited.insert(canonical_path.to_path_buf());
+
+    merged.types.extend(parsed.module.types);
+    merged.effects.extend(parsed.module.effects);
+    merged.functions.extend(parsed.module.functions);
+    loaded_paths.push(canonical_path.to_path_buf());
+
+    Ok(())
 }
 
 pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
@@ -107,6 +245,25 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn parse_import(&mut self) -> Result<String, ParseError> {
+        self.expect_word("import")?;
+        self.skip_whitespace();
+        if self.peek_char() != Some('"') {
+            return Err(self.error("expected string literal path after `import`"));
+        }
+        let path_start = self.offset;
+        let path = match self.parse_string()? {
+            Expr::Literal(Literal::String(value)) => value,
+            _ => unreachable!("parse_string always returns Expr::Literal(Literal::String(_))"),
+        };
+        if path.trim().is_empty() {
+            self.offset = path_start;
+            return Err(self.error("import path cannot be empty"));
+        }
+        self.consume_char(';');
+        Ok(path)
+    }
+
     fn parse_type_definition(&mut self) -> Result<TypeDef, ParseError> {
         self.expect_word("type")?;
         let name = self.parse_ident()?;

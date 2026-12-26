@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use axiom_ast::{Expr, FunctionDecl, Module};
-use axiom_parser::parse_module;
+use axiom_parser::{parse_file_with_imports, parse_module};
 use axiom_vfs::format_source;
 
 /// Independently extracts all `// ...` and `/* ... */` comments in source order,
@@ -375,4 +375,66 @@ fn dogfood_all_repo_ax_files() {
             );
         }
     }
+}
+
+#[test]
+fn preserves_imports_comments_and_roundtrips() {
+    let source = r#"// Header comment
+import "common/types.ax"; // inline import comment
+import /* path comment */ "sub/my\"file.ax"
+
+// Between imports and types
+type Wrapper = {
+    value: Int,
+}
+
+import "helpers.ax";
+
+fn get(w: Wrapper) -> Int {
+    w.value
+}
+
+// EOF comment
+"#;
+
+    let original = parse_file_with_imports(source).expect("original must parse");
+    let formatted = format_source(source).expect("format_source must succeed");
+    let reparsed = parse_file_with_imports(&formatted).expect("formatted must parse");
+
+    assert_eq!(original, reparsed, "ParsedFile mismatch:\n{formatted}");
+    assert_eq!(
+        extract_comments(source),
+        extract_comments(&formatted),
+        "comments mismatch:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("import \"common/types.ax\"; // inline import comment"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("import /* path comment */ \"sub/my\\\"file.ax\""),
+        "{formatted}"
+    );
+    assert!(formatted.contains("import \"helpers.ax\";"), "{formatted}");
+    assert_eq!(
+        formatted,
+        format_source(&formatted).expect("second format must succeed"),
+        "formatter must be idempotent"
+    );
+
+    // Invalid empty import must fail formatting.
+    assert!(format_source("import \"\";\n").is_err());
+
+    // Enum followed directly by import keeps import at indent 0.
+    let enum_then_import =
+        "type Color =\n    | Red\n    | Blue\n// before import\nimport \"util.ax\";\n";
+    let fmt_enum = format_source(enum_then_import).expect("enum + import must format");
+    assert_eq!(
+        parse_file_with_imports(enum_then_import).unwrap(),
+        parse_file_with_imports(&fmt_enum).unwrap()
+    );
+    assert!(
+        fmt_enum.contains("\n// before import\nimport \"util.ax\";\n"),
+        "{fmt_enum}"
+    );
 }
