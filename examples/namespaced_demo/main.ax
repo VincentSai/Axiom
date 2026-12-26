@@ -3,25 +3,47 @@ import "v1.ax" as V1;
 import "v2.ax" as V2;
 
 fn combined_score(p1: V1.Point, p2: V2.Point, b: Shared.Basis) -> Int
-    requires {
-        p1.x <= 1000,
-        p1.y <= 1000,
-        p2.x <= 1000,
-        p2.y <= 1000,
-        p2.z <= 1000,
-        b.scale <= 10,
-    }
-    ensures {
-        result >= V1.metric(p1) + V2.metric(p2),
-    }
+    requires
+{
+    p1.x <= 1000,
+    p1.y <= 1000,
+    p2.x <= 1000,
+    p2.y <= 1000,
+    p2.z <= 1000,
+    b.scale <= 10,
+}
+    ensures
+{
+    result >= V1.metric(p1) + V2.metric(p2),
+}
 {
     V1.compute(p1, b) + V2.compute(p2, b)
 }
 
 fn status_total(s1: V1.Status, s2: V2.Status) -> Int
-    ensures {
-        result >= 0,
-    }
+    ensures
+{
+    result >= 0,
+    result == match s1 {
+        V1.Status.Ok => 0,
+        V1.Status.Err(code) => if code < 0 {
+            1
+        } else if code > 1000 {
+            1000
+        } else {
+            code
+        },
+    } + match s2 {
+        V2.Status.Ready => 0,
+        V2.Err(code) => if code < 0 {
+            2
+        } else if code >= 1000 {
+            1000
+        } else {
+            code + 1
+        },
+    },
+}
 {
     let a = match s1 {
         V1.Status.Ok => 0,
