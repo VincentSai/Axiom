@@ -731,6 +731,325 @@ impl SealedSolverBinary {
     }
 }
 
+const SAT_SENTINEL: &str = "__AXIOM_SAT_END__";
+const MODEL_SENTINEL: &str = "__AXIOM_MODEL_END__";
+
+struct ActiveZ3Process {
+    supervisor: crate::process_supervisor::ProcessSupervisor,
+    stdin: Option<std::process::ChildStdin>,
+    stdout_rx: std::sync::mpsc::Receiver<std::io::Result<String>>,
+    stdout_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_buf: std::sync::Arc<std::sync::Mutex<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveZ3Process {
+    fn spawn(sealed_path: &Path, timeout_ms: u32) -> Result<Self, String> {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+
+        let mut cmd = Command::new(sealed_path);
+        cmd.arg("-in")
+            .arg("-smt2")
+            .arg(format!("-t:{timeout_ms}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut supervisor = crate::process_supervisor::ProcessSupervisor::spawn(cmd)?;
+        let stdin = supervisor
+            .take_stdin()
+            .ok_or_else(|| "failed to acquire stdin pipe for persistent Z3 worker".to_string())?;
+        let stdout = supervisor
+            .take_stdout()
+            .ok_or_else(|| "failed to acquire stdout pipe for persistent Z3 worker".to_string())?;
+        let stderr = supervisor
+            .take_stderr()
+            .ok_or_else(|| "failed to acquire stderr pipe for persistent Z3 worker".to_string())?;
+
+        let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if stdout_tx.send(Ok(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = stdout_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_buf_clone = stderr_buf.clone();
+        let stderr_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut chunk = [0u8; 1024];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = stderr_buf_clone.lock() {
+                            if guard.len() < 8192 {
+                                guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            supervisor,
+            stdin: Some(stdin),
+            stdout_rx,
+            stdout_thread: Some(stdout_thread),
+            stderr_buf,
+            stderr_thread: Some(stderr_thread),
+        })
+    }
+
+    fn shutdown_with_exit_detail(mut self) -> String {
+        self.stdin.take();
+        let mut exit_detail = String::new();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        let mut exited_status = None;
+        while std::time::Instant::now() < wait_deadline {
+            if let Ok(Some(status)) = self.supervisor.try_wait() {
+                exited_status = Some(status);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if exited_status.is_none() {
+            let _ = self.supervisor.terminate();
+            if let Ok(Some(status)) = self.supervisor.try_wait() {
+                exited_status = Some(status);
+            }
+        }
+        if let Some(h) = self.stdout_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(status) = exited_status {
+            if !status.success() {
+                exit_detail = match status.code() {
+                    Some(c) => format!("exit code {c}"),
+                    None => "terminated by signal".into(),
+                };
+            }
+        }
+        if let Ok(guard) = self.stderr_buf.lock() {
+            let trimmed = guard.trim();
+            if !trimmed.is_empty() {
+                if !exit_detail.is_empty() {
+                    exit_detail.push_str(": ");
+                }
+                exit_detail.push_str(trimmed);
+            }
+        }
+        exit_detail
+    }
+}
+
+impl Drop for ActiveZ3Process {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.supervisor.terminate();
+        if let Some(h) = self.stdout_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Persistent interactive Z3 solver worker that reuses a single sealed Z3 process across queries.
+/// Uses `(reset)` between queries, strips `(get-model)` before `(check-sat)`, and requests
+/// `(get-model)` ONLY when `(check-sat)` returns `sat`. Respawns automatically after errors,
+/// EOF, crashes, or hard-deadline timeouts, failing closed on any abnormal termination.
+pub struct Z3PersistentWorker {
+    sealed_path: PathBuf,
+    timeout_ms: u32,
+    active: Option<ActiveZ3Process>,
+}
+
+fn prepare_interactive_query_body(smt2_query: &str) -> String {
+    let without_model = smt2_query.replace("(get-model)", "");
+    let trimmed = without_model.trim();
+    trimmed
+        .strip_suffix("(check-sat)")
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn read_lines_until_sentinel(
+    rx: &std::sync::mpsc::Receiver<std::io::Result<String>>,
+    sentinel: &str,
+    deadline: std::time::Instant,
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("z3 persistent worker timed out".into());
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => {
+                if line.trim().trim_matches('"') == sentinel {
+                    return Ok(lines);
+                }
+                lines.push(line);
+            }
+            Ok(Err(e)) => {
+                return Err(format!("z3 stdout read error: {e}"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("z3 persistent worker timed out".into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("z3 persistent worker exited unexpectedly (EOF)".into());
+            }
+        }
+    }
+}
+
+impl Z3PersistentWorker {
+    /// Spawns a new persistent interactive Z3 worker backed by `sealed_path`.
+    pub fn spawn(sealed_path: &Path, timeout_ms: u32) -> Result<Self, String> {
+        let active = ActiveZ3Process::spawn(sealed_path, timeout_ms)?;
+        Ok(Self {
+            sealed_path: sealed_path.to_path_buf(),
+            timeout_ms,
+            active: Some(active),
+        })
+    }
+
+    fn kill_active_with_context(&mut self, err: String) -> String {
+        if let Some(proc) = self.active.take() {
+            let detail = proc.shutdown_with_exit_detail();
+            if !detail.is_empty() {
+                return format!("{err} ({detail})");
+            }
+        }
+        err
+    }
+
+    /// Runs a query using the worker's configured timeout.
+    pub fn run_query(&mut self, smt2_query: &str) -> Result<Z3Result, String> {
+        self.run_query_with_timeout(smt2_query, self.timeout_ms)
+    }
+
+    /// Runs a query on the persistent Z3 worker with a hard deadline watchdog.
+    pub fn run_query_with_timeout(
+        &mut self,
+        smt2_query: &str,
+        timeout_ms: u32,
+    ) -> Result<Z3Result, String> {
+        use std::io::Write;
+
+        if self.timeout_ms != timeout_ms {
+            self.active.take();
+            self.timeout_ms = timeout_ms;
+        }
+        if self.active.is_none() {
+            self.active = Some(ActiveZ3Process::spawn(&self.sealed_path, timeout_ms)?);
+        }
+
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let body = prepare_interactive_query_body(smt2_query);
+        let sat_payload = format!("(reset)\n{body}\n(check-sat)\n(echo \"{SAT_SENTINEL}\")\n");
+
+        let write_res = (|| {
+            let proc = self.active.as_mut().expect("active worker present");
+            let stdin = proc
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "z3 persistent worker stdin closed".to_string())?;
+            stdin
+                .write_all(sat_payload.as_bytes())
+                .map_err(|e| format!("failed to write query to persistent Z3 worker: {e}"))?;
+            stdin
+                .flush()
+                .map_err(|e| format!("failed to flush persistent Z3 worker stdin: {e}"))
+        })();
+        if let Err(err) = write_res {
+            return Err(self.kill_active_with_context(err));
+        }
+
+        let sat_lines = {
+            let proc = self.active.as_ref().expect("active worker present");
+            read_lines_until_sentinel(&proc.stdout_rx, SAT_SENTINEL, deadline)
+        };
+        let sat_lines = match sat_lines {
+            Ok(lines) => lines,
+            Err(err) => return Err(self.kill_active_with_context(err)),
+        };
+
+        let sat_output = sat_lines.join("");
+        let trimmed = sat_output.trim();
+        if trimmed.contains("(error ") || trimmed.starts_with("(error") {
+            return Err(self.kill_active_with_context(format!("z3 error: {trimmed}")));
+        }
+
+        if trimmed.starts_with("unsat") {
+            return Ok(Z3Result::Unsat);
+        }
+        if trimmed.starts_with("unknown") || trimmed.starts_with("timeout") {
+            return Ok(Z3Result::Unknown(trimmed.to_string()));
+        }
+        if trimmed.starts_with("sat") {
+            let model_payload = format!("(get-model)\n(echo \"{MODEL_SENTINEL}\")\n");
+            let model_write_res = (|| {
+                let proc = self.active.as_mut().expect("active worker present");
+                let stdin = proc
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| "z3 persistent worker stdin closed".to_string())?;
+                stdin
+                    .write_all(model_payload.as_bytes())
+                    .map_err(|e| format!("failed to request model from Z3 worker: {e}"))?;
+                stdin
+                    .flush()
+                    .map_err(|e| format!("failed to flush model request to Z3 worker: {e}"))
+            })();
+            if let Err(err) = model_write_res {
+                return Err(self.kill_active_with_context(err));
+            }
+
+            let model_lines = {
+                let proc = self.active.as_ref().expect("active worker present");
+                read_lines_until_sentinel(&proc.stdout_rx, MODEL_SENTINEL, deadline)
+            };
+            let model_lines = match model_lines {
+                Ok(lines) => lines,
+                Err(err) => return Err(self.kill_active_with_context(err)),
+            };
+            let model_output = model_lines.join("");
+            if model_output.contains("(error ") {
+                return Err(self
+                    .kill_active_with_context(format!("z3 model error: {}", model_output.trim())));
+            }
+            return Ok(Z3Result::Sat(parse_z3_model(&model_output)));
+        }
+
+        Err(self.kill_active_with_context(format!("unrecognized z3 output: {trimmed}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

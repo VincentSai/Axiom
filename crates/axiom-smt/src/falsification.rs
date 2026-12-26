@@ -8,10 +8,11 @@ use axiom_ast::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::z3_solver::{SealedSolverBinary, Z3PersistentWorker};
 use crate::{verify_function_in_module, SmtResult};
 
-/// Maximum number of deterministic AST mutants evaluated per function.
-const MAX_MUTANTS: usize = 10;
+/// Default maximum number of deterministic AST mutants evaluated per function.
+pub const DEFAULT_MAX_MUTANTS: usize = 10;
 
 /// Overall outcome of contract strength (mutation) checking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub struct FalsificationReport {
     pub status: FalsificationStatus,
     pub mutants_tested: usize,
     pub mutants_killed: usize,
+    #[serde(default)]
+    pub mutants_total_generated: usize,
     pub surviving_mutants: Vec<SurvivingMutant>,
     pub summary: String,
 }
@@ -44,9 +47,38 @@ struct Mutant {
     body: Expr,
 }
 
-/// Runs deterministic AST mutations against `func.body` and re-verifies each mutant
-/// against `func`'s contracts to detect overly weak `ensures` specifications.
+/// Runs deterministic AST mutations against `func.body` using `DEFAULT_MAX_MUTANTS`
+/// and re-verifies each mutant against `func`'s contracts to detect overly weak `ensures` specifications.
 pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> FalsificationReport {
+    check_contract_strength_with_limit(func, module, DEFAULT_MAX_MUTANTS)
+}
+
+/// Runs deterministic AST mutations against `func.body` with a configurable mutant budget
+/// and re-verifies each mutant against `func`'s contracts.
+pub fn check_contract_strength_with_limit(
+    func: &FunctionDecl,
+    module: &Module,
+    max_mutants: usize,
+) -> FalsificationReport {
+    check_contract_strength_impl(func, module, max_mutants, None)
+}
+
+pub(crate) fn check_contract_strength_with_solver(
+    func: &FunctionDecl,
+    module: &Module,
+    max_mutants: usize,
+    sealed_solver: &SealedSolverBinary,
+    worker: &mut Z3PersistentWorker,
+) -> FalsificationReport {
+    check_contract_strength_impl(func, module, max_mutants, Some((sealed_solver, worker)))
+}
+
+fn check_contract_strength_impl(
+    func: &FunctionDecl,
+    module: &Module,
+    max_mutants: usize,
+    mut solver: Option<(&SealedSolverBinary, &mut Z3PersistentWorker)>,
+) -> FalsificationReport {
     let has_return_invariant =
         crate::smtlib2::return_type_invariant_record_name(func, module).is_some();
     if func.ensures.is_empty() && !has_return_invariant {
@@ -71,7 +103,7 @@ pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> Falsific
         }
     }
 
-    let mutants = generate_mutants(func, module);
+    let (mutants, mutants_total_generated) = generate_mutants(func, module, max_mutants);
     if mutants.is_empty() {
         return skipped_report("no applicable mutations for function body");
     }
@@ -97,7 +129,21 @@ pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> Falsific
 
         let mutated_expr = format_expr_compact(&mutated_func.body);
 
-        match verify_function_in_module(&mutated_func, &mutated_module) {
+        let verify_res = match solver.as_mut() {
+            Some((sealed, worker)) => {
+                crate::obligations::verify_function_with_obligations_using_solver(
+                    &mutated_func,
+                    &mutated_module,
+                    sealed,
+                    worker,
+                    false,
+                )
+                .0
+            }
+            None => verify_function_in_module(&mutated_func, &mutated_module),
+        };
+
+        match verify_res {
             SmtResult::Proved { .. } => {
                 mutants_tested += 1;
                 surviving_mutants.push(SurvivingMutant {
@@ -125,16 +171,25 @@ pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> Falsific
     }
 
     if mutants_tested == 0 {
-        return skipped_report("all generated mutants were skipped or inconclusive");
+        let mut rep = skipped_report("all generated mutants were skipped or inconclusive");
+        rep.mutants_total_generated = mutants_total_generated;
+        return rep;
     }
+
+    let trunc_note = if mutants_total_generated > mutants_tested {
+        format!(" (truncated from {mutants_total_generated} generated)")
+    } else {
+        String::new()
+    };
 
     if surviving_mutants.is_empty() {
         FalsificationReport {
             status: FalsificationStatus::Strong,
             mutants_tested,
             mutants_killed,
+            mutants_total_generated,
             surviving_mutants,
-            summary: format!("all {mutants_killed}/{mutants_tested} mutant(s) killed"),
+            summary: format!("all {mutants_killed}/{mutants_tested} mutant(s) killed{trunc_note}"),
         }
     } else {
         let survived = surviving_mutants.len();
@@ -142,9 +197,10 @@ pub fn check_contract_strength(func: &FunctionDecl, module: &Module) -> Falsific
             status: FalsificationStatus::WeakContract,
             mutants_tested,
             mutants_killed,
+            mutants_total_generated,
             surviving_mutants,
             summary: format!(
-                "{survived}/{mutants_tested} mutant(s) survived ({mutants_killed} killed); ensures contract may be too weak"
+                "{survived}/{mutants_tested} mutant(s) survived ({mutants_killed} killed); ensures contract may be too weak{trunc_note}"
             ),
         }
     }
@@ -155,26 +211,36 @@ fn skipped_report(reason: impl Into<String>) -> FalsificationReport {
         status: FalsificationStatus::Skipped,
         mutants_tested: 0,
         mutants_killed: 0,
+        mutants_total_generated: 0,
         surviving_mutants: Vec::new(),
         summary: reason.into(),
     }
 }
 
-fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
+fn is_high_priority_mutant(mutation: &str) -> bool {
+    mutation == "swap if/else branches"
+        || mutation == "drop logical negation (!)"
+        || (mutation.starts_with("condition: ")
+            && (mutation.contains("comparison flip")
+                || mutation.contains("logical flip")
+                || mutation.contains("drop logical negation")))
+}
+
+fn generate_mutants(
+    func: &FunctionDecl,
+    module: &Module,
+    max_mutants: usize,
+) -> (Vec<Mutant>, usize) {
     let original_rendered = format_expr_compact(&func.body);
     let mut seen = HashSet::new();
     seen.insert(original_rendered.clone());
 
     let mut out = Vec::new();
-    let mut push = |mutation: String, body: Expr| -> bool {
-        if out.len() >= MAX_MUTANTS {
-            return false;
-        }
+    let mut push = |mutation: String, body: Expr| {
         let rendered = format_expr_compact(&body);
         if seen.insert(rendered) {
             out.push(Mutant { mutation, body });
         }
-        out.len() < MAX_MUTANTS
     };
 
     // 1. Top-level constant zero / false / unit-enum replacement
@@ -216,12 +282,10 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
                     if format_expr_compact(&candidate) == original_rendered {
                         continue;
                     }
-                    if !push(
+                    push(
                         format!("constant enum replacement -> {enum_name}.{}", v.name),
                         candidate,
-                    ) {
-                        break;
-                    }
+                    );
                     added += 1;
                     if added >= 2 {
                         break;
@@ -266,28 +330,26 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
         _ => {}
     }
 
-    // 3. Deterministic structural AST mutators (op flips, comparison flips, literal +/- 1,
-    // record field/update mutations, and call argument mutations)
+    // 3. Deterministic structural AST mutators (op flips, comparison flips, condition flips,
+    // literal +/- 1, record field/update mutations, and call argument mutations)
     let mut env = TypeEnv::new(module, Some(func));
     let mut structural = Vec::new();
     collect_structural_mutants(&func.body, &mut env, &mut |mutation, body| {
         structural.push((mutation, body));
     });
-    // Prioritize high-signal branch-swap and logical-negation-drop mutants so
-    // lower-signal literal tweaks cannot starve them out of MAX_MUTANTS.
+    // Prioritize high-signal branch-swap, logical-negation-drop, and condition flip mutants so
+    // lower-signal literal tweaks cannot starve them out of max_mutants.
     let mut high_priority = Vec::new();
     let mut rest = Vec::new();
     for entry in structural {
-        if entry.0 == "swap if/else branches" || entry.0 == "drop logical negation (!)" {
+        if is_high_priority_mutant(&entry.0) {
             high_priority.push(entry);
         } else {
             rest.push(entry);
         }
     }
     for (mutation, body) in high_priority.into_iter().chain(rest) {
-        if !push(mutation, body) {
-            break;
-        }
+        push(mutation, body);
     }
 
     // 4. Fallback: zero-out individual numeric identifier operands inside top-level arithmetic
@@ -327,7 +389,9 @@ fn generate_mutants(func: &FunctionDecl, module: &Module) -> Vec<Mutant> {
         }
     }
 
-    out
+    let total_generated = out.len();
+    out.truncate(max_mutants);
+    (out, total_generated)
 }
 
 fn collect_structural_mutants(
@@ -477,6 +541,15 @@ fn collect_structural_mutants(
             env.pop_scope();
         }
         Expr::Match { target, arms } => {
+            collect_structural_mutants(target, env, &mut |mutation, new_target| {
+                emit(
+                    format!("condition: {mutation}"),
+                    Expr::Match {
+                        target: Box::new(new_target),
+                        arms: arms.clone(),
+                    },
+                );
+            });
             if is_bool_if_else(arms) && arms[0].body != arms[1].body {
                 let mut swapped_arms = arms.clone();
                 let body_0 = arms[0].body.clone();
@@ -827,6 +900,8 @@ fn flip_binary_op(op: &BinaryOperator) -> Option<(BinaryOperator, &'static str)>
         }
         BinaryOperator::Equal => Some((BinaryOperator::NotEqual, "comparison flip == -> !=")),
         BinaryOperator::NotEqual => Some((BinaryOperator::Equal, "comparison flip != -> ==")),
+        BinaryOperator::And => Some((BinaryOperator::Or, "logical flip && -> ||")),
+        BinaryOperator::Or => Some((BinaryOperator::And, "logical flip || -> &&")),
         _ => None,
     }
 }

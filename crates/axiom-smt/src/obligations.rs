@@ -3,14 +3,17 @@
 use axiom_ast::{FunctionDecl, Module};
 use serde::{Deserialize, Serialize};
 
+use crate::falsification::{check_contract_strength_with_solver, FalsificationReport};
 use crate::internal_solver;
 use crate::smtlib2::{
-    collect_param_invariants, collect_return_invariants, generate_requires_well_formedness_smtlib2,
-    generate_structured_smtlib2_with_module, is_uncontracted_ghost_helper,
-    return_type_invariant_record_name,
+    collect_param_invariants, collect_return_invariants, generate_precondition_check_smtlib2,
+    generate_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
+    is_uncontracted_ghost_helper, return_type_invariant_record_name,
 };
-use crate::z3_solver::{find_z3_executable, run_z3_query, SealedSolverBinary, Z3Result};
-use crate::{check_precondition_vacuity_fail_closed, CounterExample, SmtResult};
+use crate::z3_solver::{
+    find_z3_executable, run_z3_query, SealedSolverBinary, Z3PersistentWorker, Z3Result,
+};
+use crate::{CounterExample, SmtResult};
 
 /// Category of an individual formal proof obligation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,102 +121,280 @@ pub fn verify_function_with_obligations(
             }
         };
 
-        if let Ok(structured) = generate_structured_smtlib2_with_module(func, Some(module)) {
-            let mut reports = Vec::new();
+        return verify_function_with_obligations_runner(
+            func,
+            module,
+            &sealed_solver,
+            &mut |q| run_z3_query(&sealed_solver.sealed_path, q),
+            true,
+        );
+    }
 
-            // 1. Precondition Well-Formedness Check
-            match generate_requires_well_formedness_smtlib2(func, Some(module)) {
-                Ok(Some((wf_query, _))) => {
-                    let wf_id = format!("{}::requires_wf", func.name);
-                    match run_z3_query(&sealed_solver.sealed_path, &wf_query) {
-                        Ok(Z3Result::Unsat) => {
-                            reports.push(ObligationReport {
-                                id: wf_id,
-                                kind: ObligationKind::RequiresWellFormedness,
-                                description: "preconditions are well-formed".into(),
-                                outcome: ObligationOutcome::Proved,
-                            });
+    // Internal symbolic fallback (when Z3 is not installed)
+    let ctx = internal_solver::SolverContext::from_module(module);
+    let result = internal_solver::verify_with_internal_solver_context(func, Some(&ctx));
+    let reports = build_internal_solver_obligations(func, module, &ctx, &result);
+    (result, reports)
+}
+
+pub(crate) fn verify_function_with_obligations_using_solver(
+    func: &FunctionDecl,
+    module: &Module,
+    sealed_solver: &SealedSolverBinary,
+    worker: &mut Z3PersistentWorker,
+    verify_integrity: bool,
+) -> (SmtResult, Vec<ObligationReport>) {
+    if is_uncontracted_ghost_helper(func, module) {
+        return (
+            SmtResult::Skipped("ghost helper function has no standalone contract".into()),
+            Vec::new(),
+        );
+    }
+    if let Some(skip_reason) = check_verification_preconditions(func, module) {
+        return (SmtResult::Skipped(skip_reason), Vec::new());
+    }
+
+    verify_function_with_obligations_runner(
+        func,
+        module,
+        sealed_solver,
+        &mut |q| worker.run_query(q),
+        verify_integrity,
+    )
+}
+
+type BatchVerificationEntry = (
+    String,
+    SmtResult,
+    Vec<ObligationReport>,
+    Option<FalsificationReport>,
+);
+
+/// Batch verifies multiple functions in parallel while sharing a single sealed Z3 binary
+/// and reusing persistent interactive Z3 worker processes across functions (and mutants).
+///
+/// Seals Z3 once before verification, runs up to `available_parallelism().min(4)` worker threads,
+/// and verifies post-execution solver integrity once after all workers complete. If integrity
+/// verification fails, every `Proved` result in the batch is downgraded to `SmtResult::Unknown`.
+/// Returns results in the exact input order of `functions`.
+pub fn verify_module_with_obligations(
+    module: &Module,
+    functions: &[&FunctionDecl],
+    check_strength: bool,
+    max_mutants: usize,
+) -> Vec<BatchVerificationEntry> {
+    if functions.is_empty() {
+        return Vec::new();
+    }
+
+    let z3_path = find_z3_executable();
+    let sealed_solver = match z3_path {
+        Some(ref path) => match SealedSolverBinary::seal_from_path(path) {
+            Ok(sealed) => Some(sealed),
+            Err(e) => {
+                let msg = format!("failed to seal solver binary: {e}");
+                return functions
+                    .iter()
+                    .map(|f| {
+                        let fals = if check_strength {
+                            Some(FalsificationReport {
+                                status: crate::falsification::FalsificationStatus::Skipped,
+                                mutants_tested: 0,
+                                mutants_killed: 0,
+                                mutants_total_generated: 0,
+                                surviving_mutants: Vec::new(),
+                                summary: msg.clone(),
+                            })
+                        } else {
+                            None
+                        };
+                        (
+                            f.name.clone(),
+                            SmtResult::Unknown(msg.clone()),
+                            Vec::new(),
+                            fals,
+                        )
+                    })
+                    .collect();
+            }
+        },
+        None => None,
+    };
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4)
+        .min(functions.len());
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results_mutex: std::sync::Mutex<Vec<Option<BatchVerificationEntry>>> =
+        std::sync::Mutex::new(vec![None; functions.len()]);
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let results_mutex = &results_mutex;
+            let sealed_ref = sealed_solver.as_ref();
+            s.spawn(move || {
+                let mut persistent_worker = sealed_ref
+                    .and_then(|sealed| Z3PersistentWorker::spawn(&sealed.sealed_path, 10000).ok());
+
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= functions.len() {
+                        break;
+                    }
+                    let func = functions[idx];
+
+                    let (res, obs, fals) = match (sealed_ref, persistent_worker.as_mut()) {
+                        (Some(sealed), Some(worker)) => {
+                            let (r, o) = verify_function_with_obligations_using_solver(
+                                func, module, sealed, worker, false,
+                            );
+                            let f = if check_strength {
+                                Some(check_contract_strength_with_solver(
+                                    func,
+                                    module,
+                                    max_mutants,
+                                    sealed,
+                                    worker,
+                                ))
+                            } else {
+                                None
+                            };
+                            (r, o, f)
                         }
-                        Ok(Z3Result::Sat(ce)) => {
-                            reports.push(ObligationReport {
-                                id: wf_id,
-                                kind: ObligationKind::RequiresWellFormedness,
-                                description: "preconditions are ill-formed (unsafe operation or invalid call argument)".into(),
-                                outcome: ObligationOutcome::Failed {
-                                    counter_example: ce.clone(),
-                                },
-                            });
-                            for ob in &structured.obligations {
-                                reports.push(ObligationReport {
-                                    id: ob.id.clone(),
-                                    kind: ob.kind.clone(),
-                                    description: ob.description.clone(),
-                                    outcome: ObligationOutcome::Skipped(
-                                        "skipped due to ill-formed precondition".into(),
-                                    ),
-                                });
-                            }
-                            return (SmtResult::CounterExample(ce), reports);
+                        _ => {
+                            let (r, o) = verify_function_with_obligations(func, module);
+                            let f = if check_strength {
+                                Some(crate::falsification::check_contract_strength_with_limit(
+                                    func,
+                                    module,
+                                    max_mutants,
+                                ))
+                            } else {
+                                None
+                            };
+                            (r, o, f)
                         }
-                        Ok(Z3Result::Unknown(reason)) => {
-                            reports.push(ObligationReport {
-                                id: wf_id,
-                                kind: ObligationKind::RequiresWellFormedness,
-                                description: "preconditions well-formedness check".into(),
-                                outcome: ObligationOutcome::Unknown(reason.clone()),
-                            });
-                            return (SmtResult::Unknown(reason), reports);
-                        }
-                        Err(e) => {
-                            let msg = format!("well-formedness check solver error: {e}");
-                            reports.push(ObligationReport {
-                                id: wf_id,
-                                kind: ObligationKind::RequiresWellFormedness,
-                                description: "preconditions well-formedness check".into(),
-                                outcome: ObligationOutcome::Unknown(msg.clone()),
-                            });
-                            return (SmtResult::Unknown(msg), reports);
-                        }
+                    };
+
+                    if let Ok(mut guard) = results_mutex.lock() {
+                        guard[idx] = Some((func.name.clone(), res, obs, fals));
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    let msg = format!("well-formedness query generation error: {e}");
-                    reports.push(ObligationReport {
-                        id: format!("{}::requires_wf", func.name),
-                        kind: ObligationKind::RequiresWellFormedness,
-                        description: "preconditions well-formedness check".into(),
-                        outcome: ObligationOutcome::Unknown(msg.clone()),
-                    });
-                    return (SmtResult::Unknown(msg), reports);
+            });
+        }
+    });
+
+    let mut out: Vec<BatchVerificationEntry> = results_mutex
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slot)| {
+            slot.unwrap_or_else(|| {
+                (
+                    functions[idx].name.clone(),
+                    SmtResult::Unknown("batch worker did not produce a result".into()),
+                    Vec::new(),
+                    None,
+                )
+            })
+        })
+        .collect();
+
+    if let Some(ref sealed) = sealed_solver {
+        if !sealed.verify_post_integrity() {
+            let reason =
+                "TOCTOU integrity check failed: sealed solver binary modified during verification";
+            for (_, res, obs, _) in &mut out {
+                if matches!(res, SmtResult::Proved { .. }) {
+                    *res = SmtResult::Unknown(reason.into());
+                }
+                for ob in obs {
+                    if ob.outcome == ObligationOutcome::Proved {
+                        ob.outcome = ObligationOutcome::Unknown(reason.into());
+                    }
                 }
             }
+        }
+    }
 
-            // 2. Precondition Satisfiability (Vacuity Prevention)
-            let has_effective_requires =
-                !func.requires.is_empty() || !collect_param_invariants(func, module).is_empty();
-            if has_effective_requires {
-                let vac_id = format!("{}::requires_sat", func.name);
-                match check_precondition_vacuity_fail_closed(
-                    &sealed_solver.sealed_path,
-                    func,
-                    Some(module),
-                ) {
-                    Ok(()) => {
+    out
+}
+
+fn check_precondition_vacuity_with_runner(
+    func: &FunctionDecl,
+    module: &Module,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+) -> Result<(), SmtResult> {
+    let has_param_invariants = !collect_param_invariants(func, module).is_empty();
+    if func.requires.is_empty() && !has_param_invariants {
+        return Ok(());
+    }
+
+    let vacuity_query = match generate_precondition_check_smtlib2(func, Some(module)) {
+        Ok(q) if !q.is_empty() => q,
+        Ok(_) => return Ok(()),
+        Err(err) => {
+            return Err(SmtResult::Unknown(format!(
+                "Failed to generate precondition check query for `{}`: {}. Aborting to prevent vacuous proof.",
+                func.name, err
+            )));
+        }
+    };
+
+    match run_query(&vacuity_query) {
+        Ok(Z3Result::Sat(_)) => Ok(()),
+        Ok(Z3Result::Unsat) => Err(SmtResult::VacuousContract {
+            reason: format!(
+                "Preconditions of function `{}` are logically unsatisfiable (unsat). This creates a vacuous proof where arbitrary implementations would trivially pass.",
+                func.name
+            ),
+        }),
+        Ok(Z3Result::Unknown(reason)) => Err(SmtResult::Unknown(format!(
+            "Precondition satisfiability for `{}` is unknown ({}). Aborting to prevent vacuous proof.",
+            func.name, reason
+        ))),
+        Err(err) => Err(SmtResult::Unknown(format!(
+            "Vacuity check solver error for `{}`: {}. Aborting to prevent vacuous proof.",
+            func.name, err
+        ))),
+    }
+}
+
+fn verify_function_with_obligations_runner(
+    func: &FunctionDecl,
+    module: &Module,
+    sealed_solver: &SealedSolverBinary,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+    verify_integrity: bool,
+) -> (SmtResult, Vec<ObligationReport>) {
+    if let Ok(structured) = generate_structured_smtlib2_with_module(func, Some(module)) {
+        let mut reports = Vec::new();
+
+        // 1. Precondition Well-Formedness Check
+        match generate_requires_well_formedness_smtlib2(func, Some(module)) {
+            Ok(Some((wf_query, _))) => {
+                let wf_id = format!("{}::requires_wf", func.name);
+                match run_query(&wf_query) {
+                    Ok(Z3Result::Unsat) => {
                         reports.push(ObligationReport {
-                            id: vac_id,
-                            kind: ObligationKind::PreconditionSatisfiability,
-                            description: "preconditions are satisfiable (non-vacuous)".into(),
+                            id: wf_id,
+                            kind: ObligationKind::RequiresWellFormedness,
+                            description: "preconditions are well-formed".into(),
                             outcome: ObligationOutcome::Proved,
                         });
                     }
-                    Err(SmtResult::VacuousContract { reason }) => {
+                    Ok(Z3Result::Sat(ce)) => {
                         reports.push(ObligationReport {
-                            id: vac_id,
-                            kind: ObligationKind::PreconditionSatisfiability,
-                            description: format!("preconditions are unsatisfiable: {reason}"),
+                            id: wf_id,
+                            kind: ObligationKind::RequiresWellFormedness,
+                            description: "preconditions are ill-formed (unsafe operation or invalid call argument)".into(),
                             outcome: ObligationOutcome::Failed {
-                                counter_example: CounterExample::new(),
+                                counter_example: ce.clone(),
                             },
                         });
                         for ob in &structured.obligations {
@@ -222,134 +403,198 @@ pub fn verify_function_with_obligations(
                                 kind: ob.kind.clone(),
                                 description: ob.description.clone(),
                                 outcome: ObligationOutcome::Skipped(
-                                    "skipped due to vacuous (unsatisfiable) preconditions".into(),
+                                    "skipped due to ill-formed precondition".into(),
                                 ),
                             });
                         }
-                        return (SmtResult::VacuousContract { reason }, reports);
+                        return (SmtResult::CounterExample(ce), reports);
                     }
-                    Err(SmtResult::Unknown(reason)) => {
+                    Ok(Z3Result::Unknown(reason)) => {
                         reports.push(ObligationReport {
-                            id: vac_id,
-                            kind: ObligationKind::PreconditionSatisfiability,
-                            description: "preconditions satisfiability check".into(),
+                            id: wf_id,
+                            kind: ObligationKind::RequiresWellFormedness,
+                            description: "preconditions well-formedness check".into(),
                             outcome: ObligationOutcome::Unknown(reason.clone()),
                         });
                         return (SmtResult::Unknown(reason), reports);
                     }
-                    Err(other) => {
-                        return (other, reports);
+                    Err(e) => {
+                        let msg = format!("well-formedness check solver error: {e}");
+                        reports.push(ObligationReport {
+                            id: wf_id,
+                            kind: ObligationKind::RequiresWellFormedness,
+                            description: "preconditions well-formedness check".into(),
+                            outcome: ObligationOutcome::Unknown(msg.clone()),
+                        });
+                        return (SmtResult::Unknown(msg), reports);
                     }
                 }
             }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!("well-formedness query generation error: {e}");
+                reports.push(ObligationReport {
+                    id: format!("{}::requires_wf", func.name),
+                    kind: ObligationKind::RequiresWellFormedness,
+                    description: "preconditions well-formedness check".into(),
+                    outcome: ObligationOutcome::Unknown(msg.clone()),
+                });
+                return (SmtResult::Unknown(msg), reports);
+            }
+        }
 
-            // 3. Combined whole-function query (fast path: 1 Z3 call proves all obligations)
-            let num_obligations = structured.obligations.len();
-            match run_z3_query(&sealed_solver.sealed_path, &structured.combined_query) {
-                Ok(Z3Result::Unsat) => {
-                    if !sealed_solver.verify_post_integrity() {
-                        return (
-                            SmtResult::Unknown(
-                                "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
-                            ),
-                            reports,
-                        );
-                    }
-                    for ob in structured.obligations {
+        // 2. Precondition Satisfiability (Vacuity Prevention)
+        let has_effective_requires =
+            !func.requires.is_empty() || !collect_param_invariants(func, module).is_empty();
+        if has_effective_requires {
+            let vac_id = format!("{}::requires_sat", func.name);
+            match check_precondition_vacuity_with_runner(func, module, run_query) {
+                Ok(()) => {
+                    reports.push(ObligationReport {
+                        id: vac_id,
+                        kind: ObligationKind::PreconditionSatisfiability,
+                        description: "preconditions are satisfiable (non-vacuous)".into(),
+                        outcome: ObligationOutcome::Proved,
+                    });
+                }
+                Err(SmtResult::VacuousContract { reason }) => {
+                    reports.push(ObligationReport {
+                        id: vac_id,
+                        kind: ObligationKind::PreconditionSatisfiability,
+                        description: format!("preconditions are unsatisfiable: {reason}"),
+                        outcome: ObligationOutcome::Failed {
+                            counter_example: CounterExample::new(),
+                        },
+                    });
+                    for ob in &structured.obligations {
                         reports.push(ObligationReport {
-                            id: ob.id,
-                            kind: ob.kind,
-                            description: ob.description,
-                            outcome: ObligationOutcome::Proved,
+                            id: ob.id.clone(),
+                            kind: ob.kind.clone(),
+                            description: ob.description.clone(),
+                            outcome: ObligationOutcome::Skipped(
+                                "skipped due to vacuous (unsatisfiable) preconditions".into(),
+                            ),
                         });
                     }
+                    return (SmtResult::VacuousContract { reason }, reports);
+                }
+                Err(SmtResult::Unknown(reason)) => {
+                    reports.push(ObligationReport {
+                        id: vac_id,
+                        kind: ObligationKind::PreconditionSatisfiability,
+                        description: "preconditions satisfiability check".into(),
+                        outcome: ObligationOutcome::Unknown(reason.clone()),
+                    });
+                    return (SmtResult::Unknown(reason), reports);
+                }
+                Err(other) => {
+                    return (other, reports);
+                }
+            }
+        }
+
+        // 3. Combined whole-function query (fast path: 1 Z3 call proves all obligations)
+        let num_obligations = structured.obligations.len();
+        match run_query(&structured.combined_query) {
+            Ok(Z3Result::Unsat) => {
+                if verify_integrity && !sealed_solver.verify_post_integrity() {
                     return (
-                        SmtResult::Proved {
-                            solver: "Microsoft Z3 (SMT-LIB2)".into(),
-                            solver_path: Some(
-                                sealed_solver.source_path.to_string_lossy().to_string(),
-                            ),
-                            solver_sha256: Some(sealed_solver.sha256),
-                            version: sealed_solver.version,
-                            obligations_checked: num_obligations,
-                        },
+                        SmtResult::Unknown(
+                            "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
+                        ),
                         reports,
                     );
                 }
-                Ok(Z3Result::Sat(ce)) => {
-                    // Slow path: isolate which obligation(s) failed vs passed
-                    for ob in &structured.obligations {
-                        let single_query = format!(
-                            "{}\n; Single Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
-                            structured.preamble, ob.id, ob.smt_expr
-                        );
-                        let outcome = match run_z3_query(&sealed_solver.sealed_path, &single_query)
-                        {
-                            Ok(Z3Result::Unsat) => ObligationOutcome::Proved,
-                            Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
-                                counter_example: ob_ce,
-                            },
-                            Ok(Z3Result::Unknown(reason)) => ObligationOutcome::Unknown(reason),
-                            Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
-                        };
-                        reports.push(ObligationReport {
-                            id: ob.id.clone(),
-                            kind: ob.kind.clone(),
-                            description: ob.description.clone(),
-                            outcome,
-                        });
-                    }
-                    if !sealed_solver.verify_post_integrity() {
-                        return (
-                            SmtResult::Unknown(
-                                "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
-                            ),
-                            reports,
-                        );
-                    }
-                    return (SmtResult::CounterExample(ce), reports);
+                for ob in structured.obligations {
+                    reports.push(ObligationReport {
+                        id: ob.id,
+                        kind: ob.kind,
+                        description: ob.description,
+                        outcome: ObligationOutcome::Proved,
+                    });
                 }
-                Ok(Z3Result::Unknown(reason)) => {
-                    // Slow path: try each obligation individually in case only one timed out / is non-linear
-                    for ob in &structured.obligations {
-                        let single_query = format!(
-                            "{}\n; Single Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
-                            structured.preamble, ob.id, ob.smt_expr
-                        );
-                        let outcome = match run_z3_query(&sealed_solver.sealed_path, &single_query)
-                        {
-                            Ok(Z3Result::Unsat) => ObligationOutcome::Proved,
-                            Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
-                                counter_example: ob_ce,
-                            },
-                            Ok(Z3Result::Unknown(r)) => ObligationOutcome::Unknown(r),
-                            Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
-                        };
-                        reports.push(ObligationReport {
-                            id: ob.id.clone(),
-                            kind: ob.kind.clone(),
-                            description: ob.description.clone(),
-                            outcome,
-                        });
-                    }
-                    if !sealed_solver.verify_post_integrity() {
-                        return (
-                            SmtResult::Unknown(
-                                "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
-                            ),
-                            reports,
-                        );
-                    }
-                    return (SmtResult::Unknown(reason), reports);
+                return (
+                    SmtResult::Proved {
+                        solver: "Microsoft Z3 (SMT-LIB2)".into(),
+                        solver_path: Some(sealed_solver.source_path.to_string_lossy().to_string()),
+                        solver_sha256: Some(sealed_solver.sha256.clone()),
+                        version: sealed_solver.version.clone(),
+                        obligations_checked: num_obligations,
+                    },
+                    reports,
+                );
+            }
+            Ok(Z3Result::Sat(ce)) => {
+                // Slow path: isolate which obligation(s) failed vs passed
+                for ob in &structured.obligations {
+                    let single_query = format!(
+                        "{}\n; Single Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+                        structured.preamble, ob.id, ob.smt_expr
+                    );
+                    let outcome = match run_query(&single_query) {
+                        Ok(Z3Result::Unsat) => ObligationOutcome::Proved,
+                        Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
+                            counter_example: ob_ce,
+                        },
+                        Ok(Z3Result::Unknown(reason)) => ObligationOutcome::Unknown(reason),
+                        Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
+                    };
+                    reports.push(ObligationReport {
+                        id: ob.id.clone(),
+                        kind: ob.kind.clone(),
+                        description: ob.description.clone(),
+                        outcome,
+                    });
                 }
-                Err(_) => {
-                    // Fall through to internal solver on invocation error
+                if verify_integrity && !sealed_solver.verify_post_integrity() {
+                    return (
+                        SmtResult::Unknown(
+                            "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
+                        ),
+                        reports,
+                    );
                 }
+                return (SmtResult::CounterExample(ce), reports);
+            }
+            Ok(Z3Result::Unknown(reason)) => {
+                // Slow path: try each obligation individually in case only one timed out / is non-linear
+                for ob in &structured.obligations {
+                    let single_query = format!(
+                        "{}\n; Single Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+                        structured.preamble, ob.id, ob.smt_expr
+                    );
+                    let outcome = match run_query(&single_query) {
+                        Ok(Z3Result::Unsat) => ObligationOutcome::Proved,
+                        Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
+                            counter_example: ob_ce,
+                        },
+                        Ok(Z3Result::Unknown(r)) => ObligationOutcome::Unknown(r),
+                        Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
+                    };
+                    reports.push(ObligationReport {
+                        id: ob.id.clone(),
+                        kind: ob.kind.clone(),
+                        description: ob.description.clone(),
+                        outcome,
+                    });
+                }
+                if verify_integrity && !sealed_solver.verify_post_integrity() {
+                    return (
+                        SmtResult::Unknown(
+                            "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
+                        ),
+                        reports,
+                    );
+                }
+                return (SmtResult::Unknown(reason), reports);
+            }
+            Err(_) => {
+                // Fall through to internal solver on invocation error
             }
         }
     }
 
-    // Internal symbolic fallback (when Z3 is not installed or invocation errored)
+    // Internal symbolic fallback (when Z3 invocation errored or SMT encoding failed)
     let ctx = internal_solver::SolverContext::from_module(module);
     let result = internal_solver::verify_with_internal_solver_context(func, Some(&ctx));
     let reports = build_internal_solver_obligations(func, module, &ctx, &result);
