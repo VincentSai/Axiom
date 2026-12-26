@@ -648,6 +648,24 @@ fn transpile_expr_with_prec(
                 }
             };
 
+            if matches!(
+                (left_ty.as_ref(), right_ty.as_ref(), op),
+                (
+                    Some(Type::Decimal),
+                    Some(Type::Int),
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Modulo
+                ) | (
+                    Some(Type::Int),
+                    Some(Type::Decimal),
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Modulo
+                )
+            ) {
+                return Err(TranspileError::UnsupportedExpression(format!(
+                    "mixed Decimal and Int operands are not supported for `{}`",
+                    binary_operator(op)
+                )));
+            }
+
             let scaled_expr = match (left_ty, right_ty, op) {
                 (Some(Type::Decimal), Some(Type::Decimal), BinaryOperator::Multiply) => {
                     let l = render_operand(left, &left_coerced, PREC_CAST)?;
@@ -850,13 +868,20 @@ fn transpile_expr_with_prec(
                 .collect::<Result<Vec<_>, TranspileError>>()?
                 .join(", ");
 
-            // Try to infer record type name from base if it's a known identifier in module or by fields
-            let ty_name =
-                find_record_type_for_expr(base, updates, ctx.module).ok_or_else(|| {
+            let ty_name = match ctx.type_env.infer_type(base) {
+                Some(Type::Custom(name)) if is_record_type(ctx.module, &name) => name,
+                _ => find_record_type_for_expr(
+                    base,
+                    updates,
+                    ctx.module,
+                    ctx.type_env.current_func(),
+                )
+                .ok_or_else(|| {
                     TranspileError::UnsupportedExpression(format!(
                         "cannot infer record type for record update on `{base_str}`"
                     ))
-                })?;
+                })?,
+            };
             if updates.is_empty() {
                 Ok(format!("{ty_name} {{ ..{base_str} }}"))
             } else {
@@ -876,11 +901,12 @@ fn transpile_expr_with_prec(
             for arm in arms {
                 let mut arm_ctx = ctx.clone();
                 arm_ctx.type_env.push_scope();
-                if let Pattern::Ident(ref id) = arm.pattern {
-                    if let Some(ref ty) = target_ty {
-                        arm_ctx.type_env.insert(id.clone(), ty.clone());
-                    }
-                }
+                bind_pattern_types_in_env(
+                    &arm.pattern,
+                    target_ty.as_ref(),
+                    &mut arm_ctx.type_env,
+                    ctx.module,
+                );
                 let pat_str = transpile_pattern(&arm.pattern);
                 let body_str = transpile_expr(&arm.body, &arm_ctx)?;
                 arms_rendered.push(format!("        {pat_str} => {body_str},"));
@@ -894,24 +920,196 @@ fn transpile_expr_with_prec(
     }
 }
 
+fn parse_type_str(s: &str) -> Type {
+    match s.trim() {
+        "Int" => Type::Int,
+        "Float" => Type::Float,
+        "Decimal" => Type::Decimal,
+        "Bool" => Type::Bool,
+        "String" => Type::String,
+        "()" | "Unit" => Type::Unit,
+        other => Type::Custom(other.to_string()),
+    }
+}
+
+fn is_unit_enum_variant(name: &str, module: &Module) -> bool {
+    module.types.iter().any(|ty_def| {
+        matches!(
+            ty_def,
+            TypeDef::Enum { variants, .. }
+                if variants.iter().any(|v| v.fields.is_empty() && v.name == name)
+        )
+    })
+}
+
+fn bind_pattern_types_in_env(
+    pattern: &Pattern,
+    target_ty: Option<&Type>,
+    env: &mut axiom_ast::TypeEnv,
+    module: &Module,
+) {
+    match pattern {
+        Pattern::Wildcard | Pattern::Literal(_) => {}
+        Pattern::Ident(id) => {
+            if let Some(ty) = target_ty {
+                if !is_unit_enum_variant(id, module) {
+                    env.insert(id.clone(), ty.clone());
+                }
+            }
+        }
+        Pattern::Variant {
+            enum_name,
+            variant_name,
+            fields,
+        } => {
+            if fields.is_empty() {
+                return;
+            }
+
+            if let Some(en) = enum_name {
+                for ty_def in &module.types {
+                    if let TypeDef::Enum { name, variants } = ty_def {
+                        if name == en {
+                            if let Some(variant) = variants
+                                .iter()
+                                .find(|v| v.name == *variant_name && v.fields.len() == fields.len())
+                            {
+                                for (sub_pat, field_def) in fields.iter().zip(variant.fields.iter())
+                                {
+                                    bind_pattern_types_in_env(
+                                        sub_pat,
+                                        Some(&field_def.ty),
+                                        env,
+                                        module,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(Type::Custom(ty_str)) = target_ty {
+                let ty_str = ty_str.trim();
+                let matches_option = enum_name.is_none() || enum_name.as_deref() == Some("Option");
+                if matches_option
+                    && variant_name == "Some"
+                    && fields.len() == 1
+                    && ty_str.starts_with("Option<")
+                    && ty_str.ends_with('>')
+                {
+                    let inner_ty = parse_type_str(&ty_str[7..ty_str.len() - 1]);
+                    bind_pattern_types_in_env(&fields[0], Some(&inner_ty), env, module);
+                    return;
+                }
+
+                let matches_result = enum_name.is_none() || enum_name.as_deref() == Some("Result");
+                if matches_result
+                    && fields.len() == 1
+                    && ty_str.starts_with("Result<")
+                    && ty_str.ends_with('>')
+                {
+                    let inner = &ty_str[7..ty_str.len() - 1];
+                    if let Some(comma_idx) = find_top_level_comma(inner) {
+                        let inner_ty = match variant_name.as_str() {
+                            "Ok" => Some(parse_type_str(&inner[..comma_idx])),
+                            "Err" => Some(parse_type_str(&inner[comma_idx + 1..])),
+                            _ => None,
+                        };
+                        if let Some(inner_ty) = inner_ty {
+                            bind_pattern_types_in_env(&fields[0], Some(&inner_ty), env, module);
+                            return;
+                        }
+                    }
+                }
+
+                if enum_name.is_none() {
+                    for ty_def in &module.types {
+                        if let TypeDef::Enum { name, variants } = ty_def {
+                            if name == ty_str {
+                                if let Some(variant) = variants.iter().find(|v| {
+                                    v.name == *variant_name && v.fields.len() == fields.len()
+                                }) {
+                                    for (sub_pat, field_def) in
+                                        fields.iter().zip(variant.fields.iter())
+                                    {
+                                        bind_pattern_types_in_env(
+                                            sub_pat,
+                                            Some(&field_def.ty),
+                                            env,
+                                            module,
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if enum_name.is_none() {
+                let mut matched_variants = Vec::new();
+                for ty_def in &module.types {
+                    if let TypeDef::Enum { variants, .. } = ty_def {
+                        for variant in variants {
+                            if variant.name == *variant_name && variant.fields.len() == fields.len()
+                            {
+                                matched_variants.push(variant);
+                            }
+                        }
+                    }
+                }
+                if matched_variants.len() == 1 {
+                    for (sub_pat, field_def) in fields.iter().zip(matched_variants[0].fields.iter())
+                    {
+                        bind_pattern_types_in_env(sub_pat, Some(&field_def.ty), env, module);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_record_type(module: &Module, type_name: &str) -> bool {
+    module
+        .types
+        .iter()
+        .any(|t| matches!(t, TypeDef::Record { name, .. } if name == type_name))
+}
+
+fn find_var_record_type_in_func(
+    func: &FunctionDecl,
+    name: &str,
+    module: &Module,
+) -> Option<String> {
+    for param in &func.params {
+        if param.name == name {
+            if let Type::Custom(ty_name) = &param.ty {
+                if is_record_type(module, ty_name) {
+                    return Some(ty_name.clone());
+                }
+            }
+        }
+    }
+    if let Some(ty_name) = find_type_in_block(&func.body, name) {
+        if is_record_type(module, &ty_name) {
+            return Some(ty_name);
+        }
+    }
+    None
+}
+
 fn find_record_type_for_expr(
     base: &Expr,
     updates: &[(String, Expr)],
     module: &Module,
+    current_func: Option<&FunctionDecl>,
 ) -> Option<String> {
     if let Expr::Ident(name) = base {
-        for func in &module.functions {
-            if func.is_ghost {
-                continue;
-            }
-            for param in &func.params {
-                if &param.name == name {
-                    if let Type::Custom(ty_name) = &param.ty {
-                        return Some(ty_name.clone());
-                    }
-                }
-            }
-            if let Some(ty_name) = find_type_in_block(&func.body, name) {
+        if let Some(func) = current_func {
+            if let Some(ty_name) = find_var_record_type_in_func(func, name, module) {
                 return Some(ty_name);
             }
         }
@@ -932,6 +1130,20 @@ fn find_record_type_for_expr(
 
     if candidate_records.len() == 1 {
         return Some(candidate_records.remove(0));
+    }
+
+    if let Expr::Ident(name) = base {
+        for func in &module.functions {
+            if func.is_ghost {
+                continue;
+            }
+            if current_func.is_some_and(|cf| std::ptr::eq(cf, func)) {
+                continue;
+            }
+            if let Some(ty_name) = find_var_record_type_in_func(func, name, module) {
+                return Some(ty_name);
+            }
+        }
     }
 
     let all_records: Vec<String> = module
