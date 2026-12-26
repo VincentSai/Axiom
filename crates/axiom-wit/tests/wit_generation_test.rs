@@ -203,13 +203,196 @@ fn test_generates_wit_guest_rust_glue() {
 
     assert!(glue.contains("wit_bindgen::generate!({"));
     assert!(glue.contains("world: \"billing\","));
+    assert!(glue.contains("use exports::acme::billing::types::{Invoice, Status};"));
     assert!(glue.contains("struct AxiomGuest;"));
     assert!(glue.contains("impl Guest for AxiomGuest {"));
     assert!(glue.contains("fn settle_invoice(inv: Invoice) -> Status {"));
     assert!(glue.contains("status_from_core(axiom_core::settle_invoice(invoice_to_core(inv)))"));
-    assert!(glue.contains("// skipped effectful function `stamp_now`"));
+    assert!(glue.contains("fn stamp_now() -> i64 {"));
+    assert!(
+        glue.contains("todo!(\"wire effectful host handler for `stamp_now` (effects: Clock)\")")
+    );
     assert!(!glue.contains("is_valid_invoice"));
     assert!(glue.contains("export!(AxiomGuest);"));
+}
+
+#[test]
+fn guest_rust_glue_compiles_with_rustc_and_transpiler() {
+    let source = r#"
+        effect Logger {
+            fn record(msg: String): ()
+        }
+
+        type HTTPServer = {
+            port: Int,
+            rate_limit: Decimal,
+        }
+
+        type ServerConfig = {
+            primary: HTTPServer,
+            enabled: Bool,
+        }
+
+        type HealthState = | OK | HTTPTimeout | Down
+
+        type ProbeOutcome =
+            | Healthy(server: HTTPServer, state: HealthState)
+            | Failed(code: Int, retry_after: Decimal)
+            | Skipped
+
+        ghost fn is_valid_port(s: HTTPServer) -> Bool {
+            s.port > 0
+        }
+
+        fn check_server(cfg: ServerConfig, state: HealthState) -> ProbeOutcome {
+            if cfg.enabled {
+                ProbeOutcome.Healthy(cfg.primary, state)
+            } else {
+                ProbeOutcome.Skipped
+            }
+        }
+
+        fn log_status(server: HTTPServer, code: Int) -> Bool with [Logger] {
+            Logger.record("status");
+            code == 200
+        }
+
+        fn notify(state: HealthState) -> () with [Logger] {
+            Logger.record("notify")
+        }
+    "#;
+
+    let module = parse_module(source).expect("source should parse");
+    let glue = generate_wit_guest_rust_glue(&module, "acme:http-service")
+        .expect("guest glue should generate");
+
+    assert!(glue.contains(
+        "use exports::acme::http_service::types::{HttpServer, ServerConfig, HealthState, ProbeOutcome};"
+    ));
+    assert!(glue.contains("fn http_server_to_core(value: HttpServer) -> axiom_core::HTTPServer"));
+    assert!(glue.contains("fn http_server_from_core(value: axiom_core::HTTPServer) -> HttpServer"));
+    assert!(glue.contains("HealthState::Ok => axiom_core::HealthState::OK,"));
+    assert!(glue.contains("HealthState::HttpTimeout => axiom_core::HealthState::HTTPTimeout,"));
+    assert!(glue.contains("fn log_status(server: HttpServer, code: i64) -> bool {"));
+    assert!(
+        glue.contains("todo!(\"wire effectful host handler for `log_status` (effects: Logger)\")")
+    );
+    assert!(glue.contains("fn notify(state: HealthState) {"));
+    assert!(glue.contains("todo!(\"wire effectful host handler for `notify` (effects: Logger)\")"));
+    assert!(!glue.contains("is_valid_port"));
+
+    let mut pure_module = module.clone();
+    pure_module
+        .functions
+        .retain(|f| f.is_ghost || f.effects.is_empty());
+    pure_module.effects.clear();
+    let core_rust = axiom_transpiler::transpile_to_rust(&pure_module)
+        .expect("axiom_transpiler should emit axiom_core");
+
+    let crate_src = format!(
+        r#"
+#![allow(dead_code, unused_variables, non_snake_case, unused_mut)]
+
+mod axiom_core {{
+{core_rust}
+}}
+
+mod wit_bindgen {{
+    macro_rules! generate {{
+        ({{ world: $world:expr, path: $path:expr, }}) => {{
+            pub mod exports {{
+                pub mod acme {{
+                    pub mod http_service {{
+                        pub mod types {{
+                            pub type Decimal = i64;
+
+                            #[derive(Debug, Clone, Copy, PartialEq)]
+                            pub struct HttpServer {{
+                                pub port: i64,
+                                pub rate_limit: Decimal,
+                            }}
+
+                            #[derive(Debug, Clone, Copy, PartialEq)]
+                            pub struct ServerConfig {{
+                                pub primary: HttpServer,
+                                pub enabled: bool,
+                            }}
+
+                            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                            pub enum HealthState {{
+                                Ok,
+                                HttpTimeout,
+                                Down,
+                            }}
+
+                            #[derive(Debug, Clone, Copy, PartialEq)]
+                            pub enum ProbeOutcome {{
+                                Healthy((HttpServer, HealthState)),
+                                Failed((i64, Decimal)),
+                                Skipped,
+                            }}
+                        }}
+                    }}
+                }}
+            }}
+
+            pub trait Guest {{
+                fn check_server(
+                    cfg: exports::acme::http_service::types::ServerConfig,
+                    state: exports::acme::http_service::types::HealthState,
+                ) -> exports::acme::http_service::types::ProbeOutcome;
+                fn log_status(
+                    server: exports::acme::http_service::types::HttpServer,
+                    code: i64,
+                ) -> bool;
+                fn notify(state: exports::acme::http_service::types::HealthState);
+            }}
+
+            macro_rules! export {{
+                ($t:ty) => {{
+                    const _: () = {{
+                        fn _assert_guest<T: Guest>() {{}}
+                        fn _check() {{
+                            _assert_guest::<$t>();
+                        }}
+                    }};
+                }};
+            }}
+        }};
+    }}
+    pub(crate) use generate;
+}}
+
+{glue}
+"#
+    );
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock valid")
+        .as_nanos();
+    let temp_dir =
+        std::env::temp_dir().join(format!("axiom-wit-guest-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+    let src_path = temp_dir.join("guest.rs");
+    let out_path = temp_dir.join("libguest.rlib");
+    fs::write(&src_path, &crate_src).expect("guest source should be written");
+
+    let compile = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("--crate-type=lib")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .expect("rustc should run");
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        compile.status.success(),
+        "generated WIT guest Rust glue failed to compile:\n{}\nSource:\n{crate_src}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
 }
 
 #[test]

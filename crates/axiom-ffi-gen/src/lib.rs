@@ -179,11 +179,16 @@ pub fn generate_c_header_with_prefix(
          }} AxiomString;\n\n"
     );
 
+    let mut emitted_forward_typedef = false;
     for definition in &module.types {
+        if matches!(definition, TypeDef::Enum { variants, .. } if enum_is_unit_only(variants)) {
+            continue;
+        }
         let name = type_definition_name(definition);
         output.push_str(&format!("typedef struct {name} {name};\n"));
+        emitted_forward_typedef = true;
     }
-    if !module.types.is_empty() {
+    if emitted_forward_typedef {
         output.push('\n');
     }
 
@@ -662,6 +667,10 @@ fn c_type(ty: &Type, list_types: &BTreeMap<String, String>) -> Result<String, Ff
     }
 }
 
+fn enum_is_unit_only(variants: &[VariantDef]) -> bool {
+    variants.iter().all(|v| v.fields.is_empty())
+}
+
 fn render_c_type_definition(
     output: &mut String,
     definition: &TypeDef,
@@ -678,6 +687,17 @@ fn render_c_type_definition(
                 ));
             }
             output.push_str("};\n");
+        }
+        TypeDef::Enum { name, variants } if enum_is_unit_only(variants) => {
+            let prefix = screaming_snake(name);
+            output.push_str(&format!("typedef enum {name} {{\n"));
+            for (index, variant) in variants.iter().enumerate() {
+                output.push_str(&format!(
+                    "    {prefix}_{} = {index},\n",
+                    screaming_snake(&variant.name)
+                ));
+            }
+            output.push_str(&format!("}} {name};\n"));
         }
         TypeDef::Enum { name, variants } => {
             output.push_str(&format!("typedef enum {name}Tag {{\n"));
@@ -891,6 +911,31 @@ fn render_standalone_rust_type_and_conversions(
             }
             output.push_str("        }\n    }\n}\n");
         }
+        TypeDef::Enum { name, variants } if enum_is_unit_only(variants) => {
+            output.push_str("#[allow(dead_code)]\n");
+            output.push_str(&format!("impl {name} {{\n"));
+            output.push_str(&format!(
+                "    pub fn to_core(self) -> axiom_core::{name} {{\n        match self {{\n"
+            ));
+            for variant in variants {
+                output.push_str(&format!(
+                    "            Self::{} => axiom_core::{name}::{},\n",
+                    variant.name, variant.name
+                ));
+            }
+            output.push_str("        }\n    }\n\n");
+
+            output.push_str(&format!(
+                "    pub fn from_core(value: axiom_core::{name}) -> Self {{\n        match value {{\n"
+            ));
+            for variant in variants {
+                output.push_str(&format!(
+                    "            axiom_core::{name}::{} => Self::{},\n",
+                    variant.name, variant.name
+                ));
+            }
+            output.push_str("        }\n    }\n}\n");
+        }
         TypeDef::Enum { name, variants } => {
             output.push_str("#[allow(dead_code, non_snake_case, unused_unsafe)]\n");
             output.push_str(&format!("impl {name} {{\n"));
@@ -971,6 +1016,14 @@ fn render_rust_type_definition(output: &mut String, definition: &TypeDef) -> Res
                     field.name,
                     rust_ffi_type(&field.ty)
                 ));
+            }
+            output.push_str("}\n");
+        }
+        TypeDef::Enum { name, variants } if enum_is_unit_only(variants) => {
+            output.push_str("#[repr(u32)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
+            output.push_str(&format!("pub enum {name} {{\n"));
+            for variant in variants {
+                output.push_str(&format!("    {},\n", variant.name));
             }
             output.push_str("}\n");
         }

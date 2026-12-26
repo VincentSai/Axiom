@@ -342,3 +342,203 @@ fn typescript_bindings_with_bigint_option_for_decimal_and_int() {
     assert!(ts_bigint
         .contains("export declare function settle(entry: LedgerEntry, delta: bigint): bigint;"));
 }
+
+#[test]
+fn unit_only_enum_has_4_byte_c_abi_parity_and_exact_field_offsets() {
+    let source = r#"
+        type EntityKind = | Player | Enemy | Pickup
+
+        type EntitySnapshot = {
+            id: Int,
+            kind: EntityKind,
+            active: Bool,
+        }
+
+        fn make_snapshot(id: Int, kind: EntityKind, active: Bool) -> EntitySnapshot {
+            EntitySnapshot { id: id, kind: kind, active: active }
+        }
+
+        fn is_enemy(snapshot: EntitySnapshot) -> Bool {
+            match snapshot.kind {
+                EntityKind.Enemy => true,
+                _ => false,
+            }
+        }
+    "#;
+    let module = parse_module(source).expect("source should parse");
+
+    let adapter = generate_standalone_c_abi_rust_adapter(&module)
+        .expect("standalone adapter should generate");
+    let header = generate_c_header_with_prefix(&module, "AXIOM_UNIT_ENUM_H", "axiom_")
+        .expect("prefixed C header should generate");
+
+    assert!(adapter.contains(
+        "#[repr(u32)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub enum EntityKind {"
+    ));
+    assert!(!adapter.contains("EntityKindTag"));
+    assert!(!adapter.contains("EntityKindPayload"));
+    assert!(!adapter.contains("pub struct EntityKind"));
+    assert!(adapter.contains("Self::Player => axiom_core::EntityKind::Player,"));
+    assert!(adapter.contains("axiom_core::EntityKind::Enemy => Self::Enemy,"));
+
+    assert!(!header.contains("typedef struct EntityKind EntityKind;"));
+    assert!(header.contains("typedef struct EntitySnapshot EntitySnapshot;"));
+    assert!(header.contains(
+        "typedef enum EntityKind {\n    ENTITY_KIND_PLAYER = 0,\n    ENTITY_KIND_ENEMY = 1,\n    ENTITY_KIND_PICKUP = 2,\n} EntityKind;"
+    ));
+    assert!(!header.contains("EntityKindTag"));
+    assert!(!header.contains("EntityKindPayload"));
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock valid")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "axiom-unit-enum-ffi-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+
+    let adapter_with_layout_probes = format!(
+        "{adapter}\n\
+         #[no_mangle] pub extern \"C\" fn probe_sizeof_kind() -> usize {{ core::mem::size_of::<EntityKind>() }}\n\
+         #[no_mangle] pub extern \"C\" fn probe_sizeof_snapshot() -> usize {{ core::mem::size_of::<EntitySnapshot>() }}\n\
+         #[no_mangle] pub extern \"C\" fn probe_offset_id() -> usize {{ core::mem::offset_of!(EntitySnapshot, id) }}\n\
+         #[no_mangle] pub extern \"C\" fn probe_offset_kind() -> usize {{ core::mem::offset_of!(EntitySnapshot, kind) }}\n\
+         #[no_mangle] pub extern \"C\" fn probe_offset_active() -> usize {{ core::mem::offset_of!(EntitySnapshot, active) }}\n"
+    );
+
+    let adapter_path = temp_dir.join("adapter.rs");
+    let header_path = temp_dir.join("axiom_unit_enum.h");
+    let harness_path = temp_dir.join("harness.c");
+    let exe_path = temp_dir.join(if cfg!(windows) {
+        "harness.exe"
+    } else {
+        "harness"
+    });
+
+    fs::write(&adapter_path, &adapter_with_layout_probes).expect("adapter should be written");
+    fs::write(&header_path, &header).expect("header should be written");
+
+    let compile_cdylib = Command::new("rustc")
+        .arg("--edition=2021")
+        .arg("--crate-type=cdylib")
+        .arg("--crate-name=axiom_unit_enum")
+        .arg("-A")
+        .arg("warnings")
+        .arg(&adapter_path)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .output()
+        .expect("rustc should run");
+    assert!(
+        compile_cdylib.status.success(),
+        "Failed to compile unit-enum cdylib:\n{}\nGenerated adapter:\n{adapter}",
+        String::from_utf8_lossy(&compile_cdylib.stderr)
+    );
+
+    let c_harness = r#"
+#include <stddef.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include "axiom_unit_enum.h"
+
+_Static_assert(sizeof(EntityKind) == 4, "EntityKind must be 4 bytes in C ABI");
+
+extern size_t probe_sizeof_kind(void);
+extern size_t probe_sizeof_snapshot(void);
+extern size_t probe_offset_id(void);
+extern size_t probe_offset_kind(void);
+extern size_t probe_offset_active(void);
+
+static int fail(const char *msg, size_t got, size_t expected) {
+    fprintf(stderr, "FAIL: %s (got=%zu, expected=%zu)\n", msg, got, expected);
+    return 1;
+}
+
+int main(void) {
+    if (probe_sizeof_kind() != 4) return fail("rust sizeof(EntityKind)", probe_sizeof_kind(), 4);
+    if (sizeof(EntityKind) != probe_sizeof_kind()) return fail("sizeof(EntityKind) mismatch", sizeof(EntityKind), probe_sizeof_kind());
+    if (sizeof(EntitySnapshot) != probe_sizeof_snapshot()) return fail("sizeof(EntitySnapshot) mismatch", sizeof(EntitySnapshot), probe_sizeof_snapshot());
+    if (offsetof(EntitySnapshot, id) != probe_offset_id()) return fail("offsetof(id)", offsetof(EntitySnapshot, id), probe_offset_id());
+    if (offsetof(EntitySnapshot, kind) != probe_offset_kind()) return fail("offsetof(kind)", offsetof(EntitySnapshot, kind), probe_offset_kind());
+    if (offsetof(EntitySnapshot, active) != probe_offset_active()) return fail("offsetof(active)", offsetof(EntitySnapshot, active), probe_offset_active());
+
+    EntitySnapshot enemy = axiom_make_snapshot(99, ENTITY_KIND_ENEMY, true);
+    if (enemy.id != 99) return fail("enemy.id", (size_t)enemy.id, 99);
+    if (enemy.kind != ENTITY_KIND_ENEMY) return fail("enemy.kind", (size_t)enemy.kind, ENTITY_KIND_ENEMY);
+    if (!enemy.active) return fail("enemy.active", (size_t)enemy.active, 1);
+    if (!axiom_is_enemy(enemy)) return fail("is_enemy(enemy)", 0, 1);
+
+    EntitySnapshot player = axiom_make_snapshot(1, ENTITY_KIND_PLAYER, true);
+    if (player.kind != ENTITY_KIND_PLAYER) return fail("player.kind", (size_t)player.kind, ENTITY_KIND_PLAYER);
+    if (axiom_is_enemy(player)) return fail("is_enemy(player)", 1, 0);
+
+    EntitySnapshot pickup = axiom_make_snapshot(2, ENTITY_KIND_PICKUP, false);
+    if (pickup.kind != ENTITY_KIND_PICKUP) return fail("pickup.kind", (size_t)pickup.kind, ENTITY_KIND_PICKUP);
+    if (axiom_is_enemy(pickup)) return fail("is_enemy(pickup)", 1, 0);
+
+    printf("UNIT_ENUM_4BYTE_ABI_PARITY_SUCCESS\n");
+    return 0;
+}
+"#;
+    fs::write(&harness_path, c_harness).expect("C harness should be written");
+
+    let mut gcc_cmd = Command::new("gcc");
+    gcc_cmd
+        .arg("-std=c11")
+        .arg("-Wall")
+        .arg("-Wextra")
+        .arg("-I")
+        .arg(&temp_dir)
+        .arg(&harness_path);
+    if cfg!(windows) {
+        gcc_cmd.arg(temp_dir.join("axiom_unit_enum.dll"));
+    } else {
+        gcc_cmd
+            .arg("-L")
+            .arg(&temp_dir)
+            .arg("-laxiom_unit_enum")
+            .arg(format!("-Wl,-rpath,{}", temp_dir.display()));
+    }
+    let compile_c = gcc_cmd
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("gcc should run");
+    assert!(
+        compile_c.status.success(),
+        "Failed to compile/link unit-enum C harness with gcc:\n{}\nHeader:\n{header}",
+        String::from_utf8_lossy(&compile_c.stderr)
+    );
+
+    let lib_env_var = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    let mut search_paths = vec![temp_dir.clone()];
+    if let Some(existing) = std::env::var_os(lib_env_var) {
+        search_paths.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(search_paths).expect("join lib paths");
+
+    let run_out = Command::new(&exe_path)
+        .env(lib_env_var, joined)
+        .output()
+        .expect("C harness binary should run");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        run_out.status.success(),
+        "unit-enum C harness failed (code {:?}):\nstdout: {stdout}\nstderr: {stderr}",
+        run_out.status.code()
+    );
+    assert!(stdout.contains("UNIT_ENUM_4BYTE_ABI_PARITY_SUCCESS"));
+}

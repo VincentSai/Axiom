@@ -119,6 +119,11 @@ pub fn generate_wit_guest_rust_glue(
     package_name: &str,
 ) -> Result<String, WitError> {
     let (package_id, world_name) = normalize_package_name(package_name)?;
+    let (namespace, _) = package_id
+        .split_once(':')
+        .unwrap_or(("axiom", world_name.as_str()));
+    let ns_snake = wit_rust_snake_identifier(namespace);
+    let pkg_snake = wit_rust_snake_identifier(&world_name);
     let type_names: Vec<&str> = module.types.iter().map(type_definition_name).collect();
 
     let mut output = format!(
@@ -128,9 +133,22 @@ pub fn generate_wit_guest_rust_glue(
          wit_bindgen::generate!({{\n\
              world: \"{world_name}\",\n\
              path: \"wit\",\n\
-         }});\n\n\
-         struct AxiomGuest;\n\n"
+         }});\n\n"
     );
+
+    if !module.types.is_empty() {
+        let imported_types = module
+            .types
+            .iter()
+            .map(|definition| wit_rust_pascal_identifier(type_definition_name(definition)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        output.push_str(&format!(
+            "use exports::{ns_snake}::{pkg_snake}::types::{{{imported_types}}};\n\n"
+        ));
+    }
+
+    output.push_str("struct AxiomGuest;\n\n");
 
     for definition in &module.types {
         render_guest_type_conversions(&mut output, definition, &type_names)?;
@@ -139,32 +157,38 @@ pub fn generate_wit_guest_rust_glue(
 
     output.push_str("impl Guest for AxiomGuest {\n");
     for function in module.functions.iter().filter(|f| !f.is_ghost) {
-        if !function.effects.is_empty() {
-            output.push_str(&format!(
-                "    // skipped effectful function `{}` (effects: {})\n",
-                function.name,
-                function.effects.join(", ")
-            ));
-            continue;
-        }
-        let rust_fn_name = rust_snake_identifier(&function.name);
+        let rust_fn_name = wit_rust_snake_identifier(&function.name);
         let params = function
             .params
             .iter()
             .map(|p| {
                 Ok(format!(
                     "{}: {}",
-                    rust_snake_identifier(&p.name),
+                    wit_rust_snake_identifier(&p.name),
                     render_wit_bindgen_rust_type(&p.ty)?
                 ))
             })
             .collect::<Result<Vec<_>, WitError>>()?
             .join(", ");
         let ret = render_wit_bindgen_rust_type(&function.return_type)?;
+        if !function.effects.is_empty() {
+            if ret == "()" {
+                output.push_str(&format!("    fn {rust_fn_name}({params}) {{\n"));
+            } else {
+                output.push_str(&format!("    fn {rust_fn_name}({params}) -> {ret} {{\n"));
+            }
+            output.push_str(&format!(
+                "        todo!(\"wire effectful host handler for `{}` (effects: {})\")\n",
+                function.name,
+                function.effects.join(", ")
+            ));
+            output.push_str("    }\n");
+            continue;
+        }
         let args = function
             .params
             .iter()
-            .map(|p| wit_to_core_expr(&rust_snake_identifier(&p.name), &p.ty, &type_names))
+            .map(|p| wit_to_core_expr(&wit_rust_snake_identifier(&p.name), &p.ty, &type_names))
             .collect::<Vec<_>>()
             .join(", ");
         let call = format!("axiom_core::{}({args})", function.name);
@@ -477,8 +501,27 @@ fn wit_identifier(name: &str) -> String {
     output.trim_matches('-').to_owned()
 }
 
-fn rust_snake_identifier(name: &str) -> String {
+fn wit_rust_snake_identifier(name: &str) -> String {
     wit_identifier(name).replace('-', "_")
+}
+
+fn wit_rust_pascal_identifier(name: &str) -> String {
+    wit_identifier(name)
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut segment = String::with_capacity(part.len());
+                    segment.push(first.to_ascii_uppercase());
+                    segment.push_str(chars.as_str());
+                    segment
+                }
+                None => String::new(),
+            }
+        })
+        .collect()
 }
 
 fn render_wit_bindgen_rust_type(ty: &Type) -> Result<String, WitError> {
@@ -504,7 +547,7 @@ fn render_wit_bindgen_custom_type(name: &str) -> Result<String, WitError> {
             "String" => "String".into(),
             "Bool" => "bool".into(),
             "Unit" | "()" => "()".into(),
-            custom => custom.to_owned(),
+            custom => wit_rust_pascal_identifier(custom),
         });
     };
     if !name.ends_with('>') {
@@ -569,7 +612,7 @@ fn wit_to_core_custom_expr(expr: &str, name: &str, custom_types: &[&str]) -> Str
         }
     }
     if custom_types.contains(&name) {
-        format!("{}_to_core({expr})", rust_snake_identifier(name))
+        format!("{}_to_core({expr})", wit_rust_snake_identifier(name))
     } else {
         expr.to_owned()
     }
@@ -620,7 +663,7 @@ fn core_to_wit_custom_expr(expr: &str, name: &str, custom_types: &[&str]) -> Str
         }
     }
     if custom_types.contains(&name) {
-        format!("{}_from_core({expr})", rust_snake_identifier(name))
+        format!("{}_from_core({expr})", wit_rust_snake_identifier(name))
     } else {
         expr.to_owned()
     }
@@ -632,14 +675,15 @@ fn render_guest_type_conversions(
     custom_types: &[&str],
 ) -> Result<(), WitError> {
     let name = type_definition_name(definition);
-    let snake = rust_snake_identifier(name);
+    let wit_type = wit_rust_pascal_identifier(name);
+    let snake = wit_rust_snake_identifier(name);
     match definition {
         TypeDef::Record { fields, .. } => {
             output.push_str(&format!(
-                "fn {snake}_to_core(value: {name}) -> axiom_core::{name} {{\n    axiom_core::{name} {{\n"
+                "fn {snake}_to_core(value: {wit_type}) -> axiom_core::{name} {{\n    axiom_core::{name} {{\n"
             ));
             for field in fields {
-                let field_snake = rust_snake_identifier(&field.name);
+                let field_snake = wit_rust_snake_identifier(&field.name);
                 output.push_str(&format!(
                     "        {}: {},\n",
                     field.name,
@@ -649,10 +693,10 @@ fn render_guest_type_conversions(
             output.push_str("    }\n}\n\n");
 
             output.push_str(&format!(
-                "fn {snake}_from_core(value: axiom_core::{name}) -> {name} {{\n    {name} {{\n"
+                "fn {snake}_from_core(value: axiom_core::{name}) -> {wit_type} {{\n    {wit_type} {{\n"
             ));
             for field in fields {
-                let field_snake = rust_snake_identifier(&field.name);
+                let field_snake = wit_rust_snake_identifier(&field.name);
                 output.push_str(&format!(
                     "        {field_snake}: {},\n",
                     core_to_wit_expr(&format!("value.{}", field.name), &field.ty, custom_types)
@@ -662,19 +706,20 @@ fn render_guest_type_conversions(
         }
         TypeDef::Enum { variants, .. } => {
             output.push_str(&format!(
-                "fn {snake}_to_core(value: {name}) -> axiom_core::{name} {{\n    match value {{\n"
+                "fn {snake}_to_core(value: {wit_type}) -> axiom_core::{name} {{\n    match value {{\n"
             ));
             for variant in variants {
+                let wit_variant = wit_rust_pascal_identifier(&variant.name);
                 if variant.fields.is_empty() {
                     output.push_str(&format!(
-                        "        {name}::{} => axiom_core::{name}::{},\n",
-                        variant.name, variant.name
+                        "        {wit_type}::{wit_variant} => axiom_core::{name}::{},\n",
+                        variant.name
                     ));
                 } else if variant.fields.len() == 1 {
                     let converted = wit_to_core_expr("v0", &variant.fields[0].ty, custom_types);
                     output.push_str(&format!(
-                        "        {name}::{}(v0) => axiom_core::{name}::{}({converted}),\n",
-                        variant.name, variant.name
+                        "        {wit_type}::{wit_variant}(v0) => axiom_core::{name}::{}({converted}),\n",
+                        variant.name
                     ));
                 } else {
                     let bindings = (0..variant.fields.len())
@@ -689,27 +734,28 @@ fn render_guest_type_conversions(
                         .collect::<Vec<_>>()
                         .join(", ");
                     output.push_str(&format!(
-                        "        {name}::{}(({bindings})) => axiom_core::{name}::{}({converted}),\n",
-                        variant.name, variant.name
+                        "        {wit_type}::{wit_variant}(({bindings})) => axiom_core::{name}::{}({converted}),\n",
+                        variant.name
                     ));
                 }
             }
             output.push_str("    }\n}\n\n");
 
             output.push_str(&format!(
-                "fn {snake}_from_core(value: axiom_core::{name}) -> {name} {{\n    match value {{\n"
+                "fn {snake}_from_core(value: axiom_core::{name}) -> {wit_type} {{\n    match value {{\n"
             ));
             for variant in variants {
+                let wit_variant = wit_rust_pascal_identifier(&variant.name);
                 if variant.fields.is_empty() {
                     output.push_str(&format!(
-                        "        axiom_core::{name}::{} => {name}::{},\n",
-                        variant.name, variant.name
+                        "        axiom_core::{name}::{} => {wit_type}::{wit_variant},\n",
+                        variant.name
                     ));
                 } else if variant.fields.len() == 1 {
                     let converted = core_to_wit_expr("v0", &variant.fields[0].ty, custom_types);
                     output.push_str(&format!(
-                        "        axiom_core::{name}::{}(v0) => {name}::{}({converted}),\n",
-                        variant.name, variant.name
+                        "        axiom_core::{name}::{}(v0) => {wit_type}::{wit_variant}({converted}),\n",
+                        variant.name
                     ));
                 } else {
                     let bindings = (0..variant.fields.len())
@@ -724,8 +770,8 @@ fn render_guest_type_conversions(
                         .collect::<Vec<_>>()
                         .join(", ");
                     output.push_str(&format!(
-                        "        axiom_core::{name}::{}({bindings}) => {name}::{}(({converted})),\n",
-                        variant.name, variant.name
+                        "        axiom_core::{name}::{}({bindings}) => {wit_type}::{wit_variant}(({converted})),\n",
+                        variant.name
                     ));
                 }
             }
@@ -737,13 +783,21 @@ fn render_guest_type_conversions(
 
 #[cfg(test)]
 mod tests {
-    use super::{render_custom_type, wit_identifier};
+    use super::{render_custom_type, wit_identifier, wit_rust_pascal_identifier};
 
     #[test]
     fn converts_axiom_names_to_wit_identifiers() {
         assert_eq!(wit_identifier("AuditLog"), "audit-log");
         assert_eq!(wit_identifier("HTTPServer"), "http-server");
         assert_eq!(wit_identifier("execute_transfer"), "execute-transfer");
+    }
+
+    #[test]
+    fn converts_axiom_names_to_wit_bindgen_pascal_case() {
+        assert_eq!(wit_rust_pascal_identifier("Account"), "Account");
+        assert_eq!(wit_rust_pascal_identifier("HTTPServer"), "HttpServer");
+        assert_eq!(wit_rust_pascal_identifier("HTTPTimeout"), "HttpTimeout");
+        assert_eq!(wit_rust_pascal_identifier("AuditLog"), "AuditLog");
     }
 
     #[test]
