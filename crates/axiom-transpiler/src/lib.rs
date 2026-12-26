@@ -607,6 +607,16 @@ fn transpile_expr_with_prec(
         Expr::Ident(name) => Ok(name.clone()),
         Expr::Hole(name) => Err(TranspileError::ContainsHole(name.clone())),
         Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::Is) {
+                if let Some(pat) = resolve_is_pattern(left, right, ctx) {
+                    let left_str = transpile_expr_with_prec(left, ctx, PREC_TOP)?;
+                    return Ok(wrap_if_needed(
+                        format!("matches!({left_str}, {pat})"),
+                        PREC_ATOM,
+                        min_prec,
+                    ));
+                }
+            }
             if matches!(op, BinaryOperator::Implies) {
                 let left_str = transpile_expr_with_prec(left, ctx, PREC_UNARY)?;
                 let right_str = transpile_expr_with_prec(right, ctx, PREC_OR + 1)?;
@@ -929,6 +939,99 @@ fn parse_type_str(s: &str) -> Type {
         "String" => Type::String,
         "()" | "Unit" => Type::Unit,
         other => Type::Custom(other.to_string()),
+    }
+}
+
+fn resolve_is_pattern(left: &Expr, right: &Expr, ctx: &TranspileContext) -> Option<String> {
+    let left_ty = ctx.type_env.infer_type(left);
+    match right {
+        Expr::FieldAccess { target, field } => {
+            if let Expr::Ident(enum_name) = target.as_ref() {
+                if ctx.type_env.lookup(enum_name).is_some() {
+                    return None;
+                }
+                for ty_def in &ctx.module.types {
+                    if let TypeDef::Enum { name, variants } = ty_def {
+                        if name == enum_name {
+                            if let Some(variant) = variants.iter().find(|v| v.name == *field) {
+                                return Some(if variant.fields.is_empty() {
+                                    format!("{enum_name}::{field}")
+                                } else {
+                                    format!("{enum_name}::{field}(..)")
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Expr::Ident(name) => {
+            if ctx.type_env.lookup(name).is_some() {
+                return None;
+            }
+            match name.as_str() {
+                "Ok" if left_ty.is_none()
+                    || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Result" || s.starts_with("Result<")) =>
+                {
+                    return Some("Ok(..)".into());
+                }
+                "Err"
+                    if left_ty.is_none()
+                        || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Result" || s.starts_with("Result<")) =>
+                {
+                    return Some("Err(..)".into());
+                }
+                "Some"
+                    if left_ty.is_none()
+                        || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Option" || s.starts_with("Option<")) =>
+                {
+                    return Some("Some(..)".into());
+                }
+                "None"
+                    if left_ty.is_none()
+                        || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Option" || s.starts_with("Option<")) =>
+                {
+                    return Some("None".into());
+                }
+                _ => {}
+            }
+            if let Some(Type::Custom(enum_name)) = left_ty {
+                for ty_def in &ctx.module.types {
+                    if let TypeDef::Enum { name: en, variants } = ty_def {
+                        if en == &enum_name {
+                            if let Some(variant) = variants.iter().find(|v| v.name == *name) {
+                                return Some(if variant.fields.is_empty() {
+                                    format!("{enum_name}::{name}")
+                                } else {
+                                    format!("{enum_name}::{name}(..)")
+                                });
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            if left_ty.is_none() {
+                let mut matches_found = Vec::new();
+                for ty_def in &ctx.module.types {
+                    if let TypeDef::Enum { name: en, variants } = ty_def {
+                        if let Some(variant) = variants.iter().find(|v| v.name == *name) {
+                            matches_found.push(if variant.fields.is_empty() {
+                                format!("{en}::{name}")
+                            } else {
+                                format!("{en}::{name}(..)")
+                            });
+                        }
+                    }
+                }
+                if matches_found.len() == 1 {
+                    return matches_found.pop();
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 

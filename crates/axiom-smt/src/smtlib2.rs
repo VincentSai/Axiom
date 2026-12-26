@@ -524,6 +524,85 @@ fn resolve_enum_unit_variant(expr: &Expr, ctx: &SmtContext) -> Option<(String, S
     None
 }
 
+fn infer_enum_name_for_is(
+    left: &Expr,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+) -> Option<String> {
+    if let Some(Type::Custom(ty_name)) = ctx.infer_type(left) {
+        if ctx.enums.contains_key(&ty_name) {
+            return Some(ty_name);
+        }
+    }
+    if let Some(path) = expr_to_field_path(left) {
+        let key = path.replace('.', "_");
+        if let Some(smt_ty) = var_types.get(&key) {
+            if ctx.enums.contains_key(smt_ty) {
+                return Some(smt_ty.clone());
+            }
+        }
+    }
+    let empty_subs = HashMap::new();
+    let inferred = infer_expr_type(left, var_types, &empty_subs);
+    if ctx.enums.contains_key(&inferred) {
+        return Some(inferred);
+    }
+    None
+}
+
+fn resolve_is_enum_variant(
+    left: &Expr,
+    right: &Expr,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+) -> Option<(String, String)> {
+    match right {
+        Expr::FieldAccess { target, field } => {
+            if let Expr::Ident(enum_name) = target.as_ref() {
+                if !is_bound_var(enum_name, ctx) {
+                    if let Some(variants) = ctx.enums.get(enum_name) {
+                        if variants.iter().any(|v| v.name == *field) {
+                            if let Some(left_enum) = infer_enum_name_for_is(left, var_types, ctx) {
+                                if &left_enum != enum_name {
+                                    return None;
+                                }
+                            }
+                            return Some((enum_name.clone(), field.clone()));
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Expr::Ident(variant_name) => {
+            if is_bound_var(variant_name, ctx) {
+                return None;
+            }
+            if let Some(left_enum) = infer_enum_name_for_is(left, var_types, ctx) {
+                if let Some(variants) = ctx.enums.get(&left_enum) {
+                    if variants.iter().any(|v| v.name == *variant_name) {
+                        return Some((left_enum, variant_name.clone()));
+                    }
+                }
+                return None;
+            }
+            if ctx.infer_type(left).is_none() {
+                let mut matches = Vec::new();
+                for (en, variants) in &ctx.enums {
+                    if variants.iter().any(|v| v.name == *variant_name) {
+                        matches.push(en.clone());
+                    }
+                }
+                if matches.len() == 1 {
+                    return Some((matches.pop().unwrap(), variant_name.clone()));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn is_enum_payload_variant_missing_args(expr: &Expr, ctx: &SmtContext) -> bool {
     if let Expr::FieldAccess { target, field } = expr {
         if let Expr::Ident(enum_name) = target.as_ref() {
@@ -2963,6 +3042,17 @@ fn expr_to_smt(
             }
         }
         Expr::BinaryOp { left, op, right } => {
+            // Enum variant tag check (`x is Enum.Variant` or `x is Variant`)
+            if *op == BinaryOperator::Is {
+                if let Some((enum_name, variant_name)) =
+                    resolve_is_enum_variant(left, right, var_types, ctx)
+                {
+                    let l = expr_to_smt(left, var_types, ctx)?;
+                    let ctor = enum_ctor_name(&enum_name, &variant_name);
+                    return Ok(format!("((_ is {ctor}) {l})"));
+                }
+            }
+
             // Structural equality/inequality for Record values
             if matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual)
                 && is_record_expr(left, ctx)
@@ -4071,6 +4161,17 @@ fn collect_safety_obligations_recursive(
                         depth,
                     )?;
                 }
+            } else if *op == BinaryOperator::Is
+                && (resolve_is_enum_variant(left, right, var_types, ctx).is_some()
+                    || resolve_is_enum_variant(
+                        &substitute_expr_with_subs(left, subs),
+                        right,
+                        var_types,
+                        ctx,
+                    )
+                    .is_some())
+            {
+                // Enum variant tag check does not evaluate `right` as a value expression.
             } else {
                 collect_safety_obligations_recursive(
                     right,

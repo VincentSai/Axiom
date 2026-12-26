@@ -1209,3 +1209,180 @@ fn pattern_binding_shadowing_does_not_capture_div_by_zero_safety() {
         "expected failed DivByZero obligation for case (b), got {obs_b:?}"
     );
 }
+
+#[test]
+fn binary_is_emits_smt_tester_for_unit_and_payload_variants_and_eq_for_values() {
+    let shape_enum = TypeDef::Enum {
+        name: "Shape".into(),
+        variants: vec![
+            VariantDef {
+                name: "Point".into(),
+                fields: vec![],
+            },
+            VariantDef {
+                name: "Circle".into(),
+                fields: vec![FieldDef {
+                    name: "radius".into(),
+                    ty: Type::Int,
+                }],
+            },
+        ],
+    };
+    let box_record = TypeDef::Record {
+        name: "ShapeBox".into(),
+        fields: vec![FieldDef {
+            name: "shape".into(),
+            ty: Type::Custom("Shape".into()),
+        }],
+        invariants: vec![],
+    };
+
+    // 1. Qualified payload variant: `result is Shape.Circle`
+    let make_circle = FunctionDecl {
+        name: "make_circle".into(),
+        params: vec![FunctionParam {
+            name: "r".into(),
+            ty: Type::Int,
+        }],
+        return_type: Type::Custom("Shape".into()),
+        effects: vec![],
+        requires: vec![],
+        ensures: vec![Expr::BinaryOp {
+            left: Box::new(Expr::Ident("result".into())),
+            op: BinaryOperator::Is,
+            right: Box::new(Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Shape".into())),
+                field: "Circle".into(),
+            }),
+        }],
+        body: Expr::Call {
+            callee: Box::new(Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Shape".into())),
+                field: "Circle".into(),
+            }),
+            args: vec![Expr::Ident("r".into())],
+        },
+        is_ghost: false,
+    };
+
+    // 2. Bare unit variant: `result is Point`
+    let make_point = FunctionDecl {
+        name: "make_point".into(),
+        params: vec![],
+        return_type: Type::Custom("Shape".into()),
+        effects: vec![],
+        requires: vec![],
+        ensures: vec![Expr::BinaryOp {
+            left: Box::new(Expr::Ident("result".into())),
+            op: BinaryOperator::Is,
+            right: Box::new(Expr::Ident("Point".into())),
+        }],
+        body: Expr::FieldAccess {
+            target: Box::new(Expr::Ident("Shape".into())),
+            field: "Point".into(),
+        },
+        is_ghost: false,
+    };
+
+    // 3. Bare payload variant: `s is Circle`
+    let is_circle_bare = FunctionDecl {
+        name: "check_circle_bare".into(),
+        params: vec![FunctionParam {
+            name: "s".into(),
+            ty: Type::Custom("Shape".into()),
+        }],
+        return_type: Type::Bool,
+        effects: vec![],
+        requires: vec![Expr::BinaryOp {
+            left: Box::new(Expr::Ident("s".into())),
+            op: BinaryOperator::Is,
+            right: Box::new(Expr::Ident("Circle".into())),
+        }],
+        ensures: vec![Expr::BinaryOp {
+            left: Box::new(Expr::Ident("result".into())),
+            op: BinaryOperator::Equal,
+            right: Box::new(Expr::Literal(Literal::Bool(true))),
+        }],
+        body: Expr::BinaryOp {
+            left: Box::new(Expr::Ident("s".into())),
+            op: BinaryOperator::Is,
+            right: Box::new(Expr::Ident("Circle".into())),
+        },
+        is_ghost: false,
+    };
+
+    // 4. Value equality: `result.shape is shape` (where `shape` is a parameter)
+    let wrap_shape = FunctionDecl {
+        name: "wrap_shape".into(),
+        params: vec![FunctionParam {
+            name: "shape".into(),
+            ty: Type::Custom("Shape".into()),
+        }],
+        return_type: Type::Custom("ShapeBox".into()),
+        effects: vec![],
+        requires: vec![],
+        ensures: vec![Expr::BinaryOp {
+            left: Box::new(Expr::FieldAccess {
+                target: Box::new(Expr::Ident("result".into())),
+                field: "shape".into(),
+            }),
+            op: BinaryOperator::Is,
+            right: Box::new(Expr::Ident("shape".into())),
+        }],
+        body: Expr::RecordInit {
+            ty_name: Some("ShapeBox".into()),
+            fields: vec![("shape".into(), Expr::Ident("shape".into()))],
+        },
+        is_ghost: false,
+    };
+
+    let module = Module {
+        types: vec![shape_enum, box_record],
+        functions: vec![
+            make_circle.clone(),
+            make_point.clone(),
+            is_circle_bare.clone(),
+            wrap_shape.clone(),
+        ],
+        effects: vec![],
+    };
+
+    let smt_circle =
+        generate_smtlib2_with_module(&make_circle, Some(&module)).expect("smt for make_circle");
+    assert!(
+        smt_circle.contains("((_ is Shape__Circle) result)"),
+        "expected ((_ is Shape__Circle) result), got:\n{smt_circle}"
+    );
+
+    let smt_point =
+        generate_smtlib2_with_module(&make_point, Some(&module)).expect("smt for make_point");
+    assert!(
+        smt_point.contains("((_ is Shape__Point) result)"),
+        "expected ((_ is Shape__Point) result), got:\n{smt_point}"
+    );
+
+    let smt_bare = generate_smtlib2_with_module(&is_circle_bare, Some(&module))
+        .expect("smt for check_circle_bare");
+    assert!(
+        smt_bare.contains("((_ is Shape__Circle) s)"),
+        "expected ((_ is Shape__Circle) s), got:\n{smt_bare}"
+    );
+
+    let smt_val =
+        generate_smtlib2_with_module(&wrap_shape, Some(&module)).expect("smt for wrap_shape");
+    assert!(
+        smt_val.contains("(= result_shape shape)"),
+        "expected value equality (= result_shape shape), got:\n{smt_val}"
+    );
+
+    if axiom_smt::find_z3_executable().is_some() {
+        for f in [&make_circle, &make_point, &is_circle_bare, &wrap_shape] {
+            let res = verify_function_in_module(f, &module);
+            assert!(
+                res.is_proved(),
+                "expected `{}` to prove under Z3, got: {res:?}",
+                f.name
+            );
+        }
+    }
+}

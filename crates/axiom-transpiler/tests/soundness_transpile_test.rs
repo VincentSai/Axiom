@@ -278,3 +278,95 @@ fn mixed_decimal_int_add_sub_mod_are_rejected() {
     );
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn binary_is_transpiles_to_matches_for_variants_and_eq_for_values() {
+    let source = r#"
+        type Shape =
+            | Point
+            | Circle(radius: Int)
+
+        type ShapeBox = {
+            shape: Shape,
+        }
+
+        fn is_circle_qual(s: Shape) -> Bool {
+            s is Shape.Circle
+        }
+
+        fn is_circle_bare(s: Shape) -> Bool {
+            s is Circle
+        }
+
+        fn is_point_qual(s: Shape) -> Bool {
+            s is Shape.Point
+        }
+
+        fn is_point_bare(s: Shape) -> Bool {
+            s is Point
+        }
+
+        fn same_shape(b: ShapeBox, shape: Shape) -> Bool {
+            b.shape is shape
+        }
+
+        fn is_ok_val(r: Result<Int, Int>) -> Bool {
+            r is Ok
+        }
+
+        fn is_err_val(r: Result<Int, Int>) -> Bool {
+            r is Err
+        }
+
+        fn is_some_val(o: Option<Int>) -> Bool {
+            o is Some
+        }
+
+        fn is_none_val(o: Option<Int>) -> Bool {
+            o is None
+        }
+    "#;
+
+    let module = parse_module(source).expect("parse should succeed");
+    let rust = transpile_to_rust(&module).expect("transpile should succeed");
+    assert!(
+        rust.contains("matches!(s, Shape::Circle(..))"),
+        "expected payload variant matches!, got:\n{rust}"
+    );
+    assert!(
+        rust.contains("matches!(s, Shape::Point)"),
+        "expected unit variant matches!, got:\n{rust}"
+    );
+    assert!(
+        rust.contains("b.shape == shape"),
+        "expected value equality ==, got:\n{rust}"
+    );
+    assert!(rust.contains("matches!(r, Ok(..))"), "got:\n{rust}");
+    assert!(rust.contains("matches!(r, Err(..))"), "got:\n{rust}");
+    assert!(rust.contains("matches!(o, Some(..))"), "got:\n{rust}");
+    assert!(rust.contains("matches!(o, None)"), "got:\n{rust}");
+
+    let out = compile_and_run(
+        "binary_is_parity",
+        source,
+        r#"
+        let c = Shape::Circle(5);
+        let p = Shape::Point;
+        assert!(is_circle_qual(c));
+        assert!(is_circle_bare(c));
+        assert!(!is_circle_qual(p));
+        assert!(is_point_qual(p));
+        assert!(is_point_bare(p));
+        assert!(!is_point_bare(c));
+        assert!(same_shape(ShapeBox { shape: c }, Shape::Circle(5)));
+        assert!(!same_shape(ShapeBox { shape: c }, Shape::Circle(6)));
+        assert!(is_ok_val(Ok(1)));
+        assert!(!is_ok_val(Err(2)));
+        assert!(is_err_val(Err(2)));
+        assert!(is_some_val(Some(7)));
+        assert!(is_none_val(None));
+        println!("ok");
+        "#,
+    );
+    assert_eq!(out, "ok");
+}

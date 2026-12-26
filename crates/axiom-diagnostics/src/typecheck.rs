@@ -630,7 +630,7 @@ fn infer_expr_type_with_mode(
         Expr::Match { target, arms } => {
             let target_ty = infer_expr_type_with_mode(target, env, ctx, allow_ghost)?;
             if arms.is_empty() {
-                return Ok(Type::Unit);
+                return Err("match expression must have at least one arm".to_string());
             }
             let mut first_ty = None;
             for arm in arms {
@@ -650,6 +650,7 @@ fn infer_expr_type_with_mode(
                     first_ty = Some(arm_ty);
                 }
             }
+            check_match_exhaustiveness(&target_ty, arms, ctx)?;
             Ok(first_ty.unwrap_or(Type::Unit))
         }
         Expr::RecordInit { ty_name, fields } => {
@@ -1016,6 +1017,238 @@ fn bind_pattern_types(
     }
 }
 
+fn is_pattern_irrefutable(pattern: &Pattern, ty: &Type, ctx: &ModuleContext) -> bool {
+    match pattern {
+        Pattern::Wildcard => true,
+        Pattern::Ident(name) => {
+            if let Type::Custom(enum_name) = ty {
+                if let Some(variants) = ctx.enums.get(enum_name) {
+                    if variants.contains_key(name) {
+                        return false;
+                    }
+                }
+                if (enum_name == "Option" || enum_name.starts_with("Option<")) && name == "None" {
+                    return false;
+                }
+            }
+            true
+        }
+        Pattern::Literal(Literal::Unit) => *ty == Type::Unit,
+        Pattern::Literal(_) => false,
+        Pattern::Variant {
+            enum_name,
+            variant_name,
+            fields,
+        } => {
+            if let Type::Custom(target_enum) = ty {
+                if let Some(en) = enum_name {
+                    if en != target_enum {
+                        return false;
+                    }
+                }
+                if let Some(variants) = ctx.enums.get(target_enum) {
+                    if variants.len() == 1 {
+                        if let Some(field_tys) = variants.get(variant_name) {
+                            return fields.len() == field_tys.len()
+                                && fields
+                                    .iter()
+                                    .zip(field_tys.iter())
+                                    .all(|(p, fty)| is_pattern_irrefutable(p, fty, ctx));
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn check_match_exhaustiveness(
+    target_ty: &Type,
+    arms: &[axiom_ast::MatchArm],
+    ctx: &ModuleContext,
+) -> Result<(), String> {
+    if arms
+        .iter()
+        .any(|arm| is_pattern_irrefutable(&arm.pattern, target_ty, ctx))
+    {
+        return Ok(());
+    }
+
+    match target_ty {
+        Type::Bool => {
+            let mut has_true = false;
+            let mut has_false = false;
+            for arm in arms {
+                match &arm.pattern {
+                    Pattern::Literal(Literal::Bool(true)) => has_true = true,
+                    Pattern::Literal(Literal::Bool(false)) => has_false = true,
+                    _ => {}
+                }
+            }
+            if has_true && has_false {
+                Ok(())
+            } else {
+                let mut missing = Vec::new();
+                if !has_true {
+                    missing.push("true");
+                }
+                if !has_false {
+                    missing.push("false");
+                }
+                Err(format!(
+                    "non-exhaustive match on Bool: missing {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+        Type::Custom(enum_name) if ctx.enums.contains_key(enum_name) => {
+            let variants = &ctx.enums[enum_name];
+            let mut covered: HashSet<&str> = HashSet::new();
+            for arm in arms {
+                match &arm.pattern {
+                    Pattern::Ident(name) => {
+                        if let Some(field_tys) = variants.get(name) {
+                            if field_tys.is_empty() {
+                                covered.insert(name.as_str());
+                            }
+                        }
+                    }
+                    Pattern::Variant {
+                        enum_name: pat_en,
+                        variant_name,
+                        fields,
+                    } => {
+                        let enum_matches = pat_en.is_none() || pat_en.as_deref() == Some(enum_name);
+                        if enum_matches {
+                            if let Some(field_tys) = variants.get(variant_name) {
+                                if fields.len() == field_tys.len()
+                                    && fields
+                                        .iter()
+                                        .zip(field_tys.iter())
+                                        .all(|(p, fty)| is_pattern_irrefutable(p, fty, ctx))
+                                {
+                                    covered.insert(variant_name.as_str());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut missing: Vec<&str> = variants
+                .keys()
+                .map(String::as_str)
+                .filter(|v| !covered.contains(v))
+                .collect();
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                missing.sort_unstable();
+                Err(format!(
+                    "non-exhaustive match on enum `{enum_name}`: missing variant(s): {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+        Type::Custom(s) if s == "Option" || s.starts_with("Option<") => {
+            let inner_ty = extract_first_type_arg(target_ty);
+            let mut has_some = false;
+            let mut has_none = false;
+            for arm in arms {
+                match &arm.pattern {
+                    Pattern::Ident(name) if name == "None" => has_none = true,
+                    Pattern::Variant {
+                        enum_name,
+                        variant_name,
+                        fields,
+                    } if enum_name.is_none() || enum_name.as_deref() == Some("Option") => {
+                        if variant_name == "None" && fields.is_empty() {
+                            has_none = true;
+                        } else if variant_name == "Some" && fields.len() == 1 {
+                            let sub_ok = match inner_ty {
+                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
+                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
+                            };
+                            if sub_ok {
+                                has_some = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_some && has_none {
+                Ok(())
+            } else {
+                let mut missing = Vec::new();
+                if !has_none {
+                    missing.push("None");
+                }
+                if !has_some {
+                    missing.push("Some");
+                }
+                Err(format!(
+                    "non-exhaustive match on `{s}`: missing variant(s): {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+        Type::Custom(s) if s == "Result" || s.starts_with("Result<") => {
+            let ok_ty = extract_first_type_arg(target_ty);
+            let err_ty = extract_second_type_arg(target_ty);
+            let mut has_ok = false;
+            let mut has_err = false;
+            for arm in arms {
+                if let Pattern::Variant {
+                    enum_name,
+                    variant_name,
+                    fields,
+                } = &arm.pattern
+                {
+                    if enum_name.is_none() || enum_name.as_deref() == Some("Result") {
+                        if variant_name == "Ok" && fields.len() == 1 {
+                            let sub_ok = match ok_ty {
+                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
+                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
+                            };
+                            if sub_ok {
+                                has_ok = true;
+                            }
+                        } else if variant_name == "Err" && fields.len() == 1 {
+                            let sub_ok = match err_ty {
+                                Some(ref ty) => is_pattern_irrefutable(&fields[0], ty, ctx),
+                                None => matches!(&fields[0], Pattern::Wildcard | Pattern::Ident(_)),
+                            };
+                            if sub_ok {
+                                has_err = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if has_ok && has_err {
+                Ok(())
+            } else {
+                let mut missing = Vec::new();
+                if !has_err {
+                    missing.push("Err");
+                }
+                if !has_ok {
+                    missing.push("Ok");
+                }
+                Err(format!(
+                    "non-exhaustive match on `{s}`: missing variant(s): {}",
+                    missing.join(", ")
+                ))
+            }
+        }
+        _ => Err(format!(
+            "non-exhaustive match on `{target_ty:?}`: catch-all `_` arm required"
+        )),
+    }
+}
+
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Int | Type::Float | Type::Decimal)
 }
@@ -1342,5 +1575,310 @@ mod tests {
         let err = check_module_types_skip_holes(&bad_mod)
             .expect_err("hole-free ill-typed function must still fail");
         assert_eq!(err.function_name, "bad");
+    }
+
+    fn mk_color_module(func: FunctionDecl) -> Module {
+        Module {
+            types: vec![TypeDef::Enum {
+                name: "Color".into(),
+                variants: vec![
+                    axiom_ast::VariantDef {
+                        name: "Red".into(),
+                        fields: vec![],
+                    },
+                    axiom_ast::VariantDef {
+                        name: "Green".into(),
+                        fields: vec![],
+                    },
+                    axiom_ast::VariantDef {
+                        name: "Blue".into(),
+                        fields: vec![],
+                    },
+                ],
+            }],
+            effects: vec![],
+            functions: vec![func],
+        }
+    }
+
+    #[test]
+    fn match_empty_arms_is_rejected() {
+        let func = FunctionDecl {
+            name: "empty_match".into(),
+            params: vec![FunctionParam {
+                name: "x".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Unit,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("x".into())),
+                arms: vec![],
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&func).expect_err("empty match must fail");
+        assert!(
+            err.message
+                .contains("match expression must have at least one arm"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn match_exhaustiveness_enforced_for_bool_enums_and_open_types() {
+        // Bool missing false
+        let bad_bool = FunctionDecl {
+            name: "bad_bool".into(),
+            params: vec![FunctionParam {
+                name: "b".into(),
+                ty: Type::Bool,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("b".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Literal(Literal::Bool(true)),
+                    body: Expr::Literal(Literal::Int(1)),
+                }],
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&bad_bool).expect_err("Bool missing false must fail");
+        assert!(err.message.contains("false"), "got: {}", err.message);
+
+        // Enum missing Blue (and Red matched as bare Pattern::Ident)
+        let bad_enum = FunctionDecl {
+            name: "bad_enum".into(),
+            params: vec![FunctionParam {
+                name: "c".into(),
+                ty: Type::Custom("Color".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("c".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Ident("Red".into()),
+                        body: Expr::Literal(Literal::Int(1)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: Some("Color".into()),
+                            variant_name: "Green".into(),
+                            fields: vec![],
+                        },
+                        body: Expr::Literal(Literal::Int(2)),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        let err = check_module_types(&mk_color_module(bad_enum))
+            .expect_err("Color missing Blue must fail");
+        assert!(err.message.contains("Blue"), "got: {}", err.message);
+
+        // Enum covering all variants (mixed qualified/unqualified)
+        let good_enum = FunctionDecl {
+            name: "good_enum".into(),
+            params: vec![FunctionParam {
+                name: "c".into(),
+                ty: Type::Custom("Color".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("c".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: Some("Color".into()),
+                            variant_name: "Red".into(),
+                            fields: vec![],
+                        },
+                        body: Expr::Literal(Literal::Int(1)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Green".into(),
+                            fields: vec![],
+                        },
+                        body: Expr::Literal(Literal::Int(2)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Ident("Blue".into()),
+                        body: Expr::Literal(Literal::Int(3)),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_module_types(&mk_color_module(good_enum)).is_ok());
+
+        // Int without catch-all rejected
+        let bad_int = FunctionDecl {
+            name: "bad_int".into(),
+            params: vec![FunctionParam {
+                name: "n".into(),
+                ty: Type::Int,
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("n".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Literal(Literal::Int(0)),
+                    body: Expr::Literal(Literal::Int(1)),
+                }],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&bad_int).is_err());
+
+        // Payload variant with refutable sub-pattern rejected
+        let wrapper_enum = TypeDef::Enum {
+            name: "Wrap".into(),
+            variants: vec![axiom_ast::VariantDef {
+                name: "Flag".into(),
+                fields: vec![axiom_ast::FieldDef {
+                    name: "v".into(),
+                    ty: Type::Bool,
+                }],
+            }],
+        };
+        let bad_nested = FunctionDecl {
+            name: "bad_nested".into(),
+            params: vec![FunctionParam {
+                name: "w".into(),
+                ty: Type::Custom("Wrap".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("w".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: Some("Wrap".into()),
+                        variant_name: "Flag".into(),
+                        fields: vec![Pattern::Literal(Literal::Bool(true))],
+                    },
+                    body: Expr::Literal(Literal::Int(1)),
+                }],
+            },
+            is_ghost: false,
+        };
+        let bad_nested_mod = Module {
+            types: vec![wrapper_enum],
+            effects: vec![],
+            functions: vec![bad_nested],
+        };
+        let err = check_module_types(&bad_nested_mod)
+            .expect_err("refutable nested field must not satisfy variant coverage");
+        assert!(err.message.contains("Flag"), "got: {}", err.message);
+
+        // Option missing Some rejected, both arms accepted
+        let bad_opt = FunctionDecl {
+            name: "bad_opt".into(),
+            params: vec![FunctionParam {
+                name: "o".into(),
+                ty: Type::Custom("Option<Int>".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("o".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: None,
+                        variant_name: "None".into(),
+                        fields: vec![],
+                    },
+                    body: Expr::Literal(Literal::Int(0)),
+                }],
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&bad_opt).expect_err("Option missing Some must fail");
+        assert!(err.message.contains("Some"), "got: {}", err.message);
+
+        let good_opt = FunctionDecl {
+            name: "good_opt".into(),
+            params: vec![FunctionParam {
+                name: "o".into(),
+                ty: Type::Custom("Option<Int>".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("o".into())),
+                arms: vec![
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "None".into(),
+                            fields: vec![],
+                        },
+                        body: Expr::Literal(Literal::Int(0)),
+                    },
+                    axiom_ast::MatchArm {
+                        pattern: Pattern::Variant {
+                            enum_name: None,
+                            variant_name: "Some".into(),
+                            fields: vec![Pattern::Ident("v".into())],
+                        },
+                        body: Expr::Ident("v".into()),
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        assert!(check_function_types(&good_opt).is_ok());
+
+        // Result missing Err rejected, both arms accepted
+        let bad_res = FunctionDecl {
+            name: "bad_res".into(),
+            params: vec![FunctionParam {
+                name: "r".into(),
+                ty: Type::Custom("Result<Int, Int>".into()),
+            }],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("r".into())),
+                arms: vec![axiom_ast::MatchArm {
+                    pattern: Pattern::Variant {
+                        enum_name: None,
+                        variant_name: "Ok".into(),
+                        fields: vec![Pattern::Ident("v".into())],
+                    },
+                    body: Expr::Ident("v".into()),
+                }],
+            },
+            is_ghost: false,
+        };
+        let err = check_function_types(&bad_res).expect_err("Result missing Err must fail");
+        assert!(err.message.contains("Err"), "got: {}", err.message);
     }
 }

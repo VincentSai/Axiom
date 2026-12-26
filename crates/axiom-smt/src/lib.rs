@@ -189,64 +189,60 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
             Err(e) => return SmtResult::Unknown(format!("failed to seal solver binary: {e}")),
         };
 
-        if let Ok((smt2_query, num_obligations)) =
-            generate_smtlib2_with_module_and_obligations(func, Some(module))
-        {
-            // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
-            match generate_requires_well_formedness_smtlib2(func, Some(module)) {
-                Ok(Some((wf_query, _))) => {
-                    match run_z3_query(&sealed_solver.sealed_path, &wf_query) {
-                        Ok(Z3Result::Sat(ce)) => return SmtResult::CounterExample(ce),
-                        Ok(Z3Result::Unknown(reason)) => return SmtResult::Unknown(reason),
-                        Ok(Z3Result::Unsat) => {}
-                        Err(e) => {
-                            return SmtResult::Unknown(format!(
-                                "well-formedness check solver error: {e}"
-                            ))
-                        }
-                    }
+        let (smt2_query, num_obligations) =
+            match generate_smtlib2_with_module_and_obligations(func, Some(module)) {
+                Ok(res) => res,
+                Err(err) => {
+                    return SmtResult::Skipped(format!("SMT encoding unsupported: {err}"));
                 }
-                Ok(None) => {}
+            };
+
+        // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
+        match generate_requires_well_formedness_smtlib2(func, Some(module)) {
+            Ok(Some((wf_query, _))) => match run_z3_query(&sealed_solver.sealed_path, &wf_query) {
+                Ok(Z3Result::Sat(ce)) => return SmtResult::CounterExample(ce),
+                Ok(Z3Result::Unknown(reason)) => return SmtResult::Unknown(reason),
+                Ok(Z3Result::Unsat) => {}
                 Err(e) => {
-                    return SmtResult::Unknown(format!(
-                        "well-formedness query generation error: {e}"
-                    ))
+                    return SmtResult::Unknown(format!("well-formedness check solver error: {e}"))
                 }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                return SmtResult::Unknown(format!("well-formedness query generation error: {e}"))
             }
+        }
 
-            // P0: Precondition Satisfiability Check (Vacuity Prevention)
-            // 绑定密封沙箱副本执行
-            if let Err(vacuity_err) = check_precondition_vacuity_fail_closed(
-                &sealed_solver.sealed_path,
-                func,
-                Some(module),
-            ) {
-                return vacuity_err;
-            }
+        // P0: Precondition Satisfiability Check (Vacuity Prevention)
+        // 绑定密封沙箱副本执行
+        if let Err(vacuity_err) =
+            check_precondition_vacuity_fail_closed(&sealed_solver.sealed_path, func, Some(module))
+        {
+            return vacuity_err;
+        }
 
-            match run_z3_query(&sealed_solver.sealed_path, &smt2_query) {
-                Ok(Z3Result::Unsat) => {
-                    // 复核密封沙箱副本完整性
-                    if !sealed_solver.verify_post_integrity() {
-                        return SmtResult::Unknown(
-                            "TOCTOU integrity check failed: sealed solver binary modified during verification".into(),
-                        );
-                    }
-                    return SmtResult::Proved {
+        return match run_z3_query(&sealed_solver.sealed_path, &smt2_query) {
+            Ok(Z3Result::Unsat) => {
+                // 复核密封沙箱副本完整性
+                if !sealed_solver.verify_post_integrity() {
+                    SmtResult::Unknown(
+                        "TOCTOU integrity check failed: sealed solver binary modified during verification"
+                            .into(),
+                    )
+                } else {
+                    SmtResult::Proved {
                         solver: "Microsoft Z3 (SMT-LIB2)".into(),
                         solver_path: Some(sealed_solver.source_path.to_string_lossy().to_string()),
                         solver_sha256: Some(sealed_solver.sha256),
                         version: sealed_solver.version,
                         obligations_checked: num_obligations,
-                    };
-                }
-                Ok(Z3Result::Sat(ce)) => return SmtResult::CounterExample(ce),
-                Ok(Z3Result::Unknown(reason)) => return SmtResult::Unknown(reason),
-                Err(_) => {
-                    // Fall through to internal solver on invocation error
+                    }
                 }
             }
-        }
+            Ok(Z3Result::Sat(ce)) => SmtResult::CounterExample(ce),
+            Ok(Z3Result::Unknown(reason)) => SmtResult::Unknown(reason),
+            Err(err) => SmtResult::Unknown(format!("Z3 solver error: {err}")),
+        };
     }
 
     let ctx = internal_solver::SolverContext::from_module(module);
@@ -316,14 +312,9 @@ pub fn verify_function_with_z3(func: &FunctionDecl) -> Result<SmtResult, String>
 
 /// Verify all functions in a module, keyed by function name, with full module context.
 pub fn verify_module(module: &Module) -> HashMap<String, SmtResult> {
-    module
-        .functions
-        .iter()
-        .map(|function| {
-            (
-                function.name.clone(),
-                verify_function_in_module(function, module),
-            )
-        })
+    let funcs: Vec<&FunctionDecl> = module.functions.iter().collect();
+    verify_module_with_obligations(module, &funcs, false, 0)
+        .into_iter()
+        .map(|(name, result, _, _)| (name, result))
         .collect()
 }
