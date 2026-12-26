@@ -21,22 +21,23 @@ use axiom_db::{
     current_verification_profile_hash, AstDatabase, DbError, NodeHash, CURRENT_VERIFICATION_PROFILE,
 };
 use axiom_diagnostics::{
-    diagnose_module, diagnose_source_with_options, DiagnosticStatus, FalsificationStatus,
-    ObligationOutcome,
+    diagnose_module, diagnose_module_with_config, DiagnosticReport, DiagnosticStatus,
+    FalsificationStatus, ObligationOutcome,
 };
+use axiom_effects::check_module_effects;
 use axiom_ffi_gen::{
-    generate_c_abi_rust_glue, generate_c_header_from_source, generate_typescript_from_source,
-    FfiError,
+    generate_c_abi_rust_glue, generate_c_header, generate_c_header_with_prefix,
+    generate_standalone_c_abi_rust_adapter, generate_typescript_bindings_with_options, FfiError,
 };
 use axiom_hole_extractor::{extract_holes, HoleTask};
-use axiom_parser::{parse_module, ParseError};
+use axiom_parser::{load_module_with_imports, parse_module, LoadError, ParseError};
 use axiom_smt::{find_z3_executable, generate_smtlib2_with_module, resolve_solver_identity};
 use axiom_transpiler::{transpile_to_rust, TranspileError};
 use axiom_vfs::{
     export_database_module, export_module_to_source, format_source, sync_source_to_database,
     VfsError,
 };
-use axiom_wit::{generate_wit_from_source, WitError};
+use axiom_wit::{generate_wit, WitError};
 use bridge::generate_unity_bridge;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -84,6 +85,10 @@ pub enum Commands {
         /// Exit non-zero if any function has a weak contract detected by falsification.
         #[arg(long)]
         fail_on_weak: bool,
+
+        /// Maximum number of deterministic AST mutants evaluated per function during falsification.
+        #[arg(long)]
+        max_mutants: Option<usize>,
 
         /// Emit a sealed ProofCertificate JSON file when verification succeeds (fail-closed).
         #[arg(long)]
@@ -204,7 +209,7 @@ pub enum Commands {
     ExportFfi {
         file: PathBuf,
 
-        /// Target language: `ts`, `c`, or `rust`.
+        /// Target language: `ts`, `c`, `c-prefixed`, `rust`, or `rust-adapter`.
         #[arg(long)]
         lang: String,
 
@@ -215,6 +220,14 @@ pub enum Commands {
         /// Custom header guard name (for C headers).
         #[arg(long)]
         guard: Option<String>,
+
+        /// Emit self-contained bindings (`rust-adapter` for `rust`, `axiom_`-prefixed header for `c`).
+        #[arg(long)]
+        self_contained: bool,
+
+        /// Map `Int` and `Decimal` to `bigint` in generated TypeScript bindings.
+        #[arg(long)]
+        ts_bigint: bool,
     },
 
     /// Scaffold a new Axiom project structure.
@@ -377,6 +390,10 @@ pub enum PoolAction {
         #[arg(long)]
         strict: bool,
 
+        /// Patch the verified solution back into the `.ax` source file (comment-preserving).
+        #[arg(long)]
+        apply: bool,
+
         /// Output auto-heal execution history as structured JSON.
         #[arg(long)]
         json: bool,
@@ -418,6 +435,12 @@ pub enum CliError {
         path: PathBuf,
         source: ParseError,
     },
+    Load {
+        path: PathBuf,
+        source: LoadError,
+    },
+    EffectViolation(String),
+    TypeError(String),
     Serialize(serde_json::Error),
     CreateDirectory {
         path: PathBuf,
@@ -467,6 +490,15 @@ impl fmt::Display for CliError {
             Self::Parse { path, source } => {
                 write!(formatter, "could not parse `{}`: {source}", path.display())
             }
+            Self::Load { path, source } => {
+                write!(formatter, "could not load `{}`: {source}", path.display())
+            }
+            Self::EffectViolation(message) => {
+                write!(formatter, "effect check failed: {message}")
+            }
+            Self::TypeError(message) => {
+                write!(formatter, "type check failed: {message}")
+            }
             Self::Serialize(source) => {
                 write!(formatter, "could not serialize: {source}")
             }
@@ -513,7 +545,7 @@ impl fmt::Display for CliError {
             Self::InvalidFfiLanguage(lang) => {
                 write!(
                     formatter,
-                    "unsupported FFI target language `{lang}` (supported: ts, c, rust)"
+                    "unsupported FFI target language `{lang}` (supported: ts, c, c-prefixed, rust, rust-adapter)"
                 )
             }
             Self::InvalidBridgeTarget(target) => {
@@ -551,6 +583,8 @@ impl Error for CliError {
             | Self::RustCompiler(source)
             | Self::Execute { source, .. } => Some(source),
             Self::Parse { source, .. } => Some(source),
+            Self::Load { source, .. } => Some(source),
+            Self::EffectViolation(_) | Self::TypeError(_) => None,
             Self::Serialize(source) => Some(source),
             Self::Transpile { source, .. } => Some(source),
             Self::OpenDatabase { source, .. } => Some(source),
@@ -582,6 +616,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             strict,
             check_contract_strength,
             fail_on_weak,
+            max_mutants,
             emit_cert,
             pin_solver_sha256,
         } => {
@@ -606,6 +641,7 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
                 strict,
                 check_contract_strength,
                 fail_on_weak,
+                max_mutants,
                 emit_cert.as_deref(),
                 pin_solver_sha256.as_deref(),
             )
@@ -658,7 +694,16 @@ pub fn run(cli: Cli) -> Result<(), CliError> {
             lang,
             output,
             guard,
-        } => export_ffi(&file, &lang, output.as_deref(), guard.as_deref()),
+            self_contained,
+            ts_bigint,
+        } => export_ffi(
+            &file,
+            &lang,
+            output.as_deref(),
+            guard.as_deref(),
+            self_contained,
+            ts_bigint,
+        ),
         Commands::Scaffold {
             name,
             target,
@@ -1078,11 +1123,7 @@ fn generate_bridge(
         return Err(CliError::InvalidBridgeTarget(target.to_owned()));
     }
 
-    let source = read_source(source_path)?;
-    let module = parse_module(&source).map_err(|source| CliError::Parse {
-        path: source_path.to_owned(),
-        source,
-    })?;
+    let (module, _) = load_module_for_cli(source_path)?;
     let files = generate_unity_bridge(&module, library_name);
 
     fs::create_dir_all(out).map_err(|source| CliError::CreateDirectory {
@@ -1094,6 +1135,7 @@ fn generate_bridge(
         ("AxiomDoubleBuffer.cs", files.double_buffer),
         ("AxiomAssetRegistry.cs", files.asset_registry),
         ("AxiomRunner.cs", files.runner),
+        ("axiom_unity_ffi.rs", files.rust_adapter),
     ] {
         let path = out.join(filename);
         fs::write(&path, contents).map_err(|source| CliError::WriteFile { path, source })?;
@@ -1104,13 +1146,12 @@ fn generate_bridge(
 }
 
 fn export_wit(file: &Path, output: Option<&Path>, package: Option<&str>) -> Result<(), CliError> {
-    let source = read_source(file)?;
+    let (module, _) = load_module_for_cli(file)?;
     let default_package = file
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("component");
-    let wit = generate_wit_from_source(&source, package.unwrap_or(default_package))
-        .map_err(CliError::Wit)?;
+    let wit = generate_wit(&module, package.unwrap_or(default_package)).map_err(CliError::Wit)?;
 
     if let Some(output) = output {
         fs::write(output, wit).map_err(|source| CliError::WriteFile {
@@ -1133,27 +1174,41 @@ fn export_ffi(
     lang: &str,
     output: Option<&Path>,
     guard: Option<&str>,
+    self_contained: bool,
+    ts_bigint: bool,
 ) -> Result<(), CliError> {
-    let source = read_source(file)?;
+    let (module, _) = load_module_for_cli(file)?;
+    let default_guard = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("AXIOM_BINDINGS")
+        .to_ascii_uppercase()
+        + "_H";
+    let guard_name = guard.unwrap_or(&default_guard);
+
     let code = match lang.to_ascii_lowercase().as_str() {
-        "ts" | "typescript" => generate_typescript_from_source(&source).map_err(CliError::Ffi)?,
+        "ts" | "typescript" => {
+            generate_typescript_bindings_with_options(&module, ts_bigint).map_err(CliError::Ffi)?
+        }
         "c" | "header" => {
-            let default_guard = file
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("AXIOM_BINDINGS")
-                .to_ascii_uppercase()
-                + "_H";
-            generate_c_header_from_source(&source, guard.unwrap_or(&default_guard))
-                .map_err(CliError::Ffi)?
+            if self_contained {
+                generate_c_header_with_prefix(&module, guard_name, "axiom_")
+                    .map_err(CliError::Ffi)?
+            } else {
+                generate_c_header(&module, guard_name).map_err(CliError::Ffi)?
+            }
+        }
+        "c-prefixed" => {
+            generate_c_header_with_prefix(&module, guard_name, "axiom_").map_err(CliError::Ffi)?
         }
         "rust" | "c-abi" => {
-            let module = parse_module(&source).map_err(|source| CliError::Parse {
-                path: file.to_owned(),
-                source,
-            })?;
-            generate_c_abi_rust_glue(&module).map_err(CliError::Ffi)?
+            if self_contained {
+                generate_standalone_c_abi_rust_adapter(&module).map_err(CliError::Ffi)?
+            } else {
+                generate_c_abi_rust_glue(&module).map_err(CliError::Ffi)?
+            }
         }
+        "rust-adapter" => generate_standalone_c_abi_rust_adapter(&module).map_err(CliError::Ffi)?,
         other => return Err(CliError::InvalidFfiLanguage(other.to_string())),
     };
 
@@ -1219,7 +1274,7 @@ fn increment(s: State) -> State
     let config = format!(
         r#"{{
   "name": "{name}",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "target": "{target}",
   "main": "src/main.ax"
 }}
@@ -1285,11 +1340,7 @@ fn open_database(path: &Path) -> Result<AstDatabase, CliError> {
 }
 
 fn check(file: &Path) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let module = parse_module(&source).map_err(|source| CliError::Parse {
-        path: file.to_owned(),
-        source,
-    })?;
+    let (module, _) = load_module_for_cli(file)?;
 
     let reports = diagnose_module(&module);
     let mut has_semantic_error = false;
@@ -1322,12 +1373,14 @@ fn check(file: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify(
     paths: &[PathBuf],
     format: OutputFormat,
     strict: bool,
     check_contract_strength: bool,
     fail_on_weak: bool,
+    max_mutants: Option<usize>,
     emit_cert: Option<&Path>,
     pin_solver_sha256: Option<&str>,
 ) -> Result<(), CliError> {
@@ -1366,7 +1419,29 @@ fn verify(
             path: file.to_owned(),
             source: io::Error::new(io::ErrorKind::InvalidData, err),
         })?;
-        let reports = diagnose_source_with_options(&source, run_falsification);
+        let reports = match load_module_with_imports(file) {
+            Ok((module, _)) => diagnose_module_with_config(&module, run_falsification, max_mutants),
+            Err(err) => {
+                let suggested_action = match &err {
+                    LoadError::Parse { error, .. } => format!(
+                        "Correct the Axiom syntax near line {}, column {} and run diagnostics again.",
+                        error.line, error.column
+                    ),
+                    LoadError::CircularImport { .. } => {
+                        "Break the circular `import` cycle between the reported files.".into()
+                    }
+                    LoadError::Io { .. } => {
+                        "Ensure every imported `.ax` file exists and is readable.".into()
+                    }
+                };
+                vec![DiagnosticReport {
+                    status: DiagnosticStatus::ParseError,
+                    diagnosis: err.to_string(),
+                    suggested_action,
+                    ..Default::default()
+                }]
+            }
+        };
 
         // Fail-Closed verification evaluation:
         // 1. Any ParseError, TypeError, EffectViolation, UnresolvedHole, ContractViolation, Unknown -> HARD FAIL.
@@ -1522,10 +1597,18 @@ fn verify(
                         }
                     }
                     if let Some(f) = &r.falsification {
+                        let trunc_note = if f.mutants_total_generated > f.mutants_tested {
+                            format!(
+                                " (truncated from {} generated mutant(s); pass --max-mutants to inspect more)",
+                                f.mutants_total_generated
+                            )
+                        } else {
+                            String::new()
+                        };
                         match f.status {
                             FalsificationStatus::WeakContract => {
                                 println!(
-                                    "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed)",
+                                    "    WEAK CONTRACT WARNING: {}/{} mutant(s) survived mutation testing ({} killed){trunc_note}",
                                     f.surviving_mutants.len(),
                                     f.mutants_tested,
                                     f.mutants_killed
@@ -1539,12 +1622,12 @@ fn verify(
                             }
                             FalsificationStatus::Strong => {
                                 println!(
-                                    "    [CONTRACT_STRONG] {}/{} mutant(s) killed",
+                                    "    [CONTRACT_STRONG] {}/{} mutant(s) killed{trunc_note}",
                                     f.mutants_killed, f.mutants_tested
                                 );
                             }
                             FalsificationStatus::Skipped => {
-                                println!("    [FALSIFICATION_SKIPPED] {}", f.summary);
+                                println!("    [FALSIFICATION_SKIPPED] {}{trunc_note}", f.summary);
                             }
                         }
                     }
@@ -1620,11 +1703,7 @@ fn verify(
 }
 
 fn export_smt2(file: &Path, output: Option<&Path>) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let module = parse_module(&source).map_err(|source| CliError::Parse {
-        path: file.to_owned(),
-        source,
-    })?;
+    let (module, _) = load_module_for_cli(file)?;
 
     let mut combined_smt =
         String::from("; Standard SMT-LIB2 export generated by Axiom Toolchain\n\n");
@@ -1673,11 +1752,7 @@ fn export_smt2(file: &Path, output: Option<&Path>) -> Result<(), CliError> {
 }
 
 fn extract(file: &Path, out_dir: Option<&Path>) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let module = parse_module(&source).map_err(|source| CliError::Parse {
-        path: file.to_owned(),
-        source,
-    })?;
+    let (module, _) = load_module_for_cli(file)?;
     let tasks = extract_holes(&module);
 
     if let Some(out_dir) = out_dir {
@@ -1714,15 +1789,32 @@ fn write_hole_tasks(out_dir: &Path, tasks: &[HoleTask]) -> Result<(), CliError> 
     Ok(())
 }
 
-fn verify_and_transpile_source(
-    file: &Path,
-    source: &str,
-    unsafe_unverified: bool,
-) -> Result<String, CliError> {
-    let module = parse_module(source).map_err(|source| CliError::Parse {
+fn load_module_for_cli(file: &Path) -> Result<(axiom_ast::Module, Vec<PathBuf>), CliError> {
+    load_module_with_imports(file).map_err(|source| CliError::Load {
         path: file.to_owned(),
         source,
-    })?;
+    })
+}
+
+fn verify_and_transpile_module(
+    file: &Path,
+    module: &axiom_ast::Module,
+    unsafe_unverified: bool,
+) -> Result<String, CliError> {
+    // Always enforce effect isolation and static type soundness (including duplicate
+    // declarations and ghost-call restrictions), even for uncontracted functions.
+    if let Err(err) = check_module_effects(module) {
+        return Err(CliError::EffectViolation(err.to_string()));
+    }
+
+    if extract_holes(module).is_empty() {
+        if let Err(err) = axiom_diagnostics::typecheck::check_module_types(module) {
+            return Err(CliError::TypeError(format!(
+                "in `{}`: {}",
+                err.function_name, err.message
+            )));
+        }
+    }
 
     let has_effective_contracts = |f: &axiom_ast::FunctionDecl| {
         let has_return_invariant = !module
@@ -1735,7 +1827,7 @@ fn verify_and_transpile_source(
     let has_contracted = module.functions.iter().any(has_effective_contracts);
 
     if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, has_contracted, false) {
-        let smt_results = axiom_smt::verify_module(&module);
+        let smt_results = axiom_smt::verify_module(module);
         for f in &module.functions {
             let f_has_contracts = has_effective_contracts(f);
             let smt_result = smt_results.get(&f.name);
@@ -1771,7 +1863,7 @@ fn verify_and_transpile_source(
         }
     }
 
-    let mut rust = transpile_to_rust(&module).map_err(|source| CliError::Transpile {
+    let mut rust = transpile_to_rust(module).map_err(|source| CliError::Transpile {
         path: file.to_owned(),
         source,
     })?;
@@ -1790,8 +1882,8 @@ fn verify_and_transpile_source(
 }
 
 fn emit_rust(file: &Path, output: Option<&Path>, unsafe_unverified: bool) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let rust = verify_and_transpile_source(file, &source, unsafe_unverified)?;
+    let (module, _) = load_module_for_cli(file)?;
+    let rust = verify_and_transpile_module(file, &module, unsafe_unverified)?;
 
     if let Some(output) = output {
         fs::write(output, rust).map_err(|source| CliError::WriteFile {
@@ -1810,8 +1902,8 @@ fn emit_rust(file: &Path, output: Option<&Path>, unsafe_unverified: bool) -> Res
 }
 
 fn compile_and_run(file: &Path, unsafe_unverified: bool) -> Result<(), CliError> {
-    let source = read_source(file)?;
-    let rust = verify_and_transpile_source(file, &source, unsafe_unverified)?;
+    let (module, _) = load_module_for_cli(file)?;
+    let rust = verify_and_transpile_module(file, &module, unsafe_unverified)?;
     let build_dir = TemporaryBuildDirectory::create()?;
     let rust_path = build_dir.path.join("main.rs");
     let executable_path = build_dir
@@ -2082,6 +2174,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             max_steps,
             db,
             strict,
+            apply,
             json,
         } => {
             let policy = if strict {
@@ -2108,6 +2201,29 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             };
             let outcome = axiom_agent_pool::solve_and_heal_with_config(&mut pool, &hole, &config)
                 .map_err(CliError::Pool)?;
+
+            if outcome.success && apply {
+                let sol = outcome.final_solution.as_deref().ok_or_else(|| {
+                    CliError::HoleVerificationRejected(
+                        "solver reported success without a final solution".into(),
+                    )
+                })?;
+                let original_source = read_source(&file)?;
+                let patched = axiom_agent_pool::patch_hole_in_source(&original_source, &hole, sol)
+                    .map_err(CliError::Pool)?;
+                write_file_atomic(&file, &patched)?;
+                if json {
+                    eprintln!(
+                        "Applied verified solution for `?{hole}` to `{}` (comments preserved).",
+                        file.display()
+                    );
+                } else {
+                    println!(
+                        "Applied verified solution for `?{hole}` to `{}` (comments preserved).",
+                        file.display()
+                    );
+                }
+            }
 
             if json {
                 let json_str =

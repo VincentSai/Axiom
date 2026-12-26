@@ -228,14 +228,14 @@ fn fmt_preserves_comments_on_real_files_is_idempotent_and_verifies_strict_strong
     let mixed_comments = temp.write(
         "mixed_comments.ax",
         r#"/* Header block comment:
-   documents clamp_non_neg invariants. */
+   documents floor_non_neg invariants. */
 // Leading line comment
 fn   clamp_non_neg( x:Int )->Int
     requires{x>=-1000,x<=1000}
-    ensures{result>=0,(x>=0)=>(result==x),(x<0)=>(result==0)}
+    ensures{result>=0,(x>=0)=>(result==x),(x<0)=>(result==1)}
 {
     /* inline block comment */
-    if x<0 { 0 } else { x } // trailing inline comment
+    if x<0 { 1 } else { x } // trailing inline comment
 }
 "#,
     );
@@ -404,7 +404,7 @@ fn lsp_formatting_preserves_comments_over_stdio_and_reports_v1_1_0() {
     let init_resp = lsp_recv(&mut stdout);
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "axiom-lsp");
-    assert_eq!(init_resp["result"]["serverInfo"]["version"], "1.1.0");
+    assert_eq!(init_resp["result"]["serverInfo"]["version"], "1.2.0");
 
     lsp_send(
         &mut stdin,
