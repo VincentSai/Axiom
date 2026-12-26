@@ -82,7 +82,13 @@ impl ModuleCapabilityMap {
                             if known_functions.contains(name) {
                                 direct_callees.insert(name.clone());
                             } else {
-                                has_unknown_callees = true;
+                                let is_builtin_ctor =
+                                    matches!(name.as_str(), "Some" | "Ok" | "Err")
+                                        && args.len() == 1
+                                        && !func.params.iter().any(|p| p.name == *name);
+                                if !is_builtin_ctor {
+                                    has_unknown_callees = true;
+                                }
                             }
                         } else if let Expr::FieldAccess { target, field } = callee.as_ref() {
                             let is_enum_ctor = matches!(
@@ -97,7 +103,19 @@ impl ModuleCapabilityMap {
                                             }
                                         )
                             );
-                            if !is_enum_ctor {
+                            let is_builtin_qualified_ctor = matches!(
+                                target.as_ref(),
+                                Expr::Ident(ref en)
+                                    if !func.params.iter().any(|p| p.name == *en)
+                                        && !known_enums.contains_key(en.as_str())
+                                        && ((en == "Option"
+                                            && field == "Some"
+                                            && args.len() == 1)
+                                            || (en == "Result"
+                                                && matches!(field.as_str(), "Ok" | "Err")
+                                                && args.len() == 1))
+                            );
+                            if !is_enum_ctor && !is_builtin_qualified_ctor {
                                 has_unknown_callees = true;
                             }
                         } else {
@@ -935,5 +953,135 @@ mod tests {
             cap_map.is_transitive_float_tainted("bare_float_let"),
             "bare `let x = 0.1; 1` must taint"
         );
+    }
+
+    #[test]
+    fn test_builtin_adt_constructors_are_pure_and_float_nested_generics_taint() {
+        let module = Module {
+            types: vec![crate::TypeDef::Record {
+                name: "RecordWithFloat".into(),
+                fields: vec![crate::FieldDef {
+                    name: "ratio".into(),
+                    ty: Type::Float,
+                }],
+                invariants: vec![],
+            }],
+            effects: vec![],
+            functions: vec![
+                FunctionDecl {
+                    name: "wrap_some".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "x".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::make_option(Type::Int),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::Ident("Some".into())),
+                        args: vec![Expr::Ident("x".into())],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "wrap_ok_err".into(),
+                    params: vec![
+                        crate::FunctionParam {
+                            name: "flag".into(),
+                            ty: Type::Bool,
+                        },
+                        crate::FunctionParam {
+                            name: "x".into(),
+                            ty: Type::Int,
+                        },
+                    ],
+                    return_type: Type::make_result(Type::Int, Type::Bool),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Match {
+                        target: Box::new(Expr::Ident("flag".into())),
+                        arms: vec![
+                            crate::MatchArm {
+                                pattern: Pattern::Literal(Literal::Bool(true)),
+                                body: Expr::Call {
+                                    callee: Box::new(Expr::Ident("Ok".into())),
+                                    args: vec![Expr::Ident("x".into())],
+                                },
+                            },
+                            crate::MatchArm {
+                                pattern: Pattern::Literal(Literal::Bool(false)),
+                                body: Expr::Call {
+                                    callee: Box::new(Expr::Ident("Err".into())),
+                                    args: vec![Expr::Literal(Literal::Bool(false))],
+                                },
+                            },
+                        ],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "wrap_qualified".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "x".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::make_result(Type::Int, Type::Int),
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::FieldAccess {
+                            target: Box::new(Expr::Ident("Result".into())),
+                            field: "Ok".into(),
+                        }),
+                        args: vec![Expr::Ident("x".into())],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "shadowed_some".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "Some".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::Ident("Some".into())),
+                        args: vec![Expr::Literal(Literal::Int(1))],
+                    },
+                    is_ghost: false,
+                },
+            ],
+        };
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        assert!(!cap_map.has_unknown_external_callees("wrap_some"));
+        assert!(cap_map.is_pure("wrap_some"));
+        assert!(!cap_map.has_unknown_external_callees("wrap_ok_err"));
+        assert!(cap_map.is_pure("wrap_ok_err"));
+        assert!(!cap_map.has_unknown_external_callees("wrap_qualified"));
+        assert!(cap_map.is_pure("wrap_qualified"));
+        assert!(cap_map.has_unknown_external_callees("shadowed_some"));
+
+        assert!(type_contains_float(
+            &Type::make_option(Type::Float),
+            &module,
+            &mut HashSet::new()
+        ));
+        assert!(type_contains_float(
+            &Type::make_result(Type::Int, Type::Float),
+            &module,
+            &mut HashSet::new()
+        ));
+        assert!(type_contains_float(
+            &Type::make_option(Type::Custom("RecordWithFloat".into())),
+            &module,
+            &mut HashSet::new()
+        ));
     }
 }

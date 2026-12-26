@@ -373,9 +373,8 @@ pub fn audit_certificate_with_policy(
                 }
 
                 for func in &merged_module.functions {
-                    let has_return_invariant = !merged_module
-                        .expand_record_invariants_for_var("result", &func.return_type)
-                        .is_empty();
+                    let has_return_invariant =
+                        merged_module.type_has_record_invariants(&func.return_type);
                     let is_uncontracted_ghost =
                         func.is_ghost && func.ensures.is_empty() && !has_return_invariant;
                     let expected_has_contracts =

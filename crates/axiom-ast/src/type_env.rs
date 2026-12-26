@@ -91,6 +91,25 @@ impl<'a> TypeEnv<'a> {
                     for (pat, field_def) in fields.iter().zip(variant.fields.iter()) {
                         self.bind_pattern_into(pat, Some(&field_def.ty));
                     }
+                } else if let Some(exp) = expected_ty {
+                    if let Some(inner) = exp.as_option_inner() {
+                        if variant_name == "Some"
+                            && fields.len() == 1
+                            && matches!(enum_name.as_deref(), None | Some("Option"))
+                        {
+                            self.bind_pattern_into(&fields[0], Some(&inner));
+                        }
+                    } else if let Some((ok_ty, err_ty)) = exp.as_result_parts() {
+                        if fields.len() == 1
+                            && matches!(enum_name.as_deref(), None | Some("Result"))
+                        {
+                            if variant_name == "Ok" {
+                                self.bind_pattern_into(&fields[0], Some(&ok_ty));
+                            } else if variant_name == "Err" {
+                                self.bind_pattern_into(&fields[0], Some(&err_ty));
+                            }
+                        }
+                    }
                 }
             }
             crate::Pattern::Wildcard | crate::Pattern::Literal(_) => {}
@@ -137,6 +156,33 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
+    fn has_user_enum(&self, enum_name: &str) -> bool {
+        self.module
+            .types
+            .iter()
+            .any(|ty_def| matches!(ty_def, TypeDef::Enum { name, .. } if name == enum_name))
+    }
+
+    fn has_user_enum_unit_variant(&self, variant_name: &str) -> bool {
+        self.module.types.iter().any(|ty_def| {
+            matches!(
+                ty_def,
+                TypeDef::Enum { variants, .. }
+                    if variants.iter().any(|v| v.name == variant_name && v.fields.is_empty())
+            )
+        })
+    }
+
+    fn has_user_enum_variant(&self, variant_name: &str) -> bool {
+        self.module.types.iter().any(|ty_def| {
+            matches!(
+                ty_def,
+                TypeDef::Enum { variants, .. }
+                    if variants.iter().any(|v| v.name == variant_name)
+            )
+        })
+    }
+
     /// 推导任意表达式的静态类型
     pub fn infer_type(&self, expr: &Expr) -> Option<Type> {
         match expr {
@@ -148,7 +194,15 @@ impl<'a> TypeEnv<'a> {
                 Literal::String(_) => Some(Type::String),
                 Literal::Unit => Some(Type::Unit),
             },
-            Expr::Ident(name) => self.lookup(name),
+            Expr::Ident(name) => {
+                if let Some(ty) = self.lookup(name) {
+                    Some(ty)
+                } else if name == "None" && !self.has_user_enum_unit_variant("None") {
+                    Some(Type::make_option(Type::Custom("_".into())))
+                } else {
+                    None
+                }
+            }
             Expr::Hole(_) => None,
             Expr::BinaryOp { left, op, right } => {
                 match op {
@@ -229,12 +283,36 @@ impl<'a> TypeEnv<'a> {
                     Some(Type::Unit)
                 }
             }
-            Expr::Call { callee, .. } => {
+            Expr::Call { callee, args } => {
                 match callee.as_ref() {
                     Expr::Ident(func_name) => {
                         for f in &self.module.functions {
                             if &f.name == func_name {
                                 return Some(f.return_type.clone());
+                            }
+                        }
+                        if args.len() == 1
+                            && self.lookup(func_name).is_none()
+                            && !self.has_user_enum_variant(func_name)
+                        {
+                            let arg_ty = self
+                                .infer_type(&args[0])
+                                .unwrap_or_else(|| Type::Custom("_".into()));
+                            match func_name.as_str() {
+                                "Some" => return Some(Type::make_option(arg_ty)),
+                                "Ok" => {
+                                    return Some(Type::make_result(
+                                        arg_ty,
+                                        Type::Custom("_".into()),
+                                    ))
+                                }
+                                "Err" => {
+                                    return Some(Type::make_result(
+                                        Type::Custom("_".into()),
+                                        arg_ty,
+                                    ))
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -263,6 +341,29 @@ impl<'a> TypeEnv<'a> {
                                         }
                                     }
                                 }
+                                if args.len() == 1 && !self.has_user_enum(name) {
+                                    let arg_ty = self
+                                        .infer_type(&args[0])
+                                        .unwrap_or_else(|| Type::Custom("_".into()));
+                                    match (name.as_str(), field.as_str()) {
+                                        ("Option", "Some") => {
+                                            return Some(Type::make_option(arg_ty))
+                                        }
+                                        ("Result", "Ok") => {
+                                            return Some(Type::make_result(
+                                                arg_ty,
+                                                Type::Custom("_".into()),
+                                            ))
+                                        }
+                                        ("Result", "Err") => {
+                                            return Some(Type::make_result(
+                                                Type::Custom("_".into()),
+                                                arg_ty,
+                                            ))
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                         }
                     }
@@ -271,6 +372,16 @@ impl<'a> TypeEnv<'a> {
                 None
             }
             Expr::FieldAccess { target, field } => {
+                if field == "None" {
+                    if let Expr::Ident(name) = target.as_ref() {
+                        if name == "Option"
+                            && self.lookup(name).is_none()
+                            && !self.has_user_enum(name)
+                        {
+                            return Some(Type::make_option(Type::Custom("_".into())));
+                        }
+                    }
+                }
                 let target_ty = self.infer_type(target);
                 if let Some(Type::Custom(ref record_name)) = target_ty {
                     for ty_def in &self.module.types {
@@ -309,6 +420,7 @@ impl<'a> TypeEnv<'a> {
             Expr::RecordUpdate { base, .. } => self.infer_type(base),
             Expr::Match { target, arms } => {
                 let target_ty = self.infer_type(target);
+                let mut merged: Option<Type> = None;
                 for arm in arms {
                     let mut child_env = self.clone();
                     child_env.push_scope();
@@ -321,10 +433,15 @@ impl<'a> TypeEnv<'a> {
                         }
                     }
                     if let Some(body_ty) = child_env.infer_type(&arm.body) {
-                        return Some(body_ty);
+                        merged = Some(match merged {
+                            None => body_ty,
+                            Some(prev) => {
+                                crate::unify_inferred_types(&prev, &body_ty).unwrap_or(prev)
+                            }
+                        });
                     }
                 }
-                None
+                merged
             }
             Expr::Raw(_) => None,
         }
@@ -384,7 +501,7 @@ impl<'a> TypeEnv<'a> {
                     (Type::Decimal, Expr::Literal(Literal::Float(_))) => Type::Decimal,
                     _ => act.clone(),
                 };
-                if effective_ty != param.ty {
+                if !crate::types_compatible_with_wildcards(&param.ty, &effective_ty) {
                     return Err(format!(
                         "type mismatch for parameter `{}` (#{}) of function `{}`: expected {:?}, found {:?}",
                         param.name,
@@ -621,6 +738,184 @@ mod tests {
                 left: Box::new(Expr::Ident("d".into())),
                 op: BinaryOperator::Modulo,
                 right: Box::new(Expr::Ident("n".into())),
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn infers_and_binds_builtin_option_and_result() {
+        let module = Module {
+            types: vec![],
+            functions: vec![FunctionDecl {
+                name: "take_opt".into(),
+                params: vec![FunctionParam {
+                    name: "x".into(),
+                    ty: Type::make_option(Type::Int),
+                }],
+                return_type: Type::Int,
+                effects: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: Expr::Literal(Literal::Int(0)),
+                is_ghost: false,
+            }],
+            effects: vec![],
+        };
+        let func = FunctionDecl {
+            name: "f".into(),
+            params: vec![
+                FunctionParam {
+                    name: "opt".into(),
+                    ty: Type::make_option(Type::Int),
+                },
+                FunctionParam {
+                    name: "res".into(),
+                    ty: Type::make_result(Type::Decimal, Type::Bool),
+                },
+                FunctionParam {
+                    name: "cond".into(),
+                    ty: Type::Bool,
+                },
+            ],
+            return_type: Type::make_option(Type::Int),
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Match {
+                target: Box::new(Expr::Ident("cond".into())),
+                arms: vec![
+                    MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(true)),
+                        body: Expr::Ident("None".into()),
+                    },
+                    MatchArm {
+                        pattern: Pattern::Literal(Literal::Bool(false)),
+                        body: Expr::Call {
+                            callee: Box::new(Expr::Ident("Some".into())),
+                            args: vec![Expr::Literal(Literal::Int(42))],
+                        },
+                    },
+                ],
+            },
+            is_ghost: false,
+        };
+        let env = TypeEnv::new(&module, Some(&func));
+
+        // Match merges None (Option<_>) and Some(42) (Option<Int>) -> Option<Int>
+        assert_eq!(
+            env.infer_type(&func.body),
+            Some(Type::make_option(Type::Int))
+        );
+        assert!(func.check_return_type_soundness(&module).is_ok());
+
+        // Qualified Option.None / Option.Some / Result.Ok / Result.Err
+        assert_eq!(
+            env.infer_type(&Expr::FieldAccess {
+                target: Box::new(Expr::Ident("Option".into())),
+                field: "None".into(),
+            }),
+            Some(Type::make_option(Type::Custom("_".into())))
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::FieldAccess {
+                    target: Box::new(Expr::Ident("Result".into())),
+                    field: "Ok".into(),
+                }),
+                args: vec![Expr::Literal(Literal::Decimal(1))],
+            }),
+            Some(Type::make_result(Type::Decimal, Type::Custom("_".into())))
+        );
+        assert_eq!(
+            env.infer_type(&Expr::Call {
+                callee: Box::new(Expr::Ident("Err".into())),
+                args: vec![Expr::Literal(Literal::Bool(true))],
+            }),
+            Some(Type::make_result(Type::Custom("_".into()), Type::Bool))
+        );
+
+        // Pattern binding for Option<Int> and Result<Decimal, Bool>
+        let opt_match = Expr::Match {
+            target: Box::new(Expr::Ident("opt".into())),
+            arms: vec![MatchArm {
+                pattern: Pattern::Variant {
+                    enum_name: None,
+                    variant_name: "Some".into(),
+                    fields: vec![Pattern::Ident("v".into())],
+                },
+                body: Expr::Ident("v".into()),
+            }],
+        };
+        assert_eq!(env.infer_type(&opt_match), Some(Type::Int));
+
+        let res_match_ok = Expr::Match {
+            target: Box::new(Expr::Ident("res".into())),
+            arms: vec![MatchArm {
+                pattern: Pattern::Variant {
+                    enum_name: Some("Result".into()),
+                    variant_name: "Ok".into(),
+                    fields: vec![Pattern::Ident("d".into())],
+                },
+                body: Expr::Ident("d".into()),
+            }],
+        };
+        assert_eq!(env.infer_type(&res_match_ok), Some(Type::Decimal));
+
+        let res_match_err = Expr::Match {
+            target: Box::new(Expr::Ident("res".into())),
+            arms: vec![MatchArm {
+                pattern: Pattern::Variant {
+                    enum_name: None,
+                    variant_name: "Err".into(),
+                    fields: vec![Pattern::Ident("e".into())],
+                },
+                body: Expr::Ident("e".into()),
+            }],
+        };
+        assert_eq!(env.infer_type(&res_match_err), Some(Type::Bool));
+
+        // Call type check allows Option<_> for Option<Int>, rejects Option<Bool>
+        assert!(env
+            .check_call_types("take_opt", &[Expr::Ident("None".into())])
+            .is_ok());
+        assert!(env
+            .check_call_types(
+                "take_opt",
+                &[Expr::Call {
+                    callee: Box::new(Expr::Ident("Some".into())),
+                    args: vec![Expr::Literal(Literal::Bool(true))],
+                }]
+            )
+            .is_err());
+
+        // User enum with Ok/Err/Some/None variants takes precedence over built-ins
+        let user_enum_mod = Module {
+            types: vec![TypeDef::Enum {
+                name: "CustomRes".into(),
+                variants: vec![
+                    VariantDef {
+                        name: "Ok".into(),
+                        fields: vec![FieldDef {
+                            name: "x".into(),
+                            ty: Type::Int,
+                        }],
+                    },
+                    VariantDef {
+                        name: "None".into(),
+                        fields: vec![],
+                    },
+                ],
+            }],
+            functions: vec![],
+            effects: vec![],
+        };
+        let uenv = TypeEnv::new(&user_enum_mod, None);
+        assert_eq!(uenv.infer_type(&Expr::Ident("None".into())), None);
+        assert_eq!(
+            uenv.infer_type(&Expr::Call {
+                callee: Box::new(Expr::Ident("Ok".into())),
+                args: vec![Expr::Literal(Literal::Int(1))],
             }),
             None
         );

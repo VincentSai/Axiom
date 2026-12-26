@@ -21,7 +21,261 @@ pub enum Type {
     Custom(String),
 }
 
+/// Parses a textual type name into its structured `Type` representation.
+pub fn parse_type_name(s: &str) -> Type {
+    let trimmed = s.trim();
+    match trimmed {
+        "Int" => Type::Int,
+        "Float" => Type::Float,
+        "Decimal" => Type::Decimal,
+        "Bool" => Type::Bool,
+        "String" => Type::String,
+        "()" | "Unit" => Type::Unit,
+        _ => Type::Custom(trimmed.to_string()),
+    }
+}
+
+/// Parses `Name<T1, T2, ...>` into `(Name, vec![T1, T2, ...])` with depth tracking
+/// over `<`/`>` and `(`/`)`. Returns `None` if there is no `<...>`, brackets are
+/// unbalanced, any type argument is empty, or trailing characters follow `>`.
+pub fn split_generic_args(s: &str) -> Option<(&str, Vec<Type>)> {
+    let trimmed = s.trim();
+    let open = trimmed.find('<')?;
+    let name = trimmed[..open].trim();
+    if name.is_empty()
+        || name.contains(['>', '(', ')', ',', '<'])
+        || name.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut arg_start = open + 1;
+    let mut args = Vec::new();
+    let mut closed_at = None;
+
+    for (offset, c) in trimmed[open..].char_indices() {
+        let pos = open + offset;
+        match c {
+            '<' => angle_depth += 1,
+            '>' => {
+                if angle_depth == 0 {
+                    return None;
+                }
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    if paren_depth != 0 {
+                        return None;
+                    }
+                    let arg = trimmed[arg_start..pos].trim();
+                    if arg.is_empty() {
+                        return None;
+                    }
+                    args.push(parse_type_name(arg));
+                    closed_at = Some(pos + c.len_utf8());
+                    break;
+                }
+            }
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            ',' if angle_depth == 1 && paren_depth == 0 => {
+                let arg = trimmed[arg_start..pos].trim();
+                if arg.is_empty() {
+                    return None;
+                }
+                args.push(parse_type_name(arg));
+                arg_start = pos + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    if closed_at != Some(trimmed.len()) || angle_depth != 0 || paren_depth != 0 {
+        return None;
+    }
+    Some((name, args))
+}
+
+fn type_to_sort_token(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Int => Some("Int".to_string()),
+        Type::Decimal => Some("Decimal".to_string()),
+        Type::Bool => Some("Bool".to_string()),
+        Type::Unit => Some("Unit".to_string()),
+        Type::Float | Type::String => None,
+        Type::Custom(s) => {
+            if let Some(t) = ty.as_option_inner() {
+                Some(format!("__ax_Opt__{}__end", type_to_sort_token(&t)?))
+            } else if let Some((ok, err)) = ty.as_result_parts() {
+                Some(format!(
+                    "__ax_Res__{}__sep__{}__end",
+                    type_to_sort_token(&ok)?,
+                    type_to_sort_token(&err)?
+                ))
+            } else if s.is_empty()
+                || s == "_"
+                || s.contains('<')
+                || s.contains('>')
+                || s.contains('.')
+                || s.chars().any(char::is_whitespace)
+            {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+    }
+}
+
+/// Checks compatibility between an expected type and an actual type, allowing
+/// `_` wildcards recursively inside `Option`, `Result`, and `List`, plus `Int -> Float`.
+pub fn types_compatible_with_wildcards(expected: &Type, actual: &Type) -> bool {
+    if expected == actual || expected.is_wildcard() || actual.is_wildcard() {
+        return true;
+    }
+    if matches!((expected, actual), (Type::Float, Type::Int)) {
+        return true;
+    }
+    if let (Some(e), Some(a)) = (expected.as_option_inner(), actual.as_option_inner()) {
+        return types_compatible_with_wildcards(&e, &a);
+    }
+    if let (Some((e1, e2)), Some((a1, a2))) = (expected.as_result_parts(), actual.as_result_parts())
+    {
+        return types_compatible_with_wildcards(&e1, &a1)
+            && types_compatible_with_wildcards(&e2, &a2);
+    }
+    if let (Some(e), Some(a)) = (expected.as_list_inner(), actual.as_list_inner()) {
+        return types_compatible_with_wildcards(&e, &a);
+    }
+    false
+}
+
+/// Unifies two inferred types by recursively merging `_` wildcards and widening
+/// `(Float, Int)` / `(Int, Float)` to `Float`. Returns `None` on mismatch.
+pub fn unify_inferred_types(t1: &Type, t2: &Type) -> Option<Type> {
+    if t1 == t2 {
+        return Some(t1.clone());
+    }
+    if t1.is_wildcard() {
+        return Some(t2.clone());
+    }
+    if t2.is_wildcard() {
+        return Some(t1.clone());
+    }
+    if matches!(
+        (t1, t2),
+        (Type::Float, Type::Int) | (Type::Int, Type::Float)
+    ) {
+        return Some(Type::Float);
+    }
+    if let (Some(a), Some(b)) = (t1.as_option_inner(), t2.as_option_inner()) {
+        return Some(Type::make_option(unify_inferred_types(&a, &b)?));
+    }
+    if let (Some((a1, a2)), Some((b1, b2))) = (t1.as_result_parts(), t2.as_result_parts()) {
+        return Some(Type::make_result(
+            unify_inferred_types(&a1, &b1)?,
+            unify_inferred_types(&a2, &b2)?,
+        ));
+    }
+    if let (Some(a), Some(b)) = (t1.as_list_inner(), t2.as_list_inner()) {
+        return Some(Type::Custom(format!(
+            "List<{}>",
+            unify_inferred_types(&a, &b)?.format_canonical()
+        )));
+    }
+    None
+}
+
 impl Type {
+    /// Returns the inner type `T` when `self` is `Option<T>`.
+    pub fn as_option_inner(&self) -> Option<Type> {
+        let Type::Custom(s) = self else {
+            return None;
+        };
+        let (name, mut args) = split_generic_args(s)?;
+        if name == "Option" && args.len() == 1 {
+            args.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(T, E)` when `self` is `Result<T, E>`.
+    pub fn as_result_parts(&self) -> Option<(Type, Type)> {
+        let Type::Custom(s) = self else {
+            return None;
+        };
+        let (name, mut args) = split_generic_args(s)?;
+        if name == "Result" && args.len() == 2 {
+            let err = args.pop()?;
+            let ok = args.pop()?;
+            Some((ok, err))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the inner type `T` when `self` is `List<T>`.
+    pub fn as_list_inner(&self) -> Option<Type> {
+        let Type::Custom(s) = self else {
+            return None;
+        };
+        let (name, mut args) = split_generic_args(s)?;
+        if name == "List" && args.len() == 1 {
+            args.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `self` is the inference wildcard type `_`.
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self, Type::Custom(s) if s == "_")
+    }
+
+    /// Formats `self` as its canonical Axiom type string.
+    pub fn format_canonical(&self) -> String {
+        match self {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Decimal => "Decimal".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            Type::Unit => "()".to_string(),
+            Type::Custom(name) => name.clone(),
+        }
+    }
+
+    /// Constructs `Option<inner>`.
+    pub fn make_option(inner: Type) -> Type {
+        Type::Custom(format!("Option<{}>", inner.format_canonical()))
+    }
+
+    /// Constructs `Result<ok, err>`.
+    pub fn make_result(ok: Type, err: Type) -> Type {
+        Type::Custom(format!(
+            "Result<{}, {}>",
+            ok.format_canonical(),
+            err.format_canonical()
+        ))
+    }
+
+    /// Returns an injective, collision-free SMT-LIB2 sort identifier for `Option<T>`
+    /// or `Result<T, E>` instantiations whose type arguments are SMT-representable.
+    pub fn smt_monomorphized_sort_name(&self) -> Option<String> {
+        if self.as_option_inner().is_some() || self.as_result_parts().is_some() {
+            type_to_sort_token(self)
+        } else {
+            None
+        }
+    }
+
     /// 检查类型自身或其泛型容器嵌套（如 List<Decimal>, Option<Decimal>, Result<Decimal, String>）中是否包含 Decimal
     pub fn contains_decimal(&self) -> bool {
         match self {
@@ -242,6 +496,55 @@ pub struct Module {
 }
 
 impl Module {
+    /// Cycle-safe recursive check returning `true` if `ty` is a `Record` with invariants,
+    /// contains a nested `Record` field with invariants, is an `Enum` with a variant payload
+    /// containing a `Record` with invariants, or is `Option<T>` / `Result<T, E>` whose inner
+    /// type(s) have record invariants.
+    pub fn type_has_record_invariants(&self, ty: &Type) -> bool {
+        let mut visiting = std::collections::HashSet::new();
+        self.type_has_record_invariants_inner(ty, &mut visiting)
+    }
+
+    fn type_has_record_invariants_inner(
+        &self,
+        ty: &Type,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> bool {
+        if let Some(inner) = ty.as_option_inner() {
+            return self.type_has_record_invariants_inner(&inner, visiting);
+        }
+        if let Some((ok, err)) = ty.as_result_parts() {
+            return self.type_has_record_invariants_inner(&ok, visiting)
+                || self.type_has_record_invariants_inner(&err, visiting);
+        }
+        let Type::Custom(type_name) = ty else {
+            return false;
+        };
+        if !visiting.insert(type_name.clone()) {
+            return false;
+        }
+        let found = self.types.iter().any(|def| match def {
+            TypeDef::Record {
+                name,
+                fields,
+                invariants,
+            } if name == type_name => {
+                !invariants.is_empty()
+                    || fields
+                        .iter()
+                        .any(|f| self.type_has_record_invariants_inner(&f.ty, visiting))
+            }
+            TypeDef::Enum { name, variants } if name == type_name => variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| self.type_has_record_invariants_inner(&f.ty, visiting))
+            }),
+            _ => false,
+        });
+        visiting.remove(type_name);
+        found
+    }
+
     /// Expands record invariants for an arbitrary target expression of type `ty`,
     /// returning `(record_name, expanded_expr)` pairs. Recursively expands nested
     /// record field invariants while guarding against cyclic record definitions.
@@ -719,7 +1022,7 @@ impl FunctionDecl {
                 (Type::Decimal, Expr::Literal(Literal::Float(_))) => Type::Decimal,
                 _ => inferred_ty,
             };
-            if effective_ty != self.return_type {
+            if !types_compatible_with_wildcards(&self.return_type, &effective_ty) {
                 return Err(format!(
                     "function `{}` declared return type `{:?}`, but body evaluates to `{:?}`",
                     self.name, self.return_type, effective_ty
@@ -732,7 +1035,7 @@ impl FunctionDecl {
 
 #[cfg(test)]
 mod tests {
-    use super::format_decimal_micros;
+    use super::*;
 
     #[test]
     fn format_decimal_micros_preserves_sign_and_handles_extremes() {
@@ -743,5 +1046,203 @@ mod tests {
         assert_eq!(format_decimal_micros(-1_250_000), "-1.250000d");
         assert_eq!(format_decimal_micros(i64::MIN), "-9223372036854.775808d");
         assert_eq!(format_decimal_micros(i64::MAX), "9223372036854.775807d");
+    }
+
+    #[test]
+    fn split_generic_args_and_parse_type_name() {
+        assert_eq!(parse_type_name(" Int "), Type::Int);
+        assert_eq!(parse_type_name("Float"), Type::Float);
+        assert_eq!(parse_type_name("Decimal"), Type::Decimal);
+        assert_eq!(parse_type_name("Bool"), Type::Bool);
+        assert_eq!(parse_type_name("String"), Type::String);
+        assert_eq!(parse_type_name("()"), Type::Unit);
+        assert_eq!(parse_type_name("Unit"), Type::Unit);
+        assert_eq!(parse_type_name("Account"), Type::Custom("Account".into()));
+
+        assert_eq!(
+            split_generic_args("Option<Int>"),
+            Some(("Option", vec![Type::Int]))
+        );
+        assert_eq!(
+            split_generic_args("Result<Int, Bool>"),
+            Some(("Result", vec![Type::Int, Type::Bool]))
+        );
+        assert_eq!(
+            split_generic_args("Result<Option<Decimal>, Unit>"),
+            Some(("Result", vec![Type::make_option(Type::Decimal), Type::Unit]))
+        );
+        assert_eq!(
+            split_generic_args("Option<(Int, Bool)>"),
+            Some(("Option", vec![Type::Custom("(Int, Bool)".into())]))
+        );
+        assert_eq!(split_generic_args("Int"), None);
+        assert_eq!(split_generic_args("Option<>"), None);
+        assert_eq!(split_generic_args("Result<Int, >"), None);
+        assert_eq!(split_generic_args("Result<, Int>"), None);
+        assert_eq!(split_generic_args("Option<Int"), None);
+        assert_eq!(split_generic_args("Option<Int>>"), None);
+        assert_eq!(split_generic_args("Option<Int> extra"), None);
+        assert_eq!(split_generic_args("Option<(Int, Bool>"), None);
+        assert_eq!(split_generic_args("<Int>"), None);
+
+        assert_eq!(
+            Type::make_option(Type::Int).as_option_inner(),
+            Some(Type::Int)
+        );
+        assert_eq!(
+            Type::make_result(Type::Int, Type::Bool).as_result_parts(),
+            Some((Type::Int, Type::Bool))
+        );
+        assert_eq!(
+            Type::Custom("List<Decimal>".into()).as_list_inner(),
+            Some(Type::Decimal)
+        );
+        assert_eq!(
+            Type::Custom("Option<Int, Bool>".into()).as_option_inner(),
+            None
+        );
+        assert_eq!(Type::Custom("Result<Int>".into()).as_result_parts(), None);
+        assert!(Type::Custom("_".into()).is_wildcard());
+        assert!(!Type::Int.is_wildcard());
+    }
+
+    #[test]
+    fn smt_monomorphized_sort_name_is_injective() {
+        assert_eq!(Type::Int.smt_monomorphized_sort_name(), None);
+        assert_eq!(
+            Type::Custom("Account".into()).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::Int).smt_monomorphized_sort_name(),
+            Some("__ax_Opt__Int__end".into())
+        );
+        assert_eq!(
+            Type::make_option(Type::Unit).smt_monomorphized_sort_name(),
+            Some("__ax_Opt__Unit__end".into())
+        );
+        assert_eq!(
+            Type::make_option(Type::Float).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::String).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::Custom("_".into())).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::Custom("Foo.Bar".into())).smt_monomorphized_sort_name(),
+            None
+        );
+
+        let left_nested = Type::make_result(Type::make_result(Type::Int, Type::Bool), Type::Int);
+        let right_nested = Type::make_result(Type::Int, Type::make_result(Type::Bool, Type::Int));
+        let s1 = left_nested.smt_monomorphized_sort_name().unwrap();
+        let s2 = right_nested.smt_monomorphized_sort_name().unwrap();
+        assert_ne!(s1, s2);
+        assert!(s1.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert!(s2.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
+    #[test]
+    fn wildcard_compatibility_and_unification() {
+        let opt_w = Type::make_option(Type::Custom("_".into()));
+        let opt_i = Type::make_option(Type::Int);
+        let opt_b = Type::make_option(Type::Bool);
+        assert!(types_compatible_with_wildcards(&opt_i, &opt_w));
+        assert!(types_compatible_with_wildcards(&opt_w, &opt_i));
+        assert!(!types_compatible_with_wildcards(&opt_i, &opt_b));
+        assert!(types_compatible_with_wildcards(&Type::Float, &Type::Int));
+        assert!(!types_compatible_with_wildcards(&Type::Int, &Type::Float));
+
+        let res_iw = Type::make_result(Type::Int, Type::Custom("_".into()));
+        let res_wb = Type::make_result(Type::Custom("_".into()), Type::Bool);
+        let res_ib = Type::make_result(Type::Int, Type::Bool);
+        let res_ii = Type::make_result(Type::Int, Type::Int);
+        assert!(types_compatible_with_wildcards(&res_ib, &res_iw));
+        assert!(types_compatible_with_wildcards(&res_ib, &res_wb));
+        assert!(!types_compatible_with_wildcards(&res_ib, &res_ii));
+
+        assert_eq!(unify_inferred_types(&opt_w, &opt_i), Some(opt_i.clone()));
+        assert_eq!(unify_inferred_types(&res_iw, &res_wb), Some(res_ib.clone()));
+        assert_eq!(unify_inferred_types(&opt_i, &opt_b), None);
+        assert_eq!(unify_inferred_types(&res_ib, &res_ii), None);
+        assert_eq!(
+            unify_inferred_types(&Type::Float, &Type::Int),
+            Some(Type::Float)
+        );
+        assert_eq!(
+            unify_inferred_types(&Type::Int, &Type::Float),
+            Some(Type::Float)
+        );
+        assert!(types_compatible_with_wildcards(
+            &Type::Custom("List<Int>".into()),
+            &Type::Custom("List<_>".into())
+        ));
+    }
+
+    #[test]
+    fn type_has_record_invariants_recursive_and_cycle_safe() {
+        let module = Module {
+            types: vec![
+                TypeDef::Record {
+                    name: "Positive".into(),
+                    fields: vec![FieldDef {
+                        name: "v".into(),
+                        ty: Type::Int,
+                    }],
+                    invariants: vec![Expr::BinaryOp {
+                        left: Box::new(Expr::Ident("v".into())),
+                        op: BinaryOperator::GreaterThan,
+                        right: Box::new(Expr::Literal(Literal::Int(0))),
+                    }],
+                },
+                TypeDef::Record {
+                    name: "Wrapper".into(),
+                    fields: vec![FieldDef {
+                        name: "inner".into(),
+                        ty: Type::Custom("Positive".into()),
+                    }],
+                    invariants: vec![],
+                },
+                TypeDef::Enum {
+                    name: "MaybePos".into(),
+                    variants: vec![VariantDef {
+                        name: "Has".into(),
+                        fields: vec![FieldDef {
+                            name: "p".into(),
+                            ty: Type::Custom("Positive".into()),
+                        }],
+                    }],
+                },
+                TypeDef::Record {
+                    name: "Cycle".into(),
+                    fields: vec![FieldDef {
+                        name: "next".into(),
+                        ty: Type::Custom("Cycle".into()),
+                    }],
+                    invariants: vec![],
+                },
+            ],
+            functions: vec![],
+            effects: vec![],
+        };
+
+        assert!(module.type_has_record_invariants(&Type::Custom("Positive".into())));
+        assert!(module.type_has_record_invariants(&Type::Custom("Wrapper".into())));
+        assert!(module.type_has_record_invariants(&Type::Custom("MaybePos".into())));
+        assert!(
+            module.type_has_record_invariants(&Type::make_option(Type::Custom("Positive".into())))
+        );
+        assert!(module.type_has_record_invariants(&Type::make_result(
+            Type::Int,
+            Type::Custom("Wrapper".into())
+        )));
+        assert!(!module.type_has_record_invariants(&Type::Custom("Cycle".into())));
+        assert!(!module.type_has_record_invariants(&Type::make_option(Type::Int)));
+        assert!(!module.type_has_record_invariants(&Type::Int));
     }
 }

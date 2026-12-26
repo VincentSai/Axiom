@@ -244,7 +244,7 @@ impl fmt::Display for ProofLevel {
 /// `let` with parallel shadowing groups and cycle guard), non-recursive Enum datatype
 /// SMT encoding, cross-language micros ABI, and solver requirements.
 pub const CURRENT_VERIFICATION_PROFILE: &str =
-    "axiom-smt-v12-sound-records-invariants-and-decimal-discipline";
+    "axiom-smt-v13-native-option-result-and-strict-generics";
 
 /// Current database schema version (Version 5 incorporates typed lexical IR & decimal scale guards).
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;
