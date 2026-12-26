@@ -489,8 +489,11 @@ fn expr_mentions_ident(expr: &Expr, target_name: &str) -> bool {
 }
 
 fn format_assert_message(msg: &str) -> String {
-    let escaped_braces = msg.replace('{', "{{").replace('}', "}}");
-    format!("{escaped_braces:?}")
+    if msg.contains('{') || msg.contains('}') {
+        format!("\"{{}}\", {msg:?}")
+    } else {
+        format!("{msg:?}")
+    }
 }
 
 fn expr_calls_ghost(expr: &Expr, module: &Module) -> bool {
@@ -581,7 +584,9 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
             expr_mentions_decimal(left) || expr_mentions_decimal(right)
         }
         Expr::UnaryOp { operand, .. } => expr_mentions_decimal(operand),
-        Expr::Call { args, .. } => args.iter().any(expr_mentions_decimal),
+        Expr::Call { callee, args } => {
+            expr_mentions_decimal(callee) || args.iter().any(expr_mentions_decimal)
+        }
         Expr::Block { statements, tail } => {
             statements.iter().any(expr_mentions_decimal)
                 || tail.as_ref().is_some_and(|t| expr_mentions_decimal(t))
@@ -595,6 +600,20 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
             expr_mentions_decimal(base) || updates.iter().any(|(_, v)| expr_mentions_decimal(v))
         }
         Expr::FieldAccess { target, .. } => expr_mentions_decimal(target),
+        Expr::ListLit(elems) => elems.iter().any(expr_mentions_decimal),
+        Expr::Index { target, index } => {
+            expr_mentions_decimal(target) || expr_mentions_decimal(index)
+        }
+        Expr::Forall {
+            start, end, body, ..
+        }
+        | Expr::Exists {
+            start, end, body, ..
+        } => {
+            expr_mentions_decimal(start)
+                || expr_mentions_decimal(end)
+                || expr_mentions_decimal(body)
+        }
         _ => false,
     }
 }
@@ -917,6 +936,43 @@ fn transpile_expr_with_prec(
                 }
             }
 
+            // Case 1b: Built-in list operations (`xs.len()`, `len(xs)`, `push(xs, v)`, `concat(xs, ys)`)
+            if let Expr::FieldAccess { target, field } = callee.as_ref() {
+                if field == "len" && args.is_empty() {
+                    let xs_str = transpile_expr(target, ctx)?;
+                    return Ok(format!("(({xs_str}).len() as i64)"));
+                }
+            }
+            if let Expr::Ident(func_name) = callee.as_ref() {
+                let is_user_fn = ctx.module.functions.iter().any(|f| &f.name == func_name);
+                let is_effect = ctx.module.effects.iter().any(|e| &e.name == func_name);
+                let is_enum = ctx.enum_names.contains(&func_name.as_str());
+                let is_local = ctx.type_env.lookup(func_name).is_some();
+                if !is_user_fn && !is_effect && !is_enum && !is_local {
+                    match (func_name.as_str(), args.as_slice()) {
+                        ("len", [xs]) => {
+                            let xs_str = transpile_expr(xs, ctx)?;
+                            return Ok(format!("(({xs_str}).len() as i64)"));
+                        }
+                        ("push", [xs, v]) => {
+                            let xs_str = transpile_expr(xs, ctx)?;
+                            let v_str = transpile_expr(v, ctx)?;
+                            return Ok(format!(
+                                "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.push({v_str}); __axiom_list }}"
+                            ));
+                        }
+                        ("concat", [xs, ys]) => {
+                            let xs_str = transpile_expr(xs, ctx)?;
+                            let ys_str = transpile_expr(ys, ctx)?;
+                            return Ok(format!(
+                                "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.extend(({ys_str}).clone()); __axiom_list }}"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             // Case 2: Standard call or internal function call with effect propagation
             if let Expr::Ident(func_name) = callee.as_ref() {
                 if let Err(err) = ctx.type_env.check_call_types(func_name, args) {
@@ -1032,16 +1088,61 @@ fn transpile_expr_with_prec(
             ))
         }
         Expr::Raw(s) => Ok(wrap_if_needed(s.clone(), PREC_TOP, min_prec)),
-        Expr::ListLit(_) => Err(TranspileError::UnsupportedExpression("list literal".into())),
-        Expr::Index { .. } => Err(TranspileError::UnsupportedExpression(
-            "list indexing".into(),
-        )),
-        Expr::Forall { .. } => Err(TranspileError::UnsupportedExpression(
-            "forall quantifier".into(),
-        )),
-        Expr::Exists { .. } => Err(TranspileError::UnsupportedExpression(
-            "exists quantifier".into(),
-        )),
+        Expr::ListLit(elems) => {
+            if elems.is_empty() {
+                Ok("Vec::new()".into())
+            } else {
+                let rendered = elems
+                    .iter()
+                    .map(|e| transpile_expr(e, ctx))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", ");
+                Ok(format!("vec![{rendered}]"))
+            }
+        }
+        Expr::Index { target, index } => {
+            let target_str = transpile_expr(target, ctx)?;
+            let index_str = transpile_expr(index, ctx)?;
+            let is_copy = ctx
+                .type_env
+                .infer_type(target)
+                .and_then(|t| t.as_list_inner())
+                .is_some_and(|elem_ty| is_copy_type(&elem_ty, ctx.module, &mut HashSet::new()));
+            let suffix = if is_copy { "" } else { ".clone()" };
+            Ok(format!("({target_str})[({index_str}) as usize]{suffix}"))
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let start_str = transpile_expr(start, ctx)?;
+            let end_str = transpile_expr(end, ctx)?;
+            let mut child_ctx = ctx.clone();
+            child_ctx.type_env.push_scope();
+            child_ctx.type_env.insert(var.clone(), Type::Int);
+            let body_str = transpile_expr(body, &child_ctx)?;
+            Ok(format!(
+                "(({start_str})..({end_str})).all(|{var}| {body_str})"
+            ))
+        }
+        Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let start_str = transpile_expr(start, ctx)?;
+            let end_str = transpile_expr(end, ctx)?;
+            let mut child_ctx = ctx.clone();
+            child_ctx.type_env.push_scope();
+            child_ctx.type_env.insert(var.clone(), Type::Int);
+            let body_str = transpile_expr(body, &child_ctx)?;
+            Ok(format!(
+                "(({start_str})..({end_str})).any(|{var}| {body_str})"
+            ))
+        }
     }
 }
 

@@ -60,7 +60,8 @@
 | `Overflow` | 64 位有符号整数（`i64`）运算结果或中间值超出 `[-9223372036854775808, 9223372036854775807]`。 | 1. 改写表达式避免中间溢出（如用 `a <= max - b` 而非 `a + b <= max`）；<br>2. 对函数体增加饱和/边界夹取分支；<br>3. 若确为调用方输入域过宽，仅在架构师批准后收紧 `requires`。 |
 | `DecimalScale` | 定点数 `Decimal`（`i64` micros，缩放因子 `1_000_000`）乘除或转换导致精度缩放溢出/失配。 | 1. 检查是否把 `Decimal` 与 `Float` 混用或写了未缩放的大数运算；<br>2. 避免连续放大乘法（如 `(a * b) / c` 中先确保中间值不溢出）；<br>3. 确保字面量与上下文类型一致（`Decimal` 字段/返回值）。 |
 | `EnsuresClause(usize)` | 第 `i` 条（0-based 索引）`ensures` 后置条件被反例破坏。 | 1. 按索引 `i` 精确锁定目标 `ensures` 子句；<br>2. 将 `counter_example` 代入函数体逐步演算；<br>3. 在触发路径注入 `if`/`match` 守卫或修正算术公式；<br>4. 若与参数域确实冲突，汇报架构师确认规范。 |
-| `TypeInvariant(String)` | 返回的 Record 值（类型名为 `String` 参数，如 `Account`）破坏了其声明的 `invariant { ... }`。 | 1. 打开目标 `type <TypeName> = { ... } invariant { ... }` 查看所有约束（字段可裸写或 `self.field`）；<br>2. 将 `counter_example` 代入返回 Record 构造/更新表达式；<br>3. 在构造或更新 Record 前夹取/守卫字段值（如 `balance >= 0.0`），确保所有返回分支都保持不变式。 |
+| `TypeInvariant(String)` | 返回的 Record 值（类型名为 `String` 参数，如 `Account`）破坏了其声明的 `invariant { ... }`（含 `List<Record>` 元素不变式）。 | 1. 打开目标 `type <TypeName> = { ... } invariant { ... }` 查看所有约束（字段可裸写或 `self.field`）；<br>2. 将 `counter_example` 代入返回 Record 构造/更新表达式或列表元素构造；<br>3. 在构造或更新 Record 前夹取/守卫字段值（如 `balance >= 0.0d`），确保所有返回分支与列表元素都保持不变式。 |
+| `IndexOutOfBounds` | 列表索引 `xs[i]` 存在 `i < 0` 或 `i >= len(xs)` 的越界路径（含空列表索引）。 | 1. 将 `counter_example` 中的索引 `i` 与列表长度 `len(xs)` 对照核查；<br>2. 在索引访问前注入显式边界守卫：`if i >= 0 && i < len(xs) { xs[i] } else { <safe_default> }`；<br>3. 若函数契约本身要求调用方保证有效索引，仅在架构师批准后于 `requires` 中补充 `i >= 0, i < len(xs)`（严禁放宽 `ensures`）。 |
 
 ---
 

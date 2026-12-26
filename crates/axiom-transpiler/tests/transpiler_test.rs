@@ -442,6 +442,8 @@ fn transpiled_rust_preserves_precedence_uses_shorthand_and_compiles_warning_free
             "--edition=2021",
             "-D",
             "warnings",
+            "-D",
+            "non-fmt-panics",
             "-C",
             "debug-assertions=yes",
             "--crate-type=lib",
@@ -493,12 +495,12 @@ fn transpiles_requires_and_ensures_with_braces_and_quotes_in_debug_assert() {
     let rust = transpile_source_to_rust(source).expect("match in contracts should transpile");
 
     assert!(
-        rust.contains("requires clause failed: match role {{"),
-        "expected escaped braces in requires debug_assert message, got:\n{rust}"
+        rust.contains("\"{}\", \"requires clause failed: match role {"),
+        "expected literal format string arg in requires debug_assert message, got:\n{rust}"
     );
     assert!(
-        rust.contains("ensures clause failed: match role {{"),
-        "expected escaped braces in ensures debug_assert message, got:\n{rust}"
+        rust.contains("\"{}\", \"ensures clause failed: match role {"),
+        "expected literal format string arg in ensures debug_assert message, got:\n{rust}"
     );
 
     let temp_dir = std::env::temp_dir().join(format!(
@@ -516,6 +518,8 @@ fn transpiles_requires_and_ensures_with_braces_and_quotes_in_debug_assert() {
             "--edition=2021",
             "-D",
             "warnings",
+            "-D",
+            "non-fmt-panics",
             "-C",
             "debug-assertions=yes",
             "--crate-type=lib",
@@ -651,6 +655,8 @@ pub fn check_copy_semantics(p: Pair, m: MaybeColor) -> i64 {
             "--edition=2021",
             "-D",
             "warnings",
+            "-D",
+            "non-fmt-panics",
             "-C",
             "debug-assertions=yes",
             "--crate-type=lib",
