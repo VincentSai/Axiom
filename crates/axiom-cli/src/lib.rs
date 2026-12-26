@@ -1086,7 +1086,8 @@ fn fmt_sources(paths: &[PathBuf], check: bool, canonical_ast: bool) -> Result<()
             let body = export_module_to_source(&parsed.module);
             let mut canonical = String::new();
             for imp in &parsed.imports {
-                canonical.push_str(&format!("import \"{imp}\";\n"));
+                canonical.push_str(&imp.format_source());
+                canonical.push('\n');
             }
             if !parsed.imports.is_empty() && !body.is_empty() {
                 canonical.push('\n');

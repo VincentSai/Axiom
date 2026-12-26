@@ -1,0 +1,57 @@
+import "common.ax" as Shared;
+import "v1.ax" as V1;
+import "v2.ax" as V2;
+
+fn combined_score(p1: V1.Point, p2: V2.Point, b: Shared.Basis) -> Int
+    requires {
+        p1.x <= 1000,
+        p1.y <= 1000,
+        p2.x <= 1000,
+        p2.y <= 1000,
+        p2.z <= 1000,
+        b.scale <= 10,
+    }
+    ensures {
+        result >= V1.metric(p1) + V2.metric(p2),
+    }
+{
+    V1.compute(p1, b) + V2.compute(p2, b)
+}
+
+fn status_total(s1: V1.Status, s2: V2.Status) -> Int
+    ensures {
+        result >= 0,
+    }
+{
+    let a = match s1 {
+        V1.Status.Ok => 0,
+        V1.Status.Err(code) => if code < 0 {
+            1
+        } else if code > 1000 {
+            1000
+        } else {
+            code
+        },
+    };
+    let b = match s2 {
+        V2.Status.Ready => 0,
+        V2.Err(code) => if code < 0 {
+            2
+        } else if code >= 1000 {
+            1000
+        } else {
+            code + 1
+        },
+    };
+    a + b
+}
+
+fn demo_point_and_effects(code: Int) -> Int
+    with [V1.Logger, V2.Logger]
+{
+    let p1 = V1.Point { x: 1, y: 2 };
+    let p2 = V2.Point { x: 1, y: 2, z: 3 };
+    let a = V1.Logger.emit(p1.x + code);
+    let b = V2.Logger.emit(p2.z + code);
+    a + b
+}

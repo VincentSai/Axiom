@@ -119,6 +119,61 @@ fn validate_unique_params(
     Ok(())
 }
 
+fn check_no_unresolved_qualified_type(
+    ty: &Type,
+    owner_name: &str,
+    context: &str,
+) -> Result<(), TypeError> {
+    if let Type::Custom(raw) = ty {
+        check_no_unresolved_qualified_type_str(raw, owner_name, context)?;
+    }
+    Ok(())
+}
+
+fn check_no_unresolved_qualified_type_str(
+    raw: &str,
+    owner_name: &str,
+    context: &str,
+) -> Result<(), TypeError> {
+    let trimmed = raw.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.find('<'), trimmed.rfind('>')) {
+        let base = trimmed[..lt].trim();
+        if base.contains('.') {
+            return Err(TypeError {
+                function_name: owner_name.to_string(),
+                message: format!("unresolved qualified type `{base}` in {context}"),
+            });
+        }
+        let inner = &trimmed[lt + 1..gt];
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    check_no_unresolved_qualified_type_str(
+                        &inner[start..idx],
+                        owner_name,
+                        context,
+                    )?;
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        check_no_unresolved_qualified_type_str(&inner[start..], owner_name, context)?;
+        return Ok(());
+    }
+    if trimmed.contains('.') {
+        return Err(TypeError {
+            function_name: owner_name.to_string(),
+            message: format!("unresolved qualified type `{trimmed}` in {context}"),
+        });
+    }
+    Ok(())
+}
+
 fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
     let mut type_names = HashSet::new();
     for ty_def in &module.types {
@@ -138,6 +193,11 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                             message: format!("duplicate field `{}` in record `{name}`", field.name),
                         });
                     }
+                    check_no_unresolved_qualified_type(
+                        &field.ty,
+                        name,
+                        &format!("record `{name}` field `{}`", field.name),
+                    )?;
                 }
             }
             TypeDef::Enum { name, variants } => {
@@ -157,6 +217,13 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                                 variant.name
                             ),
                         });
+                    }
+                    for field in &variant.fields {
+                        check_no_unresolved_qualified_type(
+                            &field.ty,
+                            name,
+                            &format!("enum `{name}.{}` field `{}`", variant.name, field.name),
+                        )?;
                     }
                 }
             }
@@ -184,6 +251,21 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
                 &eff.name,
                 &format!("effect operation `{}.{}`", eff.name, op.name),
             )?;
+            for param in &op.params {
+                check_no_unresolved_qualified_type(
+                    &param.ty,
+                    &eff.name,
+                    &format!(
+                        "effect operation `{}.{}` parameter `{}`",
+                        eff.name, op.name, param.name
+                    ),
+                )?;
+            }
+            check_no_unresolved_qualified_type(
+                &op.return_type,
+                &eff.name,
+                &format!("effect operation `{}.{}` return type", eff.name, op.name),
+            )?;
         }
     }
 
@@ -199,6 +281,18 @@ fn validate_module_declarations(module: &Module) -> Result<(), TypeError> {
             &func.params,
             &func.name,
             &format!("function `{}`", func.name),
+        )?;
+        for param in &func.params {
+            check_no_unresolved_qualified_type(
+                &param.ty,
+                &func.name,
+                &format!("function `{}` parameter `{}`", func.name, param.name),
+            )?;
+        }
+        check_no_unresolved_qualified_type(
+            &func.return_type,
+            &func.name,
+            &format!("function `{}` return type", func.name),
         )?;
     }
 
@@ -952,38 +1046,6 @@ fn bind_pattern_types(
             variant_name,
             fields,
         } => {
-            if variant_name == "Some" {
-                if let Some(inner_ty) = extract_first_type_arg(target_ty) {
-                    if let Some(first_field) = fields.first() {
-                        return bind_pattern_types(first_field, &inner_ty, env, ctx);
-                    }
-                }
-                for pat in fields {
-                    if let Pattern::Ident(pname) = pat {
-                        env.insert(pname.clone(), Type::Int);
-                    }
-                }
-                return Ok(());
-            }
-            if variant_name == "None" {
-                return Ok(());
-            }
-            if variant_name == "Ok" {
-                if let Some(inner_ty) = extract_first_type_arg(target_ty) {
-                    if let Some(first_field) = fields.first() {
-                        return bind_pattern_types(first_field, &inner_ty, env, ctx);
-                    }
-                }
-                return Ok(());
-            }
-            if variant_name == "Err" {
-                if let Some(inner_ty) = extract_second_type_arg(target_ty) {
-                    if let Some(first_field) = fields.first() {
-                        return bind_pattern_types(first_field, &inner_ty, env, ctx);
-                    }
-                }
-                return Ok(());
-            }
             let enum_key = enum_name
                 .as_ref()
                 .unwrap_or(if let Type::Custom(n) = target_ty {
@@ -991,6 +1053,44 @@ fn bind_pattern_types(
                 } else {
                     variant_name
                 });
+            let is_user_enum_variant = ctx
+                .enums
+                .get(enum_key)
+                .is_some_and(|variants| variants.contains_key(variant_name));
+            if !is_user_enum_variant {
+                if variant_name == "Some" {
+                    if let Some(inner_ty) = extract_first_type_arg(target_ty) {
+                        if let Some(first_field) = fields.first() {
+                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
+                        }
+                    }
+                    for pat in fields {
+                        if let Pattern::Ident(pname) = pat {
+                            env.insert(pname.clone(), Type::Int);
+                        }
+                    }
+                    return Ok(());
+                }
+                if variant_name == "None" {
+                    return Ok(());
+                }
+                if variant_name == "Ok" {
+                    if let Some(inner_ty) = extract_first_type_arg(target_ty) {
+                        if let Some(first_field) = fields.first() {
+                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
+                        }
+                    }
+                    return Ok(());
+                }
+                if variant_name == "Err" {
+                    if let Some(inner_ty) = extract_second_type_arg(target_ty) {
+                        if let Some(first_field) = fields.first() {
+                            return bind_pattern_types(first_field, &inner_ty, env, ctx);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             if let Some(variants) = ctx.enums.get(enum_key) {
                 if let Some(field_tys) = variants.get(variant_name) {
                     if fields.len() != field_tys.len() {

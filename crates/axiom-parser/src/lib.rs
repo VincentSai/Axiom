@@ -1,6 +1,6 @@
 //! Pure parsing entry points for Axiom source code.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -10,9 +10,24 @@ use axiom_ast::{
     MatchArm, Module, Pattern, Type, TypeDef, UnaryOperator, VariantDef,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub alias: Option<String>,
+}
+
+impl ImportDecl {
+    pub fn format_source(&self) -> String {
+        match &self.alias {
+            Some(alias) => format!("import \"{}\" as {alias};", self.path),
+            None => format!("import \"{}\";", self.path),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedFile {
-    pub imports: Vec<String>,
+    pub imports: Vec<ImportDecl>,
     pub module: Module,
 }
 
@@ -86,12 +101,21 @@ pub fn parse_file_with_imports(source: &str) -> Result<ParsedFile, ParseError> {
     parser.skip_whitespace();
     parser.check_unterminated_comment()?;
     let mut imports = Vec::new();
+    let mut seen_aliases = HashSet::new();
     let mut types = Vec::new();
     let mut functions = Vec::new();
     let mut effects = Vec::new();
     while !parser.is_at_end() {
         let step_res = if parser.starts_word("import") {
-            parser.parse_import().map(|v| imports.push(v))
+            parser.parse_import().and_then(|v| {
+                if let Some(ref alias) = v.alias {
+                    if !seen_aliases.insert(alias.clone()) {
+                        return Err(parser.error(format!("duplicate import alias `{alias}`")));
+                    }
+                }
+                imports.push(v);
+                Ok(())
+            })
         } else if parser.starts_word("type") {
             parser.parse_type_definition().map(|v| types.push(v))
         } else if parser.starts_word("effect") {
@@ -136,25 +160,7 @@ pub fn load_module_with_imports(entry_path: &Path) -> Result<(Module, Vec<PathBu
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    let mut visited = HashSet::new();
-    let mut in_progress = Vec::new();
-    let mut loaded_paths = Vec::new();
-    let mut merged = Module {
-        types: Vec::new(),
-        functions: Vec::new(),
-        effects: Vec::new(),
-    };
-
-    load_module_recursive(
-        &canonical_entry,
-        &root_dir,
-        &mut visited,
-        &mut in_progress,
-        &mut loaded_paths,
-        &mut merged,
-    )?;
-
-    Ok((merged, loaded_paths))
+    load_module_graph(&canonical_entry, &root_dir, None)
 }
 
 pub fn load_module_with_imports_from_source(
@@ -185,31 +191,291 @@ pub fn load_module_with_imports_from_source(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    let mut visited = HashSet::new();
-    let mut in_progress = Vec::new();
-    let mut loaded_paths = Vec::new();
+    load_module_graph(&canonical_entry, &root_dir, Some(entry_source))
+}
+
+struct LoadedNode {
+    parsed: ParsedFile,
+    edges: Vec<(Option<String>, PathBuf)>,
+    is_unqualified: bool,
+}
+
+#[derive(Default)]
+struct OwnSymbols {
+    records: HashSet<String>,
+    enums: HashMap<String, Vec<String>>,
+    effects: HashSet<String>,
+    functions: HashSet<String>,
+}
+
+impl OwnSymbols {
+    fn from_module(module: &Module) -> Self {
+        let mut own = Self::default();
+        for ty in &module.types {
+            match ty {
+                TypeDef::Record { name, .. } => {
+                    own.records.insert(name.clone());
+                }
+                TypeDef::Enum { name, variants } => {
+                    own.enums.insert(
+                        name.clone(),
+                        variants.iter().map(|v| v.name.clone()).collect(),
+                    );
+                }
+            }
+        }
+        for eff in &module.effects {
+            own.effects.insert(eff.name.clone());
+        }
+        for func in &module.functions {
+            own.functions.insert(func.name.clone());
+        }
+        own
+    }
+
+    fn has_type(&self, name: &str) -> bool {
+        self.records.contains(name) || self.enums.contains_key(name)
+    }
+
+    fn all_declared_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        names.extend(self.records.iter().cloned());
+        names.extend(self.enums.keys().cloned());
+        names.extend(self.effects.iter().cloned());
+        names.extend(self.functions.iter().cloned());
+        names
+    }
+
+    fn unique_variant(&self, variant: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for (enum_name, variants) in &self.enums {
+            if variants.iter().any(|v| v == variant) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(enum_name.as_str());
+            }
+        }
+        found
+    }
+}
+
+#[derive(Default, Clone)]
+struct ExportedSymbols {
+    records: HashMap<String, String>,
+    enums: HashMap<String, String>,
+    variants_to_enum: HashMap<String, Option<String>>,
+    effects: HashMap<String, String>,
+    functions: HashMap<String, String>,
+}
+
+impl ExportedSymbols {
+    fn lookup_type(&self, bare: &str) -> Option<&str> {
+        self.records
+            .get(bare)
+            .or_else(|| self.enums.get(bare))
+            .map(String::as_str)
+    }
+
+    fn record_variant(&mut self, variant: String, canonical_enum: String) {
+        match self.variants_to_enum.get(&variant) {
+            None => {
+                self.variants_to_enum.insert(variant, Some(canonical_enum));
+            }
+            Some(Some(existing)) if existing == &canonical_enum => {}
+            Some(_) => {
+                self.variants_to_enum.insert(variant, None);
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &ExportedSymbols) {
+        for (k, v) in &other.records {
+            self.records.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.enums {
+            self.enums.insert(k.clone(), v.clone());
+        }
+        for (variant, target) in &other.variants_to_enum {
+            match target {
+                Some(canon_enum) => self.record_variant(variant.clone(), canon_enum.clone()),
+                None => {
+                    self.variants_to_enum.insert(variant.clone(), None);
+                }
+            }
+        }
+        for (k, v) in &other.effects {
+            self.effects.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.functions {
+            self.functions.insert(k.clone(), v.clone());
+        }
+    }
+
+    fn unique_variant_enum(&self, variant: &str) -> Option<String> {
+        self.variants_to_enum.get(variant).and_then(Clone::clone)
+    }
+}
+
+fn load_module_graph(
+    canonical_entry: &Path,
+    root_dir: &Path,
+    entry_source_override: Option<&str>,
+) -> Result<(Module, Vec<PathBuf>), LoadError> {
+    // Pass 1: Discover and parse all reachable files in topological post-order.
+    let mut nodes: HashMap<PathBuf, LoadedNode> = HashMap::new();
+    let mut in_progress: Vec<PathBuf> = Vec::new();
+    let mut loaded_paths: Vec<PathBuf> = Vec::new();
+
+    discover_module_recursive(
+        canonical_entry,
+        root_dir,
+        true,
+        entry_source_override,
+        &mut nodes,
+        &mut in_progress,
+        &mut loaded_paths,
+    )?;
+
+    // Pass 2: Assign deterministic canonical prefixes and lower ASTs.
+    let own_symbols: HashMap<PathBuf, OwnSymbols> = nodes
+        .iter()
+        .map(|(path, node)| (path.clone(), OwnSymbols::from_module(&node.parsed.module)))
+        .collect();
+
+    let mut all_unqualified_names: HashSet<String> = HashSet::new();
+    for (path, node) in &nodes {
+        if node.is_unqualified {
+            for name in own_symbols[path].all_declared_names() {
+                all_unqualified_names.insert(name);
+            }
+        }
+    }
+
+    let mut prefixes: HashMap<PathBuf, String> = HashMap::new();
+    let mut aliased_only: Vec<(String, PathBuf)> = Vec::new();
+    for (path, node) in &nodes {
+        if node.is_unqualified {
+            prefixes.insert(path.clone(), String::new());
+        } else {
+            aliased_only.push((normalized_relative_path(path, root_dir), path.clone()));
+        }
+    }
+    aliased_only.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut used_prefixes: HashSet<String> = HashSet::new();
+    let mut used_canonical_names: HashSet<String> = all_unqualified_names.clone();
+    for (rel_str, path) in aliased_only {
+        let own_names = own_symbols[&path].all_declared_names();
+        let stem = sanitize_prefix_stem(&rel_str);
+        let mut candidate = format!("{stem}__");
+        let mut suffix = 2usize;
+        while used_prefixes.contains(&candidate)
+            || all_unqualified_names.contains(&candidate)
+            || own_names
+                .iter()
+                .any(|n| used_canonical_names.contains(&format!("{candidate}{n}")))
+        {
+            candidate = format!("{stem}_{suffix}__");
+            suffix += 1;
+        }
+        used_prefixes.insert(candidate.clone());
+        for n in own_names {
+            used_canonical_names.insert(format!("{candidate}{n}"));
+        }
+        prefixes.insert(path, candidate);
+    }
+
+    // Build exported symbol tables in topological post-order (dependencies before dependents).
+    let mut exported: HashMap<PathBuf, ExportedSymbols> = HashMap::new();
+    for path in &loaded_paths {
+        let node = &nodes[path];
+        let own = &own_symbols[path];
+        let own_prefix = &prefixes[path];
+        let mut exp = ExportedSymbols::default();
+        for (alias, dep_path) in &node.edges {
+            if alias.is_none() {
+                if let Some(dep_exp) = exported.get(dep_path) {
+                    exp.merge_from(dep_exp);
+                }
+            }
+        }
+        for rec in &own.records {
+            exp.records
+                .insert(rec.clone(), format!("{own_prefix}{rec}"));
+        }
+        for (enum_name, variants) in &own.enums {
+            let canon_enum = format!("{own_prefix}{enum_name}");
+            exp.enums.insert(enum_name.clone(), canon_enum.clone());
+            for variant in variants {
+                exp.record_variant(variant.clone(), canon_enum.clone());
+            }
+        }
+        for eff in &own.effects {
+            exp.effects
+                .insert(eff.clone(), format!("{own_prefix}{eff}"));
+        }
+        for func in &own.functions {
+            exp.functions
+                .insert(func.clone(), format!("{own_prefix}{func}"));
+        }
+        exported.insert(path.clone(), exp);
+    }
+
     let mut merged = Module {
         types: Vec::new(),
         functions: Vec::new(),
         effects: Vec::new(),
     };
 
-    let parsed = parse_file_with_imports(entry_source).map_err(|error| LoadError::Parse {
-        path: canonical_entry.clone(),
-        error,
-    })?;
-
-    load_parsed_module_recursive(
-        &canonical_entry,
-        parsed,
-        &root_dir,
-        &mut visited,
-        &mut in_progress,
-        &mut loaded_paths,
-        &mut merged,
-    )?;
+    for path in &loaded_paths {
+        let node = &nodes[path];
+        let own = &own_symbols[path];
+        let own_prefix = &prefixes[path];
+        let mut aliases: HashMap<String, &ExportedSymbols> = HashMap::new();
+        for (alias, dep_path) in &node.edges {
+            if let Some(alias_name) = alias {
+                if let Some(dep_exp) = exported.get(dep_path) {
+                    aliases.insert(alias_name.clone(), dep_exp);
+                }
+            }
+        }
+        let rewritten = rewrite_module(&node.parsed.module, own_prefix, own, &aliases);
+        merged.types.extend(rewritten.types);
+        merged.effects.extend(rewritten.effects);
+        merged.functions.extend(rewritten.functions);
+    }
 
     Ok((merged, loaded_paths))
+}
+
+fn normalized_relative_path(path: &Path, root_dir: &Path) -> String {
+    let rel = path.strip_prefix(root_dir).unwrap_or(path);
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sanitize_prefix_stem(rel_str: &str) -> String {
+    let without_ext = rel_str.strip_suffix(".ax").unwrap_or(rel_str);
+    let mut out = String::with_capacity(without_ext.len() + 2);
+    for ch in without_ext.chars() {
+        if ch == '/' {
+            out.push_str("__");
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+        out.insert_str(0, "m_");
+    }
+    out
 }
 
 fn is_disallowed_import_path(import_path: &str) -> bool {
@@ -228,13 +494,14 @@ fn is_disallowed_import_path(import_path: &str) -> bool {
         .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
 }
 
-fn load_module_recursive(
+fn discover_module_recursive(
     canonical_path: &Path,
     root_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
+    unqualified: bool,
+    source_override: Option<&str>,
+    nodes: &mut HashMap<PathBuf, LoadedNode>,
     in_progress: &mut Vec<PathBuf>,
     loaded_paths: &mut Vec<PathBuf>,
-    merged: &mut Module,
 ) -> Result<(), LoadError> {
     if let Some(cycle_start) = in_progress.iter().position(|path| path == canonical_path) {
         let mut chain = in_progress[cycle_start..].to_vec();
@@ -242,50 +509,41 @@ fn load_module_recursive(
         return Err(LoadError::CircularImport { chain });
     }
 
-    if visited.contains(canonical_path) {
+    if let Some(existing) = nodes.get_mut(canonical_path) {
+        if unqualified {
+            existing.is_unqualified = true;
+        }
         return Ok(());
     }
 
-    let source = fs::read_to_string(canonical_path).map_err(|error| LoadError::Io {
-        path: canonical_path.to_path_buf(),
-        message: error.to_string(),
-    })?;
-    let parsed = parse_file_with_imports(&source).map_err(|error| LoadError::Parse {
-        path: canonical_path.to_path_buf(),
-        error,
-    })?;
+    let parsed = if let Some(src) = source_override {
+        parse_file_with_imports(src).map_err(|error| LoadError::Parse {
+            path: canonical_path.to_path_buf(),
+            error,
+        })?
+    } else {
+        let source = fs::read_to_string(canonical_path).map_err(|error| LoadError::Io {
+            path: canonical_path.to_path_buf(),
+            message: error.to_string(),
+        })?;
+        parse_file_with_imports(&source).map_err(|error| LoadError::Parse {
+            path: canonical_path.to_path_buf(),
+            error,
+        })?
+    };
 
-    load_parsed_module_recursive(
-        canonical_path,
-        parsed,
-        root_dir,
-        visited,
-        in_progress,
-        loaded_paths,
-        merged,
-    )
-}
-
-fn load_parsed_module_recursive(
-    canonical_path: &Path,
-    parsed: ParsedFile,
-    root_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    in_progress: &mut Vec<PathBuf>,
-    loaded_paths: &mut Vec<PathBuf>,
-    merged: &mut Module,
-) -> Result<(), LoadError> {
     in_progress.push(canonical_path.to_path_buf());
 
     let base_dir = canonical_path.parent().unwrap_or_else(|| Path::new("."));
-    for import_path in parsed.imports {
-        if is_disallowed_import_path(&import_path) {
+    let mut edges = Vec::with_capacity(parsed.imports.len());
+    for imp in &parsed.imports {
+        if is_disallowed_import_path(&imp.path) {
             return Err(LoadError::PathTraversal {
-                path: PathBuf::from(&import_path),
+                path: PathBuf::from(&imp.path),
                 root: root_dir.to_path_buf(),
             });
         }
-        let candidate = base_dir.join(&import_path);
+        let candidate = base_dir.join(&imp.path);
         let canonical_import = fs::canonicalize(&candidate).map_err(|error| LoadError::Io {
             path: candidate,
             message: error.to_string(),
@@ -296,25 +554,587 @@ fn load_parsed_module_recursive(
                 root: root_dir.to_path_buf(),
             });
         }
-        load_module_recursive(
+        discover_module_recursive(
             &canonical_import,
             root_dir,
-            visited,
+            imp.alias.is_none(),
+            None,
+            nodes,
             in_progress,
             loaded_paths,
-            merged,
         )?;
+        edges.push((imp.alias.clone(), canonical_import));
     }
 
     in_progress.pop();
-    visited.insert(canonical_path.to_path_buf());
-
-    merged.types.extend(parsed.module.types);
-    merged.effects.extend(parsed.module.effects);
-    merged.functions.extend(parsed.module.functions);
+    nodes.insert(
+        canonical_path.to_path_buf(),
+        LoadedNode {
+            parsed,
+            edges,
+            is_unqualified: unqualified,
+        },
+    );
     loaded_paths.push(canonical_path.to_path_buf());
 
     Ok(())
+}
+
+fn rewrite_module(
+    module: &Module,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+) -> Module {
+    let types = module
+        .types
+        .iter()
+        .map(|ty_def| match ty_def {
+            TypeDef::Record {
+                name,
+                fields,
+                invariants,
+            } => {
+                let mut inv_shadowed = HashSet::new();
+                inv_shadowed.insert("self".to_owned());
+                for f in fields {
+                    inv_shadowed.insert(f.name.clone());
+                }
+                TypeDef::Record {
+                    name: format!("{own_prefix}{name}"),
+                    fields: fields
+                        .iter()
+                        .map(|f| FieldDef {
+                            name: f.name.clone(),
+                            ty: rewrite_type(&f.ty, own_prefix, own, aliases),
+                        })
+                        .collect(),
+                    invariants: invariants
+                        .iter()
+                        .map(|inv| rewrite_expr(inv, own_prefix, own, aliases, &inv_shadowed))
+                        .collect(),
+                }
+            }
+            TypeDef::Enum { name, variants } => TypeDef::Enum {
+                name: format!("{own_prefix}{name}"),
+                variants: variants
+                    .iter()
+                    .map(|v| VariantDef {
+                        name: v.name.clone(),
+                        fields: v
+                            .fields
+                            .iter()
+                            .map(|f| FieldDef {
+                                name: f.name.clone(),
+                                ty: rewrite_type(&f.ty, own_prefix, own, aliases),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            },
+        })
+        .collect();
+
+    let effects = module
+        .effects
+        .iter()
+        .map(|eff| EffectDecl {
+            name: format!("{own_prefix}{}", eff.name),
+            operations: eff
+                .operations
+                .iter()
+                .map(|op| EffectOp {
+                    name: op.name.clone(),
+                    params: op
+                        .params
+                        .iter()
+                        .map(|p| FunctionParam {
+                            name: p.name.clone(),
+                            ty: rewrite_type(&p.ty, own_prefix, own, aliases),
+                        })
+                        .collect(),
+                    return_type: rewrite_type(&op.return_type, own_prefix, own, aliases),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let functions = module
+        .functions
+        .iter()
+        .map(|func| {
+            let mut base_shadowed = HashSet::new();
+            for p in &func.params {
+                base_shadowed.insert(p.name.clone());
+            }
+            let mut ens_shadowed = base_shadowed.clone();
+            ens_shadowed.insert("result".to_owned());
+
+            FunctionDecl {
+                name: format!("{own_prefix}{}", func.name),
+                params: func
+                    .params
+                    .iter()
+                    .map(|p| FunctionParam {
+                        name: p.name.clone(),
+                        ty: rewrite_type(&p.ty, own_prefix, own, aliases),
+                    })
+                    .collect(),
+                return_type: rewrite_type(&func.return_type, own_prefix, own, aliases),
+                effects: func
+                    .effects
+                    .iter()
+                    .map(|eff| rewrite_effect_name(eff, own_prefix, own, aliases))
+                    .collect(),
+                requires: func
+                    .requires
+                    .iter()
+                    .map(|r| rewrite_expr(r, own_prefix, own, aliases, &base_shadowed))
+                    .collect(),
+                ensures: func
+                    .ensures
+                    .iter()
+                    .map(|e| rewrite_expr(e, own_prefix, own, aliases, &ens_shadowed))
+                    .collect(),
+                body: rewrite_expr(&func.body, own_prefix, own, aliases, &base_shadowed),
+                is_ghost: func.is_ghost,
+            }
+        })
+        .collect();
+
+    Module {
+        types,
+        functions,
+        effects,
+    }
+}
+
+fn rewrite_effect_name(
+    eff: &str,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+) -> String {
+    if let Some((alias, member)) = eff.split_once('.') {
+        if !member.contains('.') {
+            if let Some(exp) = aliases.get(alias) {
+                if let Some(canon) = exp.effects.get(member) {
+                    return canon.clone();
+                }
+            }
+        }
+        return eff.to_owned();
+    }
+    if !own_prefix.is_empty() && own.effects.contains(eff) {
+        format!("{own_prefix}{eff}")
+    } else {
+        eff.to_owned()
+    }
+}
+
+fn rewrite_type(
+    ty: &Type,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+) -> Type {
+    match ty {
+        Type::Custom(raw) => Type::Custom(rewrite_type_str(raw, own_prefix, own, aliases)),
+        other => other.clone(),
+    }
+}
+
+fn rewrite_type_str(
+    raw: &str,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+) -> String {
+    let trimmed = raw.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.find('<'), trimmed.rfind('>')) {
+        let base = trimmed[..lt].trim();
+        let rewritten_base = rewrite_base_type_name(base, own_prefix, own, aliases);
+        let inner = &trimmed[lt + 1..gt];
+        let mut args = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    args.push(rewrite_type_str(
+                        &inner[start..idx],
+                        own_prefix,
+                        own,
+                        aliases,
+                    ));
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        args.push(rewrite_type_str(&inner[start..], own_prefix, own, aliases));
+        return format!("{rewritten_base}<{}>", args.join(", "));
+    }
+    rewrite_base_type_name(trimmed, own_prefix, own, aliases)
+}
+
+fn rewrite_base_type_name(
+    name: &str,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+) -> String {
+    if let Some((alias, member)) = name.split_once('.') {
+        if !member.contains('.') {
+            if let Some(exp) = aliases.get(alias) {
+                if let Some(canon) = exp.lookup_type(member) {
+                    return canon.to_owned();
+                }
+            }
+        }
+        return name.to_owned();
+    }
+    if !own_prefix.is_empty() && own.has_type(name) {
+        format!("{own_prefix}{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn rewrite_expr(
+    expr: &Expr,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+    shadowed: &HashSet<String>,
+) -> Expr {
+    match expr {
+        Expr::Literal(_) | Expr::Hole(_) | Expr::Raw(_) => expr.clone(),
+        Expr::Ident(name) => {
+            if !own_prefix.is_empty() && !shadowed.contains(name) && !own.functions.contains(name) {
+                if let Some(ename) = own.unique_variant(name) {
+                    return Expr::FieldAccess {
+                        target: Box::new(Expr::Ident(format!("{own_prefix}{ename}"))),
+                        field: name.clone(),
+                    };
+                }
+            }
+            expr.clone()
+        }
+        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
+            left: Box::new(rewrite_expr(left, own_prefix, own, aliases, shadowed)),
+            op: op.clone(),
+            right: Box::new(rewrite_expr(right, own_prefix, own, aliases, shadowed)),
+        },
+        Expr::UnaryOp { op, operand } => Expr::UnaryOp {
+            op: op.clone(),
+            operand: Box::new(rewrite_expr(operand, own_prefix, own, aliases, shadowed)),
+        },
+        Expr::Let { name, value } => Expr::Let {
+            name: name.clone(),
+            value: Box::new(rewrite_expr(value, own_prefix, own, aliases, shadowed)),
+        },
+        Expr::Block { statements, tail } => {
+            let mut block_shadowed = shadowed.clone();
+            let mut new_stmts = Vec::with_capacity(statements.len());
+            for stmt in statements {
+                match stmt {
+                    Expr::Let { name, value } => {
+                        let new_val =
+                            rewrite_expr(value, own_prefix, own, aliases, &block_shadowed);
+                        block_shadowed.insert(name.clone());
+                        new_stmts.push(Expr::Let {
+                            name: name.clone(),
+                            value: Box::new(new_val),
+                        });
+                    }
+                    other => new_stmts.push(rewrite_expr(
+                        other,
+                        own_prefix,
+                        own,
+                        aliases,
+                        &block_shadowed,
+                    )),
+                }
+            }
+            let new_tail = tail
+                .as_ref()
+                .map(|t| Box::new(rewrite_expr(t, own_prefix, own, aliases, &block_shadowed)));
+            Expr::Block {
+                statements: new_stmts,
+                tail: new_tail,
+            }
+        }
+        Expr::Call { callee, args } => {
+            let new_args = args
+                .iter()
+                .map(|a| rewrite_expr(a, own_prefix, own, aliases, shadowed))
+                .collect();
+            let new_callee = rewrite_callee(callee, own_prefix, own, aliases, shadowed);
+            Expr::Call {
+                callee: Box::new(new_callee),
+                args: new_args,
+            }
+        }
+        Expr::FieldAccess { target, field } => {
+            // 3-segment: A.Enum.Var (or A.Eff.op)
+            if let Expr::FieldAccess {
+                target: inner_target,
+                field: member,
+            } = target.as_ref()
+            {
+                if let Expr::Ident(alias) = inner_target.as_ref() {
+                    if !shadowed.contains(alias) {
+                        if let Some(exp) = aliases.get(alias) {
+                            if let Some(canon) =
+                                exp.enums.get(member).or_else(|| exp.effects.get(member))
+                            {
+                                return Expr::FieldAccess {
+                                    target: Box::new(Expr::Ident(canon.clone())),
+                                    field: field.clone(),
+                                };
+                            }
+                            return expr.clone();
+                        }
+                    }
+                }
+            }
+            // 2-segment: A.Var or own Enum.Var / Eff.op
+            if let Expr::Ident(first) = target.as_ref() {
+                if !shadowed.contains(first) {
+                    if let Some(exp) = aliases.get(first) {
+                        if let Some(canon_enum) = exp.unique_variant_enum(field) {
+                            return Expr::FieldAccess {
+                                target: Box::new(Expr::Ident(canon_enum)),
+                                field: field.clone(),
+                            };
+                        }
+                        return expr.clone();
+                    }
+                    if !own_prefix.is_empty()
+                        && (own.enums.contains_key(first) || own.effects.contains(first))
+                    {
+                        return Expr::FieldAccess {
+                            target: Box::new(Expr::Ident(format!("{own_prefix}{first}"))),
+                            field: field.clone(),
+                        };
+                    }
+                }
+            }
+            Expr::FieldAccess {
+                target: Box::new(rewrite_expr(target, own_prefix, own, aliases, shadowed)),
+                field: field.clone(),
+            }
+        }
+        Expr::RecordInit { ty_name, fields } => {
+            let new_ty_name = ty_name.as_ref().map(|raw| {
+                if let Some((alias, rec)) = raw.split_once('.') {
+                    if !rec.contains('.') {
+                        if let Some(exp) = aliases.get(alias) {
+                            if let Some(canon) = exp.records.get(rec) {
+                                return canon.clone();
+                            }
+                        }
+                    }
+                    raw.clone()
+                } else if !own_prefix.is_empty() && own.records.contains(raw) {
+                    format!("{own_prefix}{raw}")
+                } else {
+                    raw.clone()
+                }
+            });
+            Expr::RecordInit {
+                ty_name: new_ty_name,
+                fields: fields
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            rewrite_expr(v, own_prefix, own, aliases, shadowed),
+                        )
+                    })
+                    .collect(),
+            }
+        }
+        Expr::RecordUpdate { base, updates } => Expr::RecordUpdate {
+            base: Box::new(rewrite_expr(base, own_prefix, own, aliases, shadowed)),
+            updates: updates
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        rewrite_expr(v, own_prefix, own, aliases, shadowed),
+                    )
+                })
+                .collect(),
+        },
+        Expr::Match { target, arms } => Expr::Match {
+            target: Box::new(rewrite_expr(target, own_prefix, own, aliases, shadowed)),
+            arms: arms
+                .iter()
+                .map(|arm| {
+                    let mut arm_shadowed = shadowed.clone();
+                    let new_pattern =
+                        rewrite_pattern(&arm.pattern, own_prefix, own, aliases, &mut arm_shadowed);
+                    let new_body = rewrite_expr(&arm.body, own_prefix, own, aliases, &arm_shadowed);
+                    MatchArm {
+                        pattern: new_pattern,
+                        body: new_body,
+                    }
+                })
+                .collect(),
+        },
+    }
+}
+
+fn rewrite_callee(
+    callee: &Expr,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+    shadowed: &HashSet<String>,
+) -> Expr {
+    match callee {
+        Expr::FieldAccess { target, field } => {
+            // 3-segment: A.E.op(...) or A.Enum.Var(...)
+            if let Expr::FieldAccess {
+                target: inner_target,
+                field: member,
+            } = target.as_ref()
+            {
+                if let Expr::Ident(alias) = inner_target.as_ref() {
+                    if !shadowed.contains(alias) {
+                        if let Some(exp) = aliases.get(alias) {
+                            if let Some(canon) =
+                                exp.effects.get(member).or_else(|| exp.enums.get(member))
+                            {
+                                return Expr::FieldAccess {
+                                    target: Box::new(Expr::Ident(canon.clone())),
+                                    field: field.clone(),
+                                };
+                            }
+                            return callee.clone();
+                        }
+                    }
+                }
+            }
+            // 2-segment: A.fn(...), A.Var(...), or own Eff.op(...)/Enum.Var(...)
+            if let Expr::Ident(first) = target.as_ref() {
+                if !shadowed.contains(first) {
+                    if let Some(exp) = aliases.get(first) {
+                        if let Some(canon_fn) = exp.functions.get(field) {
+                            return Expr::Ident(canon_fn.clone());
+                        }
+                        if let Some(canon_enum) = exp.unique_variant_enum(field) {
+                            return Expr::FieldAccess {
+                                target: Box::new(Expr::Ident(canon_enum)),
+                                field: field.clone(),
+                            };
+                        }
+                        return callee.clone();
+                    }
+                    if !own_prefix.is_empty()
+                        && (own.effects.contains(first) || own.enums.contains_key(first))
+                    {
+                        return Expr::FieldAccess {
+                            target: Box::new(Expr::Ident(format!("{own_prefix}{first}"))),
+                            field: field.clone(),
+                        };
+                    }
+                }
+            }
+            Expr::FieldAccess {
+                target: Box::new(rewrite_expr(target, own_prefix, own, aliases, shadowed)),
+                field: field.clone(),
+            }
+        }
+        Expr::Ident(name) => {
+            if !shadowed.contains(name) && !own_prefix.is_empty() {
+                if own.functions.contains(name) {
+                    return Expr::Ident(format!("{own_prefix}{name}"));
+                }
+                if let Some(ename) = own.unique_variant(name) {
+                    return Expr::FieldAccess {
+                        target: Box::new(Expr::Ident(format!("{own_prefix}{ename}"))),
+                        field: name.clone(),
+                    };
+                }
+            }
+            callee.clone()
+        }
+        other => rewrite_expr(other, own_prefix, own, aliases, shadowed),
+    }
+}
+
+fn rewrite_pattern(
+    pattern: &Pattern,
+    own_prefix: &str,
+    own: &OwnSymbols,
+    aliases: &HashMap<String, &ExportedSymbols>,
+    bound: &mut HashSet<String>,
+) -> Pattern {
+    match pattern {
+        Pattern::Wildcard | Pattern::Literal(_) => pattern.clone(),
+        Pattern::Ident(name) => {
+            bound.insert(name.clone());
+            pattern.clone()
+        }
+        Pattern::Variant {
+            enum_name,
+            variant_name,
+            fields,
+        } => {
+            let new_enum_name = match enum_name {
+                Some(raw) => {
+                    if let Some((alias, en)) = raw.split_once('.') {
+                        if !en.contains('.') {
+                            if let Some(exp) = aliases.get(alias) {
+                                if let Some(canon) = exp.enums.get(en) {
+                                    Some(canon.clone())
+                                } else {
+                                    Some(raw.clone())
+                                }
+                            } else {
+                                Some(raw.clone())
+                            }
+                        } else {
+                            Some(raw.clone())
+                        }
+                    } else if !own.enums.contains_key(raw) {
+                        if let Some(exp) = aliases.get(raw) {
+                            exp.unique_variant_enum(variant_name)
+                                .or_else(|| Some(raw.clone()))
+                        } else {
+                            Some(raw.clone())
+                        }
+                    } else if !own_prefix.is_empty() {
+                        Some(format!("{own_prefix}{raw}"))
+                    } else {
+                        Some(raw.clone())
+                    }
+                }
+                None => {
+                    if !own_prefix.is_empty() {
+                        own.unique_variant(variant_name)
+                            .map(|ename| format!("{own_prefix}{ename}"))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let new_fields = fields
+                .iter()
+                .map(|f| rewrite_pattern(f, own_prefix, own, aliases, bound))
+                .collect();
+            Pattern::Variant {
+                enum_name: new_enum_name,
+                variant_name: variant_name.clone(),
+                fields: new_fields,
+            }
+        }
+    }
 }
 
 pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
@@ -382,7 +1202,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn parse_import(&mut self) -> Result<String, ParseError> {
+    fn parse_import(&mut self) -> Result<ImportDecl, ParseError> {
         self.expect_word("import")?;
         self.skip_whitespace();
         if self.peek_char() != Some('"') {
@@ -397,8 +1217,54 @@ impl<'a> Parser<'a> {
             self.offset = path_start;
             return Err(self.error("import path cannot be empty"));
         }
+        let alias = if self.starts_word("as") {
+            self.expect_word("as")?;
+            self.skip_whitespace();
+            let alias_start = self.offset;
+            if !matches!(self.peek_char(), Some(ch) if ch == '_' || ch.is_ascii_alphabetic()) {
+                return Err(self.error_at(
+                    alias_start,
+                    "import alias must start with an ASCII letter or `_`",
+                ));
+            }
+            let ident = self.parse_ident()?;
+            if ident == "_" {
+                return Err(self.error_at(alias_start, "import alias cannot be `_`"));
+            }
+            if matches!(
+                ident.as_str(),
+                "import"
+                    | "as"
+                    | "type"
+                    | "effect"
+                    | "fn"
+                    | "ghost"
+                    | "with"
+                    | "requires"
+                    | "ensures"
+                    | "invariant"
+                    | "let"
+                    | "return"
+                    | "if"
+                    | "else"
+                    | "match"
+                    | "true"
+                    | "false"
+                    | "is"
+                    | "self"
+                    | "result"
+            ) {
+                return Err(self.error_at(
+                    alias_start,
+                    format!("import alias cannot be reserved keyword `{ident}`"),
+                ));
+            }
+            Some(ident)
+        } else {
+            None
+        };
         self.consume_char(';');
-        Ok(path)
+        Ok(ImportDecl { path, alias })
     }
 
     fn parse_type_definition(&mut self) -> Result<TypeDef, ParseError> {
@@ -522,7 +1388,12 @@ impl<'a> Parser<'a> {
                 self.expect_char('[')?;
                 if !self.consume_char(']') {
                     loop {
-                        effects.push(self.parse_ident()?);
+                        let mut eff_name = self.parse_ident()?;
+                        if self.consume_char('.') {
+                            eff_name.push('.');
+                            eff_name.push_str(&self.parse_ident()?);
+                        }
+                        effects.push(eff_name);
                         if !self.consume_char(',') {
                             break;
                         }
@@ -885,10 +1756,25 @@ impl<'a> Parser<'a> {
                     args,
                 };
             } else if self.consume_char('.') {
-                expr = Expr::FieldAccess {
-                    target: Box::new(expr),
-                    field: self.parse_ident()?,
-                };
+                let field = self.parse_ident()?;
+                if self.allow_record_init
+                    && matches!(&expr, Expr::Ident(_))
+                    && self.consume_char('{')
+                {
+                    let alias = match expr {
+                        Expr::Ident(name) => name,
+                        _ => unreachable!(),
+                    };
+                    expr = Expr::RecordInit {
+                        ty_name: Some(format!("{alias}.{field}")),
+                        fields: self.parse_record_fields()?,
+                    };
+                } else {
+                    expr = Expr::FieldAccess {
+                        target: Box::new(expr),
+                        field,
+                    };
+                }
             } else {
                 break;
             }
@@ -1097,7 +1983,13 @@ impl<'a> Parser<'a> {
         }
 
         let (enum_name, variant_name) = if self.consume_char('.') {
-            (Some(first), self.parse_ident()?)
+            let second = self.parse_ident()?;
+            if self.consume_char('.') {
+                let third = self.parse_ident()?;
+                (Some(format!("{first}.{second}")), third)
+            } else {
+                (Some(first), second)
+            }
         } else if first.starts_with(|ch: char| ch.is_ascii_uppercase()) {
             (None, first)
         } else {
@@ -1216,6 +2108,10 @@ impl<'a> Parser<'a> {
             return Ok(Type::Unit);
         }
         let mut name = self.parse_ident()?;
+        if self.consume_char('.') {
+            name.push('.');
+            name.push_str(&self.parse_ident()?);
+        }
         let simple_type = match name.as_str() {
             "Int" => Ok(Type::Int),
             "Float" => Ok(Type::Float),

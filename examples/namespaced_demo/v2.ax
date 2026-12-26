@@ -1,0 +1,60 @@
+import "common.ax" as Base;
+
+type Point = {
+    x: Int,
+    y: Int,
+    z: Int,
+} invariant {
+    x >= 0,
+    y >= 0,
+    z >= 0,
+}
+
+type Status =
+    | Ready
+    | Err(code: Int)
+
+effect Logger {
+    fn emit(code: Int): Int
+}
+
+ghost fn metric(p: Point) -> Int {
+    p.x + p.y + p.z
+}
+
+fn compute(p: Point, b: Base.Basis) -> Int
+    requires {
+        p.x <= 1000,
+        p.y <= 1000,
+        p.z <= 1000,
+        b.scale <= 10,
+    }
+    ensures {
+        result >= metric(p),
+    }
+{
+    Base.scale_value(b, p.x + p.y + p.z)
+}
+
+fn check_status(s: Status) -> Int
+    ensures {
+        result >= 0,
+    }
+{
+    match s {
+        Ready => 0,
+        Err(code) => if code < 0 {
+            2
+        } else if code >= 1000 {
+            1000
+        } else {
+            code + 1
+        },
+    }
+}
+
+fn emit_code(code: Int) -> Int
+    with [Logger]
+{
+    Logger.emit(code)
+}

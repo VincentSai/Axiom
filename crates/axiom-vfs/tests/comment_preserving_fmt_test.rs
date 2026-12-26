@@ -438,3 +438,50 @@ fn get(w: Wrapper) -> Int {
         "{fmt_enum}"
     );
 }
+
+#[test]
+fn preserves_aliased_imports_and_qualified_syntax() {
+    let source = r#"// Namespaced imports
+import "a.ax" as A; // alias A
+import "b.ax" /* mid */ as /* kw */ B
+import "c.ax" as C;
+
+fn demo(p: Option<A.Point>) -> A.Point
+    with [A.Logger]
+{
+    let q = A.Point { x: 1, y: 2 };
+    match p {
+        A.Status.Err(c) => A.Point { x: c, y: 0 },
+        _ => q,
+    }
+}
+"#;
+
+    let original = parse_file_with_imports(source).expect("original must parse");
+    let formatted = format_source(source).expect("format_source must succeed");
+    let reparsed = parse_file_with_imports(&formatted).expect("formatted must parse");
+
+    assert_eq!(original, reparsed, "ParsedFile mismatch:\n{formatted}");
+    assert_eq!(
+        extract_comments(source),
+        extract_comments(&formatted),
+        "comments mismatch:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("import \"a.ax\" as A; // alias A"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("import \"b.ax\" /* mid */ as /* kw */ B"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("with [A.Logger]"), "{formatted}");
+    assert!(formatted.contains("A.Point { x: 1, y: 2 }"), "{formatted}");
+    assert!(formatted.contains("A.Status.Err(c)"), "{formatted}");
+    assert!(formatted.contains("Option<A.Point>"), "{formatted}");
+    assert_eq!(
+        formatted,
+        format_source(&formatted).expect("second format must succeed"),
+        "formatter must be idempotent"
+    );
+}

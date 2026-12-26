@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axiom_parser::{
     load_module_with_imports, load_module_with_imports_from_source, parse_file_with_imports,
-    parse_module, LoadError,
+    parse_module, ImportDecl, LoadError,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -204,7 +204,23 @@ fn f(v: Foo) -> Int { v.x }
 import "c.ax";
 "#;
     let parsed = parse_file_with_imports(source).expect("should parse");
-    assert_eq!(parsed.imports, vec!["a.ax", "b.ax", "c.ax"]);
+    assert_eq!(
+        parsed.imports,
+        vec![
+            ImportDecl {
+                path: "a.ax".into(),
+                alias: None,
+            },
+            ImportDecl {
+                path: "b.ax".into(),
+                alias: None,
+            },
+            ImportDecl {
+                path: "c.ax".into(),
+                alias: None,
+            },
+        ]
+    );
     assert_eq!(parsed.module.types.len(), 1);
     assert_eq!(parsed.module.functions.len(), 1);
 
@@ -328,4 +344,316 @@ fn load_from_source_resolves_imports_and_enforces_root_boundary() {
     )
     .expect_err("in-memory loader must detect circular imports");
     assert!(matches!(err_cycle, LoadError::CircularImport { .. }));
+}
+
+#[test]
+fn parse_import_alias_validation() {
+    let parsed = parse_file_with_imports(
+        r#"
+import "v1.ax" as V1;
+import "v2.ax" as _v2
+"#,
+    )
+    .expect("valid aliases should parse");
+    assert_eq!(
+        parsed.imports[0],
+        ImportDecl {
+            path: "v1.ax".into(),
+            alias: Some("V1".into()),
+        }
+    );
+    assert_eq!(parsed.imports[0].format_source(), "import \"v1.ax\" as V1;");
+    assert_eq!(parsed.imports[1].alias.as_deref(), Some("_v2"));
+
+    // Duplicate alias rejected
+    let dup = parse_file_with_imports("import \"a.ax\" as A;\nimport \"b.ax\" as A;\n")
+        .expect_err("duplicate alias must fail");
+    assert!(dup.message.contains("duplicate import alias `A`"), "{dup}");
+
+    // `_` alias rejected
+    assert!(parse_file_with_imports("import \"a.ax\" as _;\n").is_err());
+
+    // Digit-leading alias rejected
+    assert!(parse_file_with_imports("import \"a.ax\" as 1a;\n").is_err());
+
+    // Keyword aliases rejected
+    for kw in [
+        "import",
+        "as",
+        "type",
+        "effect",
+        "fn",
+        "ghost",
+        "with",
+        "requires",
+        "ensures",
+        "invariant",
+        "let",
+        "return",
+        "if",
+        "else",
+        "match",
+        "true",
+        "false",
+        "is",
+        "self",
+        "result",
+    ] {
+        let src = format!("import \"a.ax\" as {kw};\n");
+        assert!(
+            parse_file_with_imports(&src).is_err(),
+            "reserved keyword `{kw}` must be rejected as alias"
+        );
+    }
+}
+
+#[test]
+fn aliased_imports_resolve_collisions_and_diamond_order_independently() {
+    let dir = TempDir::new("ns_collisions");
+    dir.write(
+        "common.ax",
+        r#"
+type Shared = { v: Int }
+fn id_shared(s: Shared) -> Int { s.v }
+"#,
+    );
+    dir.write(
+        "v1.ax",
+        r#"
+import "common.ax" as C;
+type Point = { x: Int, y: Int }
+type Status = | Ok | Err(code: Int)
+effect Logger { fn emit(v: Int): Int }
+ghost fn metric(p: Point) -> Int { p.x + p.y }
+fn compute(p: Point, s: C.Shared) -> Int { p.x + C.id_shared(s) }
+fn tag(st: Status) -> Int { match st { Ok => 0, Err(c) => c } }
+fn log_it(x: Int) -> Int with [Logger] { Logger.emit(x) }
+"#,
+    );
+    dir.write(
+        "v2.ax",
+        r#"
+import "common.ax" as Base;
+type Point = { x: Int, y: Int, z: Int }
+type Status = | Ready | Err(code: Int)
+effect Logger { fn emit(v: Int): Int }
+ghost fn metric(p: Point) -> Int { p.x + p.y + p.z }
+fn compute(p: Point, s: Base.Shared) -> Int { p.z + Base.id_shared(s) }
+fn tag(st: Status) -> Int { match st { Status.Ready => 0, Status.Err(c) => c } }
+fn log_it(x: Int) -> Int with [Logger] { Logger.emit(x) }
+"#,
+    );
+    let main_a = dir.write(
+        "main_a.ax",
+        r#"
+import "common.ax" as Shared;
+import "v1.ax" as V1;
+import "v2.ax" as V2;
+fn run(p1: V1.Point, p2: V2.Point, s: Shared.Shared) -> Int with [V1.Logger, V2.Logger] {
+    let a = V1.Point { x: 1, y: 2 };
+    let b = V2.Point { x: 1, y: 2, z: 3 };
+    V1.compute(a, s) + V2.compute(b, s) + V1.Logger.emit(1) + V2.Logger.emit(2)
+}
+fn opt_sig(p: Option<V1.Point>, r: Result<V2.Point, V1.Status>) -> List<V1.Point> {
+    ?todo
+}
+fn match_test(s1: V1.Status, s2: V2.Status) -> Int {
+    let x = match s1 { V1.Status.Ok => 1, V1.Err(c) => c };
+    let y = match s2 { V2.Status.Ready => 2, V2.Status.Err(c) => c };
+    x + y
+}
+"#,
+    );
+    let main_b = dir.write(
+        "main_b.ax",
+        r#"
+import "v2.ax" as V2;
+import "v1.ax" as V1;
+import "common.ax" as Shared;
+fn run(p1: V1.Point, p2: V2.Point, s: Shared.Shared) -> Int with [V1.Logger, V2.Logger] {
+    let a = V1.Point { x: 1, y: 2 };
+    let b = V2.Point { x: 1, y: 2, z: 3 };
+    V1.compute(a, s) + V2.compute(b, s) + V1.Logger.emit(1) + V2.Logger.emit(2)
+}
+"#,
+    );
+
+    let (mod_a, loaded_a) = load_module_with_imports(&main_a).expect("main_a should load");
+    let (mod_b, _) = load_module_with_imports(&main_b).expect("main_b should load");
+
+    // common.ax deduplicated once
+    assert_eq!(loaded_a.len(), 4);
+    assert_eq!(
+        mod_a
+            .types
+            .iter()
+            .filter(
+                |t| matches!(t, axiom_ast::TypeDef::Record { name, .. } if name.ends_with("Point"))
+            )
+            .count(),
+        2
+    );
+    assert_eq!(
+        mod_a
+            .effects
+            .iter()
+            .filter(|e| e.name.ends_with("Logger"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        mod_a
+            .functions
+            .iter()
+            .filter(|f| f.name.ends_with("compute"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        mod_a
+            .functions
+            .iter()
+            .filter(|f| f.name.ends_with("metric"))
+            .count(),
+        2
+    );
+
+    // Order-independent canonical prefixes for V1 and V2
+    let fns_a: std::collections::HashSet<&str> = mod_a
+        .functions
+        .iter()
+        .filter(|f| f.name.ends_with("compute"))
+        .map(|f| f.name.as_str())
+        .collect();
+    let fns_b: std::collections::HashSet<&str> = mod_b
+        .functions
+        .iter()
+        .filter(|f| f.name.ends_with("compute"))
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(fns_a, fns_b);
+    assert!(fns_a.contains("v1__compute") && fns_a.contains("v2__compute"));
+
+    // Verify generic type arguments were rewritten recursively
+    let opt_sig = mod_a
+        .functions
+        .iter()
+        .find(|f| f.name == "opt_sig")
+        .unwrap();
+    assert_eq!(
+        opt_sig.params[0].ty,
+        axiom_ast::Type::Custom("Option<v1__Point>".into())
+    );
+    assert_eq!(
+        opt_sig.params[1].ty,
+        axiom_ast::Type::Custom("Result<v2__Point, v1__Status>".into())
+    );
+    assert_eq!(
+        opt_sig.return_type,
+        axiom_ast::Type::Custom("List<v1__Point>".into())
+    );
+}
+
+#[test]
+fn unqualified_and_aliased_coexistence_and_no_transitive_reexport() {
+    let dir = TempDir::new("ns_coexist");
+    dir.write(
+        "inner.ax",
+        "type Secret = { n: Int }\nfn secret() -> Int { 7 }\n",
+    );
+    dir.write(
+        "mid.ax",
+        r#"
+import "inner.ax" as I;
+fn use_inner(s: I.Secret) -> Int { I.secret() + s.n }
+"#,
+    );
+    let entry = dir.write(
+        "entry.ax",
+        r#"
+import "mid.ax" as M;
+import "inner.ax";
+fn ok(s: Secret) -> Int { secret() + M.use_inner(s) }
+fn bad(x: M.Secret) -> Int { 0 }
+"#,
+    );
+
+    let (module, _) = load_module_with_imports(&entry).expect("should load");
+    // `inner.ax` is unqualified because `entry.ax` imports it without an alias.
+    assert!(module
+        .types
+        .iter()
+        .any(|t| matches!(t, axiom_ast::TypeDef::Record { name, .. } if name == "Secret")));
+    assert!(module.functions.iter().any(|f| f.name == "secret"));
+    // `mid.ax` is aliased-only, so its function is prefixed.
+    assert!(module.functions.iter().any(|f| f.name == "mid__use_inner"));
+    // `M.Secret` MUST stay intact because `mid.ax` imported `inner.ax` aliased (not re-exported).
+    let bad = module.functions.iter().find(|f| f.name == "bad").unwrap();
+    assert_eq!(bad.params[0].ty, axiom_ast::Type::Custom("M.Secret".into()));
+}
+
+#[test]
+fn lexical_shadowing_and_unresolved_qualified_symbols_preserved() {
+    let dir = TempDir::new("ns_shadow");
+    dir.write(
+        "mod_a.ax",
+        "type Rec = { val: Int }\nfn foo() -> Int { 42 }\n",
+    );
+    let entry = dir.write(
+        "entry.ax",
+        r#"
+import "mod_a.ax" as A;
+fn shadowed_param(A: A.Rec) -> Int { A.val }
+fn shadowed_let() -> Int {
+    let A = A.Rec { val: 1 };
+    A.val
+}
+fn missing_type(x: A.MissingType) -> Int { 0 }
+fn missing_eff() -> Int with [A.MissingEff] { 0 }
+"#,
+    );
+
+    let (module, _) = load_module_with_imports(&entry).expect("should load");
+    let sp = module
+        .functions
+        .iter()
+        .find(|f| f.name == "shadowed_param")
+        .unwrap();
+    assert_eq!(
+        sp.params[0].ty,
+        axiom_ast::Type::Custom("mod_a__Rec".into())
+    );
+    assert_eq!(
+        sp.body,
+        axiom_ast::Expr::FieldAccess {
+            target: Box::new(axiom_ast::Expr::Ident("A".into())),
+            field: "val".into(),
+        }
+    );
+
+    let mt = module
+        .functions
+        .iter()
+        .find(|f| f.name == "missing_type")
+        .unwrap();
+    assert_eq!(
+        mt.params[0].ty,
+        axiom_ast::Type::Custom("A.MissingType".into())
+    );
+
+    let me = module
+        .functions
+        .iter()
+        .find(|f| f.name == "missing_eff")
+        .unwrap();
+    assert_eq!(me.effects, vec!["A.MissingEff"]);
+
+    // Also verify load_module_with_imports_from_source handles aliased imports.
+    let virtual_entry = dir.path.join("virtual.ax");
+    let (vmod, _) = load_module_with_imports_from_source(
+        &virtual_entry,
+        "import \"mod_a.ax\" as A;\nfn get() -> Int { A.foo() }\n",
+    )
+    .expect("from_source should resolve aliased imports");
+    assert!(vmod.functions.iter().any(|f| f.name == "mod_a__foo"));
 }

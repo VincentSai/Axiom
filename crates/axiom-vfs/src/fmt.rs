@@ -351,6 +351,8 @@ enum BraceRole {
 enum TopState {
     Idle,
     Import,
+    ImportAfterPath,
+    ImportAfterAs,
     TypeName,
     TypeAfterEq,
     EnumSingleLine,
@@ -763,6 +765,14 @@ impl Formatter {
         if self.is_top_level() && self.in_enum_state() && Self::is_top_decl_keyword(&tok) {
             self.top_state = TopState::Idle;
         }
+        // Exit `import "path"` without `as` or `;` before the next top-level declaration.
+        if self.is_top_level()
+            && self.top_state == TopState::ImportAfterPath
+            && tok.kind != TokenKind::Semi
+            && !(tok.kind == TokenKind::Ident && tok.text == "as")
+        {
+            self.top_state = TopState::Idle;
+        }
 
         // Transition out of FnReturnType to FnClauses if next token is a clause keyword.
         if self.is_top_level()
@@ -1077,6 +1087,12 @@ impl Formatter {
                         self.top_state = TopState::EffectOpHeader;
                     }
                 }
+                if tok.kind == TokenKind::Semi
+                    && self.is_top_level()
+                    && self.top_state == TopState::ImportAfterPath
+                {
+                    self.top_state = TopState::Idle;
+                }
             }
             TokenKind::Eq => {
                 if self.is_top_level() && self.top_state == TopState::TypeName {
@@ -1092,32 +1108,38 @@ impl Formatter {
             }
             TokenKind::StringLit => {
                 if self.is_top_level() && self.top_state == TopState::Import {
-                    self.top_state = TopState::Idle;
+                    self.top_state = TopState::ImportAfterPath;
                 }
             }
             TokenKind::Ident => {
                 if self.is_top_level() {
-                    match tok.text.as_str() {
-                        "import" => self.top_state = TopState::Import,
-                        "type" => self.top_state = TopState::TypeName,
-                        "effect" => self.top_state = TopState::EffectName,
-                        "ghost" | "fn" => {
-                            if self.top_state != TopState::FnName {
-                                self.top_state = TopState::FnName;
-                                self.fn_had_clauses = false;
+                    if self.top_state == TopState::ImportAfterPath && tok.text == "as" {
+                        self.top_state = TopState::ImportAfterAs;
+                    } else if self.top_state == TopState::ImportAfterAs {
+                        self.top_state = TopState::Idle;
+                    } else {
+                        match tok.text.as_str() {
+                            "import" => self.top_state = TopState::Import,
+                            "type" => self.top_state = TopState::TypeName,
+                            "effect" => self.top_state = TopState::EffectName,
+                            "ghost" | "fn" => {
+                                if self.top_state != TopState::FnName {
+                                    self.top_state = TopState::FnName;
+                                    self.fn_had_clauses = false;
+                                }
                             }
+                            "with" | "requires" | "ensures"
+                                if matches!(
+                                    self.top_state,
+                                    TopState::FnClauses | TopState::FnReturnType
+                                ) =>
+                            {
+                                self.top_state = TopState::FnClauses;
+                                self.fn_had_clauses = true;
+                                self.in_type_context = false;
+                            }
+                            _ => {}
                         }
-                        "with" | "requires" | "ensures"
-                            if matches!(
-                                self.top_state,
-                                TopState::FnClauses | TopState::FnReturnType
-                            ) =>
-                        {
-                            self.top_state = TopState::FnClauses;
-                            self.fn_had_clauses = true;
-                            self.in_type_context = false;
-                        }
-                        _ => {}
                     }
                 } else if self.current_brace_role() == Some(BraceRole::EffectBody)
                     && self

@@ -1,9 +1,9 @@
 //! Zero-dependency JSON-RPC 2.0 Language Server for Axiom over stdio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,6 +17,7 @@ use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::{
     load_module_with_imports_from_source, parse_file_with_imports, parse_module, LoadError,
+    ParsedFile,
 };
 use axiom_vfs::format_source;
 use serde_json::{json, Value};
@@ -869,15 +870,173 @@ fn find_symbol_pos_in_source(
     None
 }
 
+fn is_disallowed_import_path(import_path: &str) -> bool {
+    if import_path.starts_with('/') || import_path.starts_with('\\') {
+        return true;
+    }
+    let bytes = import_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    let p = Path::new(import_path);
+    if p.is_absolute() {
+        return true;
+    }
+    p.components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+}
+
+fn resolve_import_path(uri: &str, import_path: &str) -> Option<PathBuf> {
+    if is_disallowed_import_path(import_path) {
+        return None;
+    }
+    let entry_path = uri_to_file_path(uri)?;
+    let canonical_entry = canonical_like_path(&entry_path);
+    let root_dir = canonical_entry.parent()?;
+    let candidate = root_dir.join(import_path);
+    let canonical_import = fs::canonicalize(&candidate).ok()?;
+    if !canonical_import.starts_with(root_dir) {
+        return None;
+    }
+    Some(canonical_import)
+}
+
+fn resolve_alias_targets(uri: &str, local_parsed: &ParsedFile) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    for imp in &local_parsed.imports {
+        if let Some(ref alias) = imp.alias {
+            if let Some(path) = resolve_import_path(uri, &imp.path) {
+                map.insert(alias.clone(), path);
+            }
+        }
+    }
+    map
+}
+
+fn extract_qualified_context_at(
+    text: &str,
+    line_0based: usize,
+    utf16_col: usize,
+) -> Option<(Vec<String>, String)> {
+    let line = text.lines().nth(line_0based)?;
+    let mut cur_utf16 = 0usize;
+    let mut byte_idx = line.len();
+    for (idx, ch) in line.char_indices() {
+        let width = ch.len_utf16();
+        if cur_utf16 + width > utf16_col {
+            byte_idx = idx;
+            break;
+        }
+        cur_utf16 += width;
+    }
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let mut pos = byte_idx.min(bytes.len());
+    if pos == bytes.len() || !is_ident(bytes[pos]) {
+        if pos > 0 && is_ident(bytes[pos - 1]) {
+            pos -= 1;
+        } else {
+            return None;
+        }
+    }
+
+    let mut start = pos;
+    while start > 0 && is_ident(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < bytes.len() && is_ident(bytes[end]) {
+        end += 1;
+    }
+    let word = line[start..end].to_owned();
+
+    let mut prefixes_rev = Vec::new();
+    let mut scan = start;
+    while scan > 0 && bytes[scan - 1] == b'.' {
+        let seg_end = scan - 1;
+        let mut seg_start = seg_end;
+        while seg_start > 0 && is_ident(bytes[seg_start - 1]) {
+            seg_start -= 1;
+        }
+        if seg_start == seg_end {
+            break;
+        }
+        prefixes_rev.push(line[seg_start..seg_end].to_owned());
+        scan = seg_start;
+    }
+    prefixes_rev.reverse();
+    Some((prefixes_rev, word))
+}
+
+fn find_qualified_member_in_source(
+    source: &str,
+    module: &Module,
+    owner_name: &str,
+    member_name: &str,
+) -> Option<(usize, usize)> {
+    if let Some(ty) = module.types.iter().find(|t| match t {
+        TypeDef::Record { name, .. } | TypeDef::Enum { name, .. } => name == owner_name,
+    }) {
+        let has_member = match ty {
+            TypeDef::Record { fields, .. } => fields.iter().any(|f| f.name == member_name),
+            TypeDef::Enum { variants, .. } => variants.iter().any(|v| v.name == member_name),
+        };
+        if has_member {
+            if let Some((owner_line, _)) = find_type_declaration_pos(source, owner_name) {
+                return find_member_pos_after(source, owner_line, member_name);
+            }
+        }
+    }
+    if let Some(eff) = module.effects.iter().find(|e| e.name == owner_name) {
+        if eff.operations.iter().any(|op| op.name == member_name) {
+            if let Some((owner_line, _)) = find_effect_declaration_pos(source, owner_name) {
+                return find_member_pos_after(source, owner_line, member_name);
+            }
+        }
+    }
+    None
+}
+
 fn handle_definition(state: &LspState, params: Option<&Value>) -> Option<Value> {
     let p = params?;
     let uri = p.get("textDocument")?.get("uri")?.as_str()?;
     let line = p.get("position")?.get("line")?.as_u64()? as usize;
     let character = p.get("position")?.get("character")?.as_u64()? as usize;
     let text = state.documents.get(uri)?;
-    let word = extract_word_at(text, line, character)?;
-    let (_merged_module, loaded_paths) = load_lsp_module(uri, text).ok()?;
+    let (prefixes, word) = extract_qualified_context_at(text, line, character)?;
     let local_parsed = parse_file_with_imports(text).ok()?;
+    let alias_targets = resolve_alias_targets(uri, &local_parsed);
+
+    if prefixes.is_empty() {
+        if let Some(target_path) = alias_targets.get(&word) {
+            return Some(json!({
+                "uri": path_to_file_uri(target_path),
+                "range": make_lsp_range(0, 0, 0),
+            }));
+        }
+    } else if let Some(target_path) = alias_targets.get(&prefixes[0]) {
+        let dep_source = fs::read_to_string(target_path).ok()?;
+        let dep_parsed = parse_file_with_imports(&dep_source).ok()?;
+        let pos = if prefixes.len() == 2 {
+            find_qualified_member_in_source(&dep_source, &dep_parsed.module, &prefixes[1], &word)
+        } else if prefixes.len() == 1 {
+            find_symbol_pos_in_source(&dep_source, &dep_parsed.module, &word, None)
+        } else {
+            None
+        };
+        let (target_line, target_col) = pos?;
+        return Some(json!({
+            "uri": path_to_file_uri(target_path),
+            "range": make_lsp_range(target_line, target_col, target_col + word.len()),
+        }));
+    }
+
+    let (_merged_module, loaded_paths) = load_lsp_module(uri, text).ok()?;
 
     if let Some((target_line, target_col)) =
         find_symbol_pos_in_source(text, &local_parsed.module, &word, Some(line))
@@ -964,17 +1123,144 @@ fn load_module_for_completion(
     None
 }
 
-fn trailing_ident(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let end = bytes.len();
-    let mut start = end;
-    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-        start -= 1;
+fn parse_local_for_completion(text: &str, line_0: usize, utf16_col: usize) -> Option<ParsedFile> {
+    if let Ok(parsed) = parse_file_with_imports(text) {
+        return Some(parsed);
     }
-    if start == end {
-        None
-    } else {
-        Some(&s[start..end])
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let line = lines.get_mut(line_0)?;
+    let mut cur_utf16 = 0usize;
+    let mut end_byte = line.len();
+    for (idx, ch) in line.char_indices() {
+        if cur_utf16 >= utf16_col {
+            end_byte = idx;
+            break;
+        }
+        cur_utf16 += ch.len_utf16();
+    }
+    let before = line[..end_byte].trim_end();
+    if let Some(without_dot) = before.strip_suffix('.') {
+        let mut rebuilt = String::with_capacity(without_dot.len() + (line.len() - end_byte));
+        rebuilt.push_str(without_dot);
+        rebuilt.push_str(&line[end_byte..]);
+        *line = rebuilt;
+        let candidate = lines.join("\n");
+        if let Ok(parsed) = parse_file_with_imports(&candidate) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn scan_imports_fallback(text: &str) -> Vec<axiom_parser::ImportDecl> {
+    let mut imports = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("import ") {
+            if let Ok(parsed) = parse_file_with_imports(trimmed) {
+                imports.extend(parsed.imports);
+            }
+        }
+    }
+    imports
+}
+
+fn trailing_ident_chain(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut pos = bytes.len();
+    let mut parts_rev = Vec::new();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    loop {
+        let end = pos;
+        while pos > 0 && is_ident(bytes[pos - 1]) {
+            pos -= 1;
+        }
+        if pos == end {
+            break;
+        }
+        parts_rev.push(s[pos..end].to_owned());
+        if pos > 0 && bytes[pos - 1] == b'.' {
+            pos -= 1;
+            continue;
+        }
+        break;
+    }
+    parts_rev.reverse();
+    parts_rev
+}
+
+fn collect_unqualified_symbols(uri: &str, local_parsed: &ParsedFile) -> Module {
+    let mut merged = local_parsed.module.clone();
+    let Some(entry_path) = uri_to_file_path(uri) else {
+        return merged;
+    };
+    let canonical_entry = canonical_like_path(&entry_path);
+    let Some(root_dir) = canonical_entry.parent() else {
+        return merged;
+    };
+    let mut visited = HashSet::new();
+    visited.insert(canonical_entry.clone());
+    let mut queue: Vec<(PathBuf, Vec<axiom_parser::ImportDecl>)> =
+        vec![(canonical_entry.clone(), local_parsed.imports.clone())];
+    while let Some((cur_path, imports)) = queue.pop() {
+        let base_dir = cur_path.parent().unwrap_or(root_dir);
+        for imp in imports {
+            if imp.alias.is_some() || is_disallowed_import_path(&imp.path) {
+                continue;
+            }
+            let Ok(canon_dep) = fs::canonicalize(base_dir.join(&imp.path)) else {
+                continue;
+            };
+            if !canon_dep.starts_with(root_dir) || !visited.insert(canon_dep.clone()) {
+                continue;
+            }
+            let Ok(dep_src) = fs::read_to_string(&canon_dep) else {
+                continue;
+            };
+            let Ok(dep_parsed) = parse_file_with_imports(&dep_src) else {
+                continue;
+            };
+            merged.types.extend(dep_parsed.module.types);
+            merged.effects.extend(dep_parsed.module.effects);
+            merged.functions.extend(dep_parsed.module.functions);
+            queue.push((canon_dep, dep_parsed.imports));
+        }
+    }
+    merged
+}
+
+fn push_module_member_completions(items: &mut Vec<Value>, dep_module: &Module, member: &str) {
+    if let Some(TypeDef::Enum { variants, .. }) = dep_module.types.iter().find(|t| match t {
+        TypeDef::Enum { name, .. } => name == member,
+        _ => false,
+    }) {
+        for v in variants {
+            items.push(json!({
+                "label": v.name,
+                "kind": 20, // EnumMember
+                "detail": if v.fields.is_empty() {
+                    member.to_owned()
+                } else {
+                    let f: Vec<String> = v
+                        .fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, format_type(&f.ty)))
+                        .collect();
+                    format!("{member}.{}({})", v.name, f.join(", "))
+                }
+            }));
+        }
+        return;
+    }
+
+    if let Some(eff) = dep_module.effects.iter().find(|e| e.name == member) {
+        for op in &eff.operations {
+            items.push(json!({
+                "label": op.name,
+                "kind": 2, // Method
+                "detail": format!("-> {}", format_type(&op.return_type)),
+            }));
+        }
     }
 }
 
@@ -1009,80 +1295,129 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
     let line = line as usize;
     let character = character as usize;
     let prefix = line_prefix_utf16(text, line, character).unwrap_or_default();
-    let module = load_module_for_completion(uri, text, line, character);
+    let local_parsed = parse_local_for_completion(text, line, character);
+    let imports_for_alias = local_parsed
+        .as_ref()
+        .map(|p| p.imports.clone())
+        .unwrap_or_else(|| scan_imports_fallback(text));
+    let mut alias_targets = HashMap::new();
+    for imp in &imports_for_alias {
+        if let Some(ref alias) = imp.alias {
+            if let Some(path) = resolve_import_path(uri, &imp.path) {
+                alias_targets.insert(alias.clone(), path);
+            }
+        }
+    }
 
     let mut items = Vec::new();
 
     if let Some(before_dot) = prefix.trim_end().strip_suffix('.') {
-        let ident = trailing_ident(before_dot.trim_end());
-        if let (Some(ident), Some(module)) = (ident, module.as_ref()) {
-            // Check if ident is an enum name (Enum.Variant) or effect name.
-            if let Some(TypeDef::Enum { variants, .. }) = module.types.iter().find(|t| match t {
-                TypeDef::Enum { name, .. } => name == ident,
-                _ => false,
-            }) {
-                for v in variants {
-                    items.push(json!({
-                        "label": v.name,
-                        "kind": 20, // EnumMember
-                        "detail": if v.fields.is_empty() {
-                            ident.to_owned()
-                        } else {
-                            let f: Vec<String> = v
-                                .fields
-                                .iter()
-                                .map(|f| format!("{}: {}", f.name, format_type(&f.ty)))
-                                .collect();
-                            format!("{ident}.{}({})", v.name, f.join(", "))
-                        }
-                    }));
-                }
-                return json!(items);
-            }
-
-            if let Some(eff) = module.effects.iter().find(|e| e.name == ident) {
-                for op in &eff.operations {
-                    items.push(json!({
-                        "label": op.name,
-                        "kind": 2, // Method
-                        "detail": format!("-> {}", format_type(&op.return_type)),
-                    }));
-                }
-                return json!(items);
-            }
-
-            // Otherwise resolve ident as param or `result` in enclosing function.
-            let target_ty = find_enclosing_function(text, module, line).and_then(|(func, _)| {
-                if ident == "result" {
-                    Some(&func.return_type)
-                } else {
-                    func.params.iter().find(|p| p.name == ident).map(|p| &p.ty)
-                }
-            });
-
-            if let Some(Type::Custom(ty_name)) = target_ty {
-                if let Some(TypeDef::Record { fields, .. }) =
-                    module.types.iter().find(|t| match t {
-                        TypeDef::Record { name, .. } => name == ty_name,
-                        _ => false,
-                    })
-                {
-                    for f in fields {
-                        items.push(json!({
-                            "label": f.name,
-                            "kind": 5, // Field
-                            "detail": format_type(&f.ty),
-                        }));
+        let chain = trailing_ident_chain(before_dot.trim_end());
+        if chain.len() == 2 {
+            if let Some(dep_path) = alias_targets.get(&chain[0]) {
+                if let Ok(dep_src) = fs::read_to_string(dep_path) {
+                    if let Ok(dep_parsed) = parse_file_with_imports(&dep_src) {
+                        push_module_member_completions(&mut items, &dep_parsed.module, &chain[1]);
                     }
+                }
+                return json!(items);
+            }
+        } else if chain.len() == 1 {
+            if let Some(dep_path) = alias_targets.get(&chain[0]) {
+                if let Ok(dep_src) = fs::read_to_string(dep_path) {
+                    if let Ok(dep_parsed) = parse_file_with_imports(&dep_src) {
+                        for func in &dep_parsed.module.functions {
+                            let params_str: Vec<String> = func
+                                .params
+                                .iter()
+                                .map(|p| format!("{}: {}", p.name, format_type(&p.ty)))
+                                .collect();
+                            items.push(json!({
+                                "label": func.name,
+                                "kind": 3, // Function
+                                "detail": format!(
+                                    "({}) -> {}",
+                                    params_str.join(", "),
+                                    format_type(&func.return_type)
+                                ),
+                            }));
+                        }
+                        for ty in &dep_parsed.module.types {
+                            match ty {
+                                TypeDef::Record { name, .. } => items.push(json!({
+                                    "label": name,
+                                    "kind": 22, // Struct
+                                    "detail": "record",
+                                })),
+                                TypeDef::Enum { name, .. } => items.push(json!({
+                                    "label": name,
+                                    "kind": 13, // Enum
+                                    "detail": "enum",
+                                })),
+                            }
+                        }
+                        for eff in &dep_parsed.module.effects {
+                            items.push(json!({
+                                "label": eff.name,
+                                "kind": 8, // Interface
+                                "detail": "effect",
+                            }));
+                        }
+                    }
+                }
+                return json!(items);
+            }
+
+            let module = load_module_for_completion(uri, text, line, character);
+            if let Some(module) = module.as_ref() {
+                let ident = chain[0].as_str();
+                // Check if ident is an enum name (Enum.Variant) or effect name.
+                if module.types.iter().any(|t| match t {
+                    TypeDef::Enum { name, .. } => name == ident,
+                    _ => false,
+                }) || module.effects.iter().any(|e| e.name == ident)
+                {
+                    push_module_member_completions(&mut items, module, ident);
                     return json!(items);
+                }
+
+                // Otherwise resolve ident as param or `result` in enclosing function.
+                let target_ty =
+                    find_enclosing_function(text, module, line).and_then(|(func, _)| {
+                        if ident == "result" {
+                            Some(&func.return_type)
+                        } else {
+                            func.params.iter().find(|p| p.name == ident).map(|p| &p.ty)
+                        }
+                    });
+
+                if let Some(Type::Custom(ty_name)) = target_ty {
+                    if let Some(TypeDef::Record { fields, .. }) =
+                        module.types.iter().find(|t| match t {
+                            TypeDef::Record { name, .. } => name == ty_name,
+                            _ => false,
+                        })
+                    {
+                        for f in fields {
+                            items.push(json!({
+                                "label": f.name,
+                                "kind": 5, // Field
+                                "detail": format_type(&f.ty),
+                            }));
+                        }
+                        return json!(items);
+                    }
                 }
             }
         }
         return json!(items);
     }
 
-    if let Some(module) = module.as_ref() {
-        for func in &module.functions {
+    // Unqualified completion: expose local + unqualified-import symbols + module aliases,
+    // without leaking internal mangled names from aliased-only modules.
+    if let Some(ref local) = local_parsed {
+        let visible = collect_unqualified_symbols(uri, local);
+        for func in &visible.functions {
             let params_str: Vec<String> = func
                 .params
                 .iter()
@@ -1094,7 +1429,7 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
                 "detail": format!("({}) -> {}", params_str.join(", "), format_type(&func.return_type)),
             }));
         }
-        for ty in &module.types {
+        for ty in &visible.types {
             match ty {
                 TypeDef::Record { name, .. } => items.push(json!({
                     "label": name,
@@ -1108,14 +1443,14 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
                 })),
             }
         }
-        for eff in &module.effects {
+        for eff in &visible.effects {
             items.push(json!({
                 "label": eff.name,
                 "kind": 8, // Interface
                 "detail": "effect",
             }));
         }
-        if let Some((func, _)) = find_enclosing_function(text, module, line) {
+        if let Some((func, _)) = find_enclosing_function(text, &local.module, line) {
             for param in &func.params {
                 items.push(json!({
                     "label": param.name,
@@ -1124,6 +1459,16 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
                 }));
             }
         }
+    }
+
+    let mut alias_names: Vec<&str> = alias_targets.keys().map(String::as_str).collect();
+    alias_names.sort_unstable();
+    for alias in alias_names {
+        items.push(json!({
+            "label": alias,
+            "kind": 9, // Module
+            "detail": "module alias",
+        }));
     }
 
     for kw in [
@@ -1140,6 +1485,7 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
         "else",
         "let",
         "import",
+        "as",
         "true",
         "false",
         "result",
@@ -1694,5 +2040,197 @@ mod tests {
             codes.contains(&"AX004") && codes.contains(&"AX002"),
             "expected both AX004 and AX002 diagnostics, got: {diags:?}"
         );
+    }
+
+    #[test]
+    fn aliased_namespace_definition_and_completion() {
+        let dir = std::env::temp_dir().join(format!("axiom_lsp_ns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let v1_path = dir.join("v1.ax");
+        let v2_path = dir.join("v2.ax");
+        let main_path = dir.join("main.ax");
+
+        fs::write(
+            &v1_path,
+            [
+                "type Point = { x: Int, y: Int }",
+                "type Status =",
+                "    | Ok",
+                "    | Err(code: Int)",
+                "effect Logger {",
+                "    fn emit(v: Int): Int",
+                "}",
+                "fn compute(p: Point) -> Int { p.x }",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        fs::write(
+            &v2_path,
+            [
+                "type Point = { x: Int, y: Int, z: Int }",
+                "fn compute(p: Point) -> Int { p.z }",
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let main_text = [
+            "import \"v1.ax\" as V1;",
+            "import \"v2.ax\" as V2;",
+            "fn run(p: V1.Point, q: V2.Point) -> Int with [V1.Logger] {",
+            "    V1.compute(p) + V2.compute(q)",
+            "}",
+        ]
+        .join("\n");
+        fs::write(&main_path, &main_text).unwrap();
+
+        let main_uri = path_to_file_uri(&fs::canonicalize(&main_path).unwrap());
+        let mut state = LspState::default();
+        state.documents.insert(main_uri.clone(), main_text.clone());
+
+        // 1. Definition on alias `V1` jumps to v1.ax (0, 0).
+        let alias_def = handle_definition(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 0, "character": 18 },
+            })),
+        )
+        .expect("definition on V1 alias");
+        assert!(alias_def["uri"].as_str().unwrap().ends_with("/v1.ax"));
+        assert_eq!(alias_def["range"]["start"]["line"], 0);
+        assert_eq!(alias_def["range"]["start"]["character"], 0);
+
+        // 2. Definition on `V2.compute` jumps strictly to v2.ax (not v1.ax).
+        let v2_col = main_text
+            .lines()
+            .nth(3)
+            .unwrap()
+            .find("V2.compute")
+            .unwrap()
+            + 4;
+        let fn_def = handle_definition(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": v2_col },
+            })),
+        )
+        .expect("definition on V2.compute");
+        assert!(
+            fn_def["uri"].as_str().unwrap().ends_with("/v2.ax"),
+            "expected v2.ax, got: {fn_def}"
+        );
+        assert_eq!(fn_def["range"]["start"]["line"], 1);
+
+        // 3. Completion on `V1.` lists bare symbols from v1.ax.
+        let dot_src =
+            "import \"v1.ax\" as V1;\nimport \"v2.ax\" as V2;\nfn f() -> Int {\n    V1.\n}\n";
+        state.documents.insert(main_uri.clone(), dot_src.to_owned());
+        let v1_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": 7 },
+            })),
+        );
+        let v1_labels: Vec<&str> = v1_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(v1_labels.contains(&"Point"), "{v1_labels:?}");
+        assert!(v1_labels.contains(&"Status"), "{v1_labels:?}");
+        assert!(v1_labels.contains(&"Logger"), "{v1_labels:?}");
+        assert!(v1_labels.contains(&"compute"), "{v1_labels:?}");
+
+        // 4. Completion on `V1.Status.` lists enum variants.
+        let enum_src = "import \"v1.ax\" as V1;\nfn f() -> Int {\n    V1.Status.\n}\n";
+        state
+            .documents
+            .insert(main_uri.clone(), enum_src.to_owned());
+        let enum_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 2, "character": 14 },
+            })),
+        );
+        let enum_labels: Vec<&str> = enum_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(
+            enum_labels.contains(&"Ok") && enum_labels.contains(&"Err"),
+            "{enum_labels:?}"
+        );
+
+        // 5. Completion on `V1.Logger.` lists effect operations.
+        let eff_src =
+            "import \"v1.ax\" as V1;\nfn f() -> Int with [V1.Logger] {\n    V1.Logger.\n}\n";
+        state.documents.insert(main_uri.clone(), eff_src.to_owned());
+        let eff_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 2, "character": 14 },
+            })),
+        );
+        let eff_labels: Vec<&str> = eff_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(eff_labels.contains(&"emit"), "{eff_labels:?}");
+
+        // 6. Completion on `p.` for `p: V1.Point` lists fields `x`, `y` (not `z`).
+        let field_src = "import \"v1.ax\" as V1;\nimport \"v2.ax\" as V2;\nfn f(p: V1.Point) -> Int {\n    p.\n}\n";
+        state
+            .documents
+            .insert(main_uri.clone(), field_src.to_owned());
+        let field_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": 6 },
+            })),
+        );
+        let field_labels: Vec<&str> = field_items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(
+            field_labels.contains(&"x")
+                && field_labels.contains(&"y")
+                && !field_labels.contains(&"z"),
+            "{field_labels:?}"
+        );
+
+        // 7. Unqualified completion includes module aliases (kind 9) and `as`, no mangled names.
+        state.documents.insert(main_uri.clone(), main_text);
+        let unq_items = handle_completion(
+            &state,
+            Some(&json!({
+                "textDocument": { "uri": main_uri },
+                "position": { "line": 3, "character": 4 },
+            })),
+        );
+        let arr = unq_items.as_array().unwrap();
+        assert!(arr.iter().any(|i| i["label"] == "V1" && i["kind"] == 9));
+        assert!(arr.iter().any(|i| i["label"] == "V2" && i["kind"] == 9));
+        assert!(arr.iter().any(|i| i["label"] == "as"));
+        assert!(!arr
+            .iter()
+            .any(|i| i["label"].as_str().is_some_and(|s| s.contains("__"))));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
