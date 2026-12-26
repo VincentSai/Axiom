@@ -34,10 +34,7 @@ use axiom_hole_extractor::{extract_holes, HoleTask};
 use axiom_parser::{load_module_with_imports, parse_module, LoadError, ParseError};
 use axiom_smt::{find_z3_executable, generate_smtlib2_with_module, resolve_solver_identity};
 use axiom_transpiler::{transpile_to_rust, TranspileError};
-use axiom_vfs::{
-    export_database_module, export_module_to_source, format_source, sync_source_to_database,
-    VfsError,
-};
+use axiom_vfs::{export_database_module, export_module_to_source, format_source, VfsError};
 use axiom_wit::{generate_wit, generate_wit_guest_rust_glue, WitError};
 use bridge::generate_unity_bridge;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -1358,11 +1355,12 @@ fn increment(s: State) -> State
 }
 
 fn database_put(file: &Path, database_path: &Path) -> Result<(), CliError> {
-    let source = read_source(file)?;
+    let (module, _) = load_module_for_cli(file)?;
     let mut database = open_database(database_path)?;
-    let summary =
-        sync_source_to_database(&mut database, &source).map_err(CliError::DatabaseProjection)?;
-    println!("{}", summary.module_hash);
+    let record = database
+        .insert_module(&module)
+        .map_err(|err| CliError::DatabaseProjection(VfsError::Database(err)))?;
+    println!("{}", record.module_hash);
     Ok(())
 }
 
@@ -2372,19 +2370,59 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                         "solver reported success without a final solution".into(),
                     )
                 })?;
-                let original_source = read_source(&file)?;
-                let patched = axiom_agent_pool::patch_hole_in_source(&original_source, &hole, sol)
-                    .map_err(CliError::Pool)?;
-                write_file_atomic(&file, &patched)?;
+                let (_, loaded_paths) = load_module_for_cli(&file)?;
+                let mut seen = std::collections::HashSet::new();
+                let mut candidate_paths = Vec::new();
+                let canonical_entry = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                seen.insert(canonical_entry);
+                candidate_paths.push(file.clone());
+                for path in loaded_paths {
+                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(canonical) {
+                        candidate_paths.push(path);
+                    }
+                }
+
+                let mut matches = Vec::new();
+                for candidate in candidate_paths {
+                    let source = read_source(&candidate)?;
+                    match axiom_agent_pool::patch_hole_in_source(&source, &hole, sol) {
+                        Ok(patched) => matches.push((candidate, patched)),
+                        Err(PoolError::UnknownHole(_)) => continue,
+                        Err(err) => return Err(CliError::Pool(err)),
+                    }
+                }
+
+                let (target_path, patched) = match matches.len() {
+                    1 => matches.pop().expect("len checked as 1"),
+                    0 => {
+                        return Err(CliError::HoleVerificationRejected(format!(
+                            "hole `?{hole}` was not found in `{}` or any of its imported files",
+                            file.display()
+                        )));
+                    }
+                    _ => {
+                        let matched_list = matches
+                            .iter()
+                            .map(|(p, _)| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(CliError::HoleVerificationRejected(format!(
+                            "hole `?{hole}` matched in multiple files ({matched_list}); expected exactly 1 file"
+                        )));
+                    }
+                };
+
+                write_file_atomic(&target_path, &patched)?;
                 if json {
                     eprintln!(
                         "Applied verified solution for `?{hole}` to `{}` (comments preserved).",
-                        file.display()
+                        target_path.display()
                     );
                 } else {
                     println!(
                         "Applied verified solution for `?{hole}` to `{}` (comments preserved).",
-                        file.display()
+                        target_path.display()
                     );
                 }
             }

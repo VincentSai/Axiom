@@ -94,24 +94,56 @@ jobs:
       - name: Dogfood certificate emit & audit (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
         run: |
-          CERT="${RUNNER_TEMP}/gate_policy.cert.json"
+          CERT="${RUNNER_TEMP}/release_gate.cert.json"
           trap 'rm -f "${CERT}"' EXIT
-          cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert "${CERT}"
+          cargo run -p axiom-cli -- verify \
+            crates/axiom-diagnostics/ax/gate_policy.ax \
+            examples/escrow_ledger.ax \
+            examples/rbac_policy.ax \
+            examples/rate_limiter.ax \
+            examples/transfer.ax \
+            examples/multi_file_ledger/ledger.ax \
+            examples/game_survivor/ax/survivor_core.ax \
+            --strict --check-contract-strength --fail-on-weak --emit-cert "${CERT}"
           cargo run -p axiom-cli -- audit-cert "${CERT}" --require-strong
 
       - name: Dogfood certificate emit & audit (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $cert = Join-Path $env:RUNNER_TEMP "gate_policy.cert.json"
+          $cert = Join-Path $env:RUNNER_TEMP "release_gate.cert.json"
+          $modules = @(
+            "crates/axiom-diagnostics/ax/gate_policy.ax",
+            "examples/escrow_ledger.ax",
+            "examples/rbac_policy.ax",
+            "examples/rate_limiter.ax",
+            "examples/transfer.ax",
+            "examples/multi_file_ledger/ledger.ax",
+            "examples/game_survivor/ax/survivor_core.ax"
+          )
           try {
-            cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax --strict --check-contract-strength --fail-on-weak --emit-cert $cert
+            cargo run -p axiom-cli -- verify @modules --strict --check-contract-strength --fail-on-weak --emit-cert $cert
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo run -p axiom-cli -- audit-cert $cert --require-strong
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item -Path $cert -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Run LSP & VS Code extension provider smoke tests (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo build -p axiom-cli
+          node editors/vscode-axiom/test/lsp_client_smoke.js target/debug/axiom
+          node editors/vscode-axiom/extension_providers_test.js target/debug/axiom
+
+      - name: Verify standalone FFI C-ABI compilation (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          target/debug/axiom export-ffi examples/escrow_ledger.ax --lang rust-adapter -o /tmp/axiom_ffi_smoke.rs
+          rustc --crate-type staticlib --edition=2021 /tmp/axiom_ffi_smoke.rs -o /tmp/libaxiom_ffi_smoke.a
+          target/debug/axiom export-ffi examples/escrow_ledger.ax --lang c --self-contained -o /tmp/axiom_ffi_smoke.h
+          cc -fsyntax-only -x c /tmp/axiom_ffi_smoke.h
 
       - name: Dogfood SARIF output smoke check (Ubuntu)
         if: matrix.os == 'ubuntu-latest'

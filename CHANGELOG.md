@@ -48,6 +48,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Canonical AST `import` Preservation**: `axiom fmt --canonical-ast` now parses with `axiom_parser::parse_file_with_imports` and prepends `import "...";` directives (separated by a blank line) before `export_module_to_source`.
   - **Invariant-Only Pure Exports in `axiom export-smt2`**: Pure functions returning a `Record` with an `invariant` are now exported even without explicit `ensures` clauses (uncontracted `ghost fn`s and effectful functions remain skipped).
   - **VS Code Extension Docs & Packaging**: Updated `editors/vscode-axiom/README.md` to `v1.2.0` (install paths, `.vsix` name, live `AX003`, Go-to-Definition, Completion, Document Symbols, and multi-file `import`) and excluded `extension_providers_test.js` in `.vscodeignore`.
+- **Round 5 Decimal Formatting, Multi-File CLI & CI Parity**:
+  - **Shared `format_decimal_micros` Helper**: Consolidated fixed-point `Decimal` micros formatting via `format_decimal_micros`.
+  - **Multi-File `axiom db put` & `axiom pool solve --apply`**: `db put` resolves transitive `import`s via `load_module_for_cli` before inserting the merged module into `AstDatabase`; `pool solve --apply` scans deduplicated entry and imported files to atomically patch the uniquely matched file (preserving comments) and fails closed on zero or multiple matches.
+  - **CI / Release Gate Parity**: Expanded `.github/workflows/ci.yml` certificate emit/audit checks (Ubuntu & Windows) to all 7 canonical release-gate modules and added Ubuntu LSP/VS Code provider smoke tests and standalone FFI C-ABI compile checks matching `release.yml`.
 - Strict typecheck soundness and incremental diagnostics in `axiom-diagnostics`.
 
 ## [1.1.0] - 2026-12-25

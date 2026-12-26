@@ -458,3 +458,109 @@ fn export_smt2_includes_invariant_only_pure_function() {
         "expected (check-sat) in SMT-LIB2 export, got:\n{stdout}"
     );
 }
+
+#[test]
+fn db_put_and_export_resolves_multi_file_imports() {
+    let temp = TestDir::new("db_put_multifile");
+    let ledger = repo_root()
+        .join("examples")
+        .join("multi_file_ledger")
+        .join("ledger.ax");
+    let db_path = temp.path.join("astdb.json");
+
+    let put_out = run_axiom(&["db", "put", path_str(&ledger), "--db", path_str(&db_path)]);
+    assert_ok(&put_out, "axiom db put multi_file_ledger/ledger.ax");
+    let hash = String::from_utf8_lossy(&put_out.stdout).trim().to_owned();
+    assert!(
+        !hash.is_empty(),
+        "expected non-empty module hash from db put"
+    );
+
+    let export_out = run_axiom(&["db", "export", &hash, "--db", path_str(&db_path)]);
+    assert_ok(&export_out, "axiom db export multi_file_ledger hash");
+    let exported = String::from_utf8_lossy(&export_out.stdout);
+    assert!(
+        exported.contains("type Account"),
+        "expected imported `type Account` in exported module, got:\n{exported}"
+    );
+    assert!(
+        exported.contains("fn sweep_to_reserve"),
+        "expected entry `fn sweep_to_reserve` in exported module, got:\n{exported}"
+    );
+}
+
+#[test]
+fn pool_solve_apply_patches_hole_in_imported_file() {
+    let temp = TestDir::new("pool_solve_apply_import");
+    let helper_comment = "// preserved helper comment";
+    let helper_path = temp.write(
+        "helper.ax",
+        &format!(
+            r#"{helper_comment}
+fn safe_abs(x: Int) -> Int
+    requires {{
+        x > -1000000000,
+        x < 1000000000,
+    }}
+    ensures {{
+        result >= 0,
+        result == x || result == -x,
+    }}
+{{
+    ?abs_hole
+}}
+"#
+        ),
+    );
+    let main_src = r#"import "helper.ax";
+
+fn double_abs(x: Int) -> Int
+    requires {
+        x > -100000000,
+        x < 100000000,
+    }
+    ensures {
+        result >= 0,
+    }
+{
+    safe_abs(x) * 2
+}
+"#;
+    let main_path = temp.write("main.ax", main_src);
+
+    let solve_out = run_axiom(&[
+        "pool",
+        "solve",
+        path_str(&main_path),
+        "--hole",
+        "abs_hole",
+        "--engine",
+        "mock",
+        "--apply",
+    ]);
+    assert_ok(&solve_out, "pool solve main.ax --hole abs_hole --apply");
+    let solve_stdout = String::from_utf8_lossy(&solve_out.stdout);
+    assert!(
+        solve_stdout.contains("helper.ax"),
+        "expected output to report patching helper.ax, got:\n{solve_stdout}"
+    );
+
+    let patched_helper = fs::read_to_string(&helper_path).expect("read patched helper.ax");
+    assert!(
+        patched_helper.contains(helper_comment),
+        "expected helper comment to be preserved, got:\n{patched_helper}"
+    );
+    assert!(
+        !patched_helper.contains("?abs_hole"),
+        "expected `?abs_hole` to be replaced in helper.ax, got:\n{patched_helper}"
+    );
+
+    let unchanged_main = fs::read_to_string(&main_path).expect("read main.ax");
+    assert_eq!(unchanged_main, main_src, "main.ax should remain unmodified");
+
+    let verify_out = run_axiom(&["verify", path_str(&main_path), "--strict"]);
+    assert_ok(
+        &verify_out,
+        "verify main.ax --strict after patching helper.ax",
+    );
+}
