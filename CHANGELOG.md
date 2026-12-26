@@ -32,10 +32,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Bumped `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v12-sound-records-invariants-and-decimal-discipline` (invalidating `v11` receipts by design).
 - Rewrote `examples/transfer.ax` cleanly with zero `Expr::Raw`, splitting a Z3-proved pure core (`compute_transfer`) with `Account` invariants and ghost conservation law from the effectful `execute_transfer` shell.
 - Added honest historical accuracy notices to `examples/benchmark_200/Benchmark_ax.md` and `examples/benchmark_eval/EVALUATION_REPORT.md` clarifying that `engine_200.ax` is an early-stage stress fixture (171 boilerplate + 29 distinct formulas under pre-v11/v12 discrete sampling), not a 200-function Z3 business benchmark.
-- Synced `docs/SPECIFICATION.md`, `docs/THREAT_MODEL.md`, `README*.md`, `AGENTS.md`, and `skills/` to `v1.2.0` (fixing `0.0` → `0.0d`, `Float` contract examples → `Decimal`, and removing unsupported generic `type Option<T>` declarations).
+- Synced `docs/SPECIFICATION.md`, `docs/THREAT_MODEL.md`, `README*.md`, `AGENTS.md`, and `skills/` to `v1.2.0` (fixing `0.0` → `0.0d`, `Float` contract examples → `Decimal`, removing unsupported generic `type Option<T>` declarations, updating `gate_policy.ax` killed mutant counts to `13/13`, `5/5`, and `15/15`, removing `--max-mutants 10` from the Quickstart `--emit-cert` command so `audit-cert --require-strong` passes exit 0, and documenting all LSP capabilities including go-to-definition, completion, document symbols, live `AX003`, and multi-file `import` support).
 
 ### Fixed
 - **TCB Soundness Fixes**: Fixed recursive `Pattern::Variant` typing and scoped `RecordUpdate` in `axiom-transpiler`, rejected mixed `Decimal`/`Int` `+`/`-`/`%` (allowing `*`/`/` scaling only), enforced effect+typecheck gates before `emit-rust`/`run`, and rejected effect/external host calls inside `requires`, `ensures`, and `invariant` clauses.
+- **Round 3 Hardening**:
+  - **Fail-Closed Z3 Error & Encoding Path**: When Z3 is installed/sealed, execution errors return `SmtResult::Unknown` (never falling back to `Sampled` / `internal_solver`) and unsupported SMT encodings return `SmtResult::Skipped`; `verify_module` now delegates to `verify_module_with_obligations` to reuse the parallel persistent sealed Z3 worker pool.
+  - **Unit-Only Enum 4-Byte C-ABI Parity**: `axiom-ffi-gen` emits `#[repr(u32)]` / C `typedef enum` (4 bytes) for unit-only enums matching Unity C# `uint` enums, preserving tagged-union layout for payload-carrying enums.
+  - **Proof Certificate Completeness Audit**: `audit_certificate_with_policy` requires `ast_module_hash`, verifies every `merged_module.functions` entry appears in `file.functions` with matching `has_contracts`, and requires `mutants_total_generated` under `--require-strong`.
+  - **`match` Exhaustiveness & `BinaryOperator::Is` Parity**: `typecheck.rs` rejects empty and non-exhaustive `match` expressions (`Bool`, enums, open types), while `BinaryOperator::Is` emits `(_ is Enum__Variant)` in SMT-LIB2 and `matches!` in transpiled Rust.
+  - **CAS Rebase Effect/Type Recheck**: `AgentTaskPool` re-validates effects and types after `StaleRoot` 3-way merge rebase prior to `verify_dependent_closure`.
+  - **Compilable `axiom-wit` `--guest-rust` Glue**: Emits scoped `use exports::...::types::{...}` imports, `wit-bindgen` PascalCase identifiers, and `todo!` trait stubs for effectful world exports.
+  - **Fast Static-Only `axiom check` & Gate Consistency**: `axiom check` runs effect and type checks directly without discarding full Z3 proof runs, and `enforce_code_emission_gate` still type-checks hole-free siblings under `--unsafe-unverified`.
 - Strict typecheck soundness and incremental diagnostics in `axiom-diagnostics`.
 
 ## [1.1.0] - 2026-12-25

@@ -68,9 +68,9 @@ Axiom `v1.2.0` 提供多檔案 `import "path.ax";` 解析、遞迴/巢狀/呼叫
 Axiom 使用自身編寫並驗證了 Fail-Closed 驗證門禁、轉譯門禁與證明憑證稽核門禁策略（[`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax)）：
 
 - 定義 11 變體代數列舉 `GateStatus`（`Proved`、`Tested`、`Sampled`、`ContractViolation`、`VacuousContract`、`Skipped`、`Unknown`、`TypeError`、`EffectViolation`、`ParseError`、`UnresolvedHole`）。
-- `verify_status_passes` — **Z3 形式化證明通過**，變異檢驗擊殺率 **10/10**。
-- `emit_gate_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **3/3**。
-- `cert_audit_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **6/6**，並通過 128 種輸入組合窮舉真值表校驗。
+- `verify_status_passes` — **Z3 形式化證明通過**，變異檢驗擊殺率 **13/13**。
+- `emit_gate_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **5/5**。
+- `cert_audit_allows` — **Z3 形式化證明通過**，變異檢驗擊殺率 **15/15**，並通過 128 種輸入組合窮舉真值表校驗。
 - 原樣轉譯為 [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs)，直接由 `axiom-diagnostics`、`axiom verify` 與 `axiom audit-cert` 執行。
 
 ---
@@ -92,7 +92,7 @@ cargo run -p axiom-cli -- verify \
   examples/multi_file_ledger/ledger.ax \
   examples/rbac_policy.ax \
   examples/rate_limiter.ax \
-  --strict --check-contract-strength --fail-on-weak --max-mutants 10 \
+  --strict --check-contract-strength --fail-on-weak \
   --emit-cert release_gate.cert.json
 cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 
@@ -117,7 +117,7 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 
 ### 接入任意 LLM (`axiom pool solve`)
 
-Axiom `v1.1.0` 以**零新增 Rust 依賴**直接接入雲端或本地大型語言模型（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）。所有 LLM 產生的表達式均被視為**完全不可信輸入**，必須通過相同的 Z3 形式化證明與 Fail-Closed CAS 門禁（`--strict`）：
+Axiom `v1.2.0` 以**零新增 Rust 依賴**直接接入雲端或本地大型語言模型（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）。所有 LLM 產生的表達式均被視為**完全不可信輸入**，必須通過相同的 Z3 形式化證明與 Fail-Closed CAS 門禁（`--strict`）：
 
 ```bash
 # OpenAI（預設 gpt-4o-mini，讀取 OPENAI_API_KEY 或 AXIOM_LLM_API_KEY）
@@ -181,8 +181,8 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## IDE 擴充套件與 Agent 技能
 
-- **內建語言伺服器 (`axiom lsp`)**：基於 stdio 的零依賴 JSON-RPC 2.0 服務，支援開啟/編輯時快速靜態診斷、儲存時完整 Z3 驗證、含契約/不變式/效應的懸停提示與無損保留註解的文件格式化。Neovim、Helix、Zed 與 VS Code 的即用設定見 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
-- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝或打包為 `.vsix`（`v1.1.0`，`vsce package --no-dependencies`），內建**零依賴 LSP 用戶端**（`extension.js` + `lsp_client.js`，自動拉起 `axiom lsp` 提供診斷、懸停契約與保留註解的格式化），並提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
+- **內建語言伺服器 (`axiom lsp`)**：基於 stdio 的零依賴 JSON-RPC 2.0 服務，支援開啟/編輯時快速靜態診斷、儲存時完整 Z3 驗證與即時 `AX003` 效應診斷、含契約/不變式/效應的懸停提示、無損保留註解的文件格式化、跳轉定義（go-to-definition）、程式碼補全（completion）、文件符號（document symbols）以及多檔案 `import` 支援。Neovim、Helix、Zed 與 VS Code 的即用設定見 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
+- **VS Code 擴充套件**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安裝或打包為 `.vsix`（`v1.2.0`，`vsce package --no-dependencies`），內建**零依賴 LSP 用戶端**（`extension.js` + `lsp_client.js`，自動拉起 `axiom lsp` 提供診斷、懸停契約、保留註解的格式化、跳轉定義、程式碼補全、文件符號及多檔案 `import` 支援），並提供 `.ax` TextMate 語法突顯、括號/註解設定以及 **8 個程式碼片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
 - **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向編碼 Agent 的開箱即用工作流：
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水線
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 兩階段人機協同契約評審與填洞
@@ -194,7 +194,7 @@ Agent 閉環: Architect (?hole 骨架) -> Worker (表達式填洞) -> Verify -> 
 
 ## 坦誠邊界與可信計算基 (TCB)
 
-Axiom `v1.1.0` 明確揭露其可信邊界。在依賴證明結果前請清楚以下範圍（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
+Axiom `v1.2.0` 明確揭露其可信邊界。在依賴證明結果前請清楚以下範圍（完整說明見 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
 
 - **Fail-Closed 跳過 `Float`**：IEEE-754 浮點不能由 Z3 的 `Real` 理論健全建模。凡帶契約且傳遞受 `Float` 污染的函數返回 `Skipped`（在 `axiom verify` 中失敗）。請對精確計算使用定點 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 與 `Float` 會報 `TypeError`。
 - **僅支援非遞迴 `Enum` 載荷**：包含遞迴環、`Float`、`String` 或其他暫不支援載荷型別的 `Enum` 會以 Fail-Closed 方式跳過，絕不發出不健全的 SMT 編碼。

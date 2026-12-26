@@ -68,9 +68,9 @@ By design, `1.2.0` intentionally targets a **pure, non-recursive, `Float`-free c
 Axiom verifies its own fail-closed verification, emit, and certificate-audit gate policy in [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax):
 
 - Defines the 11-variant `GateStatus` algebraic enum (`Proved`, `Tested`, `Sampled`, `ContractViolation`, `VacuousContract`, `Skipped`, `Unknown`, `TypeError`, `EffectViolation`, `ParseError`, `UnresolvedHole`).
-- `verify_status_passes` — **Z3-proved**, **10/10 mutants killed** under mutation falsification.
-- `emit_gate_allows` — **Z3-proved**, **3/3 mutants killed** under mutation falsification.
-- `cert_audit_allows` — **Z3-proved**, **6/6 mutants killed** under mutation falsification, verified against a 128-case exhaustive truth table.
+- `verify_status_passes` — **Z3-proved**, **13/13 mutants killed** under mutation falsification.
+- `emit_gate_allows` — **Z3-proved**, **5/5 mutants killed** under mutation falsification.
+- `cert_audit_allows` — **Z3-proved**, **15/15 mutants killed** under mutation falsification, verified against a 128-case exhaustive truth table.
 - Transpiled verbatim to [`crates/axiom-diagnostics/src/generated_gate_policy.rs`](crates/axiom-diagnostics/src/generated_gate_policy.rs) and enforced directly by `axiom-diagnostics`, `axiom verify`, and `axiom audit-cert`.
 
 ---
@@ -93,7 +93,7 @@ cargo run -p axiom-cli -- verify \
   examples/multi_file_ledger/ledger.ax \
   examples/rbac_policy.ax \
   examples/rate_limiter.ax \
-  --strict --check-contract-strength --fail-on-weak --max-mutants 10 \
+  --strict --check-contract-strength --fail-on-weak \
   --emit-cert release_gate.cert.json
 cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 
@@ -118,7 +118,7 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 
 ### Plug In Any LLM (`axiom pool solve`)
 
-Axiom `v1.1.0` connects directly to cloud or local LLMs with **zero new Rust dependencies** (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`). Every model-generated expression is treated as **completely untrusted** and must pass the same Z3 formal proof + fail-closed CAS gate (`--strict`):
+Axiom `v1.2.0` connects directly to cloud or local LLMs with **zero new Rust dependencies** (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`). Every model-generated expression is treated as **completely untrusted** and must pass the same Z3 formal proof + fail-closed CAS gate (`--strict`):
 
 ```bash
 # OpenAI (default: gpt-4o-mini, uses OPENAI_API_KEY or AXIOM_LLM_API_KEY)
@@ -182,8 +182,8 @@ Additional documentation:
 
 ## IDE & Agent Skills
 
-- **Built-in Language Server (`axiom lsp`)**: Zero-dependency JSON-RPC 2.0 server over stdio with fast static diagnostics on open/change, full Z3 verification on save, hover with contracts/invariants/effects, and lossless comment-preserving formatting. Ready-to-copy configs for Neovim, Helix, Zed, and VS Code are in [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md).
-- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.1.0`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, and comment-preserving formatting), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
+- **Built-in Language Server (`axiom lsp`)**: Zero-dependency JSON-RPC 2.0 server over stdio with fast static diagnostics on open/change, full Z3 verification and live `AX003` effect diagnostics on save, hover with contracts/invariants/effects, lossless comment-preserving formatting, go-to-definition, completion, document symbols, and multi-file `import` support. Ready-to-copy configs for Neovim, Helix, Zed, and VS Code are in [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md).
+- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.2.0`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, comment-preserving formatting, go-to-definition, completion, document symbols, and multi-file `import` support), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
 - **Agent skills** ([`skills/README.md`](skills/README.md)): Drop-in workflows for coding agents:
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — end-to-end Architect → Worker → Verify → Healer pipeline
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — two-stage human-in-the-loop contract review and hole filling
@@ -195,7 +195,7 @@ Additional documentation:
 
 ## Honest Boundaries & TCB
 
-Axiom `v1.1.0` is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
+Axiom `v1.2.0` is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
 
 - **Fail-closed `Float` skip**: IEEE-754 `Float` is not soundly modeled by Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `Skipped` (and fail `axiom verify`). Use fixed-point `Decimal` (`0.0d`, `i64` micros) for exact contracted math; mixing `Decimal` and `Float` is a `TypeError`.
 - **Non-recursive `Enum` payloads only**: `Enum` definitions with recursive cycles, `Float`, `String`, or other unsupported payload sorts are skipped fail-closed rather than emitting unsound SMT encodings.
