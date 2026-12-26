@@ -44,6 +44,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **CAS Rebase Effect/Type Recheck**: `AgentTaskPool` re-validates effects and types after `StaleRoot` 3-way merge rebase prior to `verify_dependent_closure`.
   - **Compilable `axiom-wit` `--guest-rust` Glue**: Emits scoped `use exports::...::types::{...}` imports, `wit-bindgen` PascalCase identifiers, and `todo!` trait stubs for effectful world exports.
   - **Fast Static-Only `axiom check` & Gate Consistency**: `axiom check` runs effect and type checks directly without discarding full Z3 proof runs, and `enforce_code_emission_gate` still type-checks hole-free siblings under `--unsafe-unverified`.
+- **Round 4 CLI & VS Code Polish**:
+  - **Canonical AST `import` Preservation**: `axiom fmt --canonical-ast` now parses with `axiom_parser::parse_file_with_imports` and prepends `import "...";` directives (separated by a blank line) before `export_module_to_source`.
+  - **Invariant-Only Pure Exports in `axiom export-smt2`**: Pure functions returning a `Record` with an `invariant` are now exported even without explicit `ensures` clauses (uncontracted `ghost fn`s and effectful functions remain skipped).
+  - **VS Code Extension Docs & Packaging**: Updated `editors/vscode-axiom/README.md` to `v1.2.0` (install paths, `.vsix` name, live `AX003`, Go-to-Definition, Completion, Document Symbols, and multi-file `import`) and excluded `extension_providers_test.js` in `.vscodeignore`.
 - Strict typecheck soundness and incremental diagnostics in `axiom-diagnostics`.
 
 ## [1.1.0] - 2026-12-25

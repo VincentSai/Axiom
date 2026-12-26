@@ -1,4 +1,5 @@
 test/**
+extension_providers_test.js
 *.vsix
 .vscode/**
 .gitignore

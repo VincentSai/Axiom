@@ -402,3 +402,59 @@ fn unsafe_unverified_emission_still_typechecks_sibling_hole_free_functions() {
         "expected sibling TypeError for wrong_return, got:\n{stderr}"
     );
 }
+
+#[test]
+fn fmt_canonical_ast_preserves_imports_and_passes_check() {
+    let temp = TestDir::new("fmt_canonical_imports");
+    let src_dir = repo_root().join("examples").join("multi_file_ledger");
+    let dst_ledger = temp.path.join("ledger.ax");
+    let dst_types = temp.path.join("types.ax");
+    fs::copy(src_dir.join("ledger.ax"), &dst_ledger).expect("copy ledger.ax");
+    fs::copy(src_dir.join("types.ax"), &dst_types).expect("copy types.ax");
+
+    let fmt_out = run_axiom(&["fmt", "--canonical-ast", path_str(&dst_ledger)]);
+    assert_ok(&fmt_out, "fmt --canonical-ast multi_file_ledger/ledger.ax");
+
+    let formatted = fs::read_to_string(&dst_ledger).expect("read formatted ledger.ax");
+    assert!(
+        formatted.starts_with("import \"types.ax\";\n\n"),
+        "expected canonical output to preserve leading import and blank separator, got:\n{formatted}"
+    );
+
+    let check_out = run_axiom(&["check", path_str(&dst_ledger)]);
+    assert_ok(&check_out, "axiom check after fmt --canonical-ast");
+}
+
+#[test]
+fn export_smt2_includes_invariant_only_pure_function() {
+    let temp = TestDir::new("export_smt2_invariant_only");
+    let src = temp.write(
+        "account_inv.ax",
+        r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn make_account(id: Int, balance: Decimal) -> Account
+            requires { balance >= 0.0d }
+        {
+            Account { id: id, balance: balance }
+        }
+        "#,
+    );
+
+    let out = run_axiom(&["export-smt2", path_str(&src)]);
+    assert_ok(&out, "export-smt2 invariant-only pure function");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("; === Function: make_account ==="),
+        "expected make_account query in SMT-LIB2 export, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("(check-sat)"),
+        "expected (check-sat) in SMT-LIB2 export, got:\n{stdout}"
+    );
+}

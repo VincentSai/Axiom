@@ -1074,8 +1074,8 @@ fn fmt_sources(paths: &[PathBuf], check: bool, canonical_ast: bool) -> Result<()
     for file in &files {
         let source = read_source(file)?;
         let formatted = if canonical_ast {
-            let module = match parse_module(&source) {
-                Ok(module) => module,
+            let parsed = match axiom_parser::parse_file_with_imports(&source) {
+                Ok(parsed) => parsed,
                 Err(err) => {
                     eprintln!(
                         "error: could not parse `{}`:\n{}",
@@ -1086,7 +1086,15 @@ fn fmt_sources(paths: &[PathBuf], check: bool, canonical_ast: bool) -> Result<()
                     continue;
                 }
             };
-            let mut canonical = export_module_to_source(&module);
+            let body = export_module_to_source(&parsed.module);
+            let mut canonical = String::new();
+            for imp in &parsed.imports {
+                canonical.push_str(&format!("import \"{imp}\";\n"));
+            }
+            if !parsed.imports.is_empty() && !body.is_empty() {
+                canonical.push('\n');
+            }
+            canonical.push_str(&body);
             if !canonical.is_empty() && !canonical.ends_with('\n') {
                 canonical.push('\n');
             }
@@ -1816,7 +1824,13 @@ fn export_smt2(file: &Path, output: Option<&Path>) -> Result<(), CliError> {
     let mut exported_count = 0;
 
     for func in &module.functions {
-        if func.ensures.is_empty() || !func.effects.is_empty() {
+        let has_return_invariant = !module
+            .expand_record_invariants_for_var("result", &func.return_type)
+            .is_empty();
+        if !func.effects.is_empty()
+            || (func.ensures.is_empty() && !has_return_invariant)
+            || (func.is_ghost && func.ensures.is_empty() && !has_return_invariant)
+        {
             continue;
         }
         match generate_smtlib2_with_module(func, Some(&module)) {
