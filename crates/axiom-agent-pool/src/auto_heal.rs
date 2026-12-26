@@ -187,12 +187,60 @@ pub fn build_hole_prompt_with_obligations(
         }
     }
 
+    if !task.type_definitions.is_empty() {
+        prompt.push_str("\nType Definitions:\n");
+        for td in &task.type_definitions {
+            prompt.push_str(&format!("  [{}] {}\n", td.kind, td.definition));
+        }
+    }
+
+    if !task.effect_signatures.is_empty() {
+        prompt.push_str("\nEffect Operations:\n");
+        for eff in &task.effect_signatures {
+            prompt.push_str(&format!("  effect {}:\n", eff.effect_name));
+            for op in &eff.operations {
+                prompt.push_str(&format!("    - {}\n", op));
+            }
+        }
+    }
+
+    if !task.available_helpers.is_empty() {
+        prompt.push_str("\nAvailable Pure Helpers:\n");
+        for helper in &task.available_helpers {
+            prompt.push_str(&format!("  {}\n", helper.signature));
+            if !helper.requires.is_empty() {
+                prompt.push_str(&format!("    requires: {}\n", helper.requires.join(", ")));
+            }
+            if !helper.ensures.is_empty() {
+                prompt.push_str(&format!("    ensures: {}\n", helper.ensures.join(", ")));
+            }
+        }
+    }
+
     if !task.ghost_helpers.is_empty() {
         prompt.push_str("\nGhost Helpers (spec-only; do NOT call from runtime body):\n");
         for helper in &task.ghost_helpers {
             prompt.push_str(&format!("  {} {{ {} }}\n", helper.signature, helper.body));
         }
     }
+
+    if !task.local_bindings.is_empty() {
+        prompt.push_str("\nLocal Variables in Scope:\n");
+        for binding in &task.local_bindings {
+            prompt.push_str(&format!("  - {}: {}\n", binding.name, binding.r#type));
+        }
+    }
+
+    prompt.push_str("\nAxiom Syntax Rules:\n");
+    prompt
+        .push_str("  - Use `0.0d` suffix for Decimal literals (do not mix Decimal with Float).\n");
+    prompt.push_str("  - Use `Enum.Variant` dot syntax for enum constructors and patterns (e.g., `Fee.Flat(1.0d)`, `Fee.Free`).\n");
+    prompt.push_str("  - Use `{ ...rec, field: val }` for immutable record updates.\n");
+    prompt.push_str(
+        "  - Pure `if cond { a } else { b }` expressions always require an `else` branch.\n",
+    );
+    prompt
+        .push_str("  - No loops or mutation; use pure expressions, `let` bindings, and `match`.\n");
 
     prompt.push_str("\nFormal Contracts:\n");
     prompt.push_str("  Requires (Preconditions):\n");
@@ -239,12 +287,11 @@ pub fn build_hole_prompt_with_obligations(
             }
         }
         prompt.push_str(
-            "The SMT solver mathematically proved your previous expression violates the ensures contract on this input!\n",
+            "The SMT solver proved your previous expression violates one or more contracts or invariants on the counter-example above.\n",
         );
         prompt.push_str(
-            "HINT: Guard the boundary or negative cases using conditional match expressions, e.g.:\n",
+            "Repair Guidance: Trace your previous candidate on the exact counter-example values and inspect each failed obligation above. Fix the logic or handle the failing case so that ALL requires assumptions imply ALL ensures clauses and type invariants.\n",
         );
-        prompt.push_str("  match param < 0 { true => -param, false => param }\n");
         prompt.push_str("==================================================\n\n");
     }
 

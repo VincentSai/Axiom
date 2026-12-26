@@ -5,8 +5,13 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use axiom_agent_pool::auto_heal::{clean_expression_output, solve_and_heal_with_engine};
-use axiom_agent_pool::{solve_and_heal_with_config, AgentTaskPool, HoleStatus, SolveConfig};
+use axiom_agent_pool::auto_heal::{
+    build_hole_prompt_with_obligations, clean_expression_output, solve_and_heal_with_engine,
+};
+use axiom_agent_pool::{
+    patch_hole_in_source, solve_and_heal_with_config, AgentTaskPool, HoleStatus, PoolError,
+    SolveConfig,
+};
 use serde_json::json;
 
 const ABS_HOLE_SKELETON: &str = r#"
@@ -614,4 +619,144 @@ fn clean_expression_output_handles_fences_and_prose() {
     );
     assert_eq!(clean_expression_output("```\nx + 1\n```"), "x + 1");
     assert_eq!(clean_expression_output("`x + 1`"), "x + 1");
+}
+
+#[test]
+fn enriched_prompt_renders_types_effects_helpers_locals_and_syntax_rules_without_safe_abs_hint() {
+    let source = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        type Fee = | Flat(amount: Decimal) | Free
+
+        effect AuditLog {
+            fn record(id: Int, amount: Decimal): ()
+        }
+
+        fn min_zero(v: Decimal) -> Decimal
+            ensures { result >= 0.0d }
+        {
+            match v < 0.0d { true => 0.0d, false => v }
+        }
+
+        fn charge(acc: Account, fee: Fee) -> Account
+            with [AuditLog]
+            ensures { result.balance >= 0.0d }
+        {
+            match fee {
+                Fee.Flat(amt) => {
+                    let next_bal = acc.balance - amt;
+                    ?charge_impl
+                },
+                Fee.Free => acc,
+            }
+        }
+    "#;
+
+    let pool = AgentTaskPool::from_source(source).expect("parse enriched skeleton");
+    let task = pool
+        .task_for_hole("charge_impl")
+        .expect("charge_impl task")
+        .clone();
+
+    let prompt = build_hole_prompt_with_obligations(
+        &task,
+        Some("Account { id: acc.id, balance: acc.balance - amt }"),
+        Some("acc.balance = 5.0d, amt = 10.0d"),
+        &[],
+    );
+
+    assert!(prompt.contains("Type Definitions:"), "prompt:\n{prompt}");
+    assert!(
+        prompt.contains("type Account = { id: Int, balance: Decimal }"),
+        "prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("type Fee = | Flat(amount: Decimal) | Free"),
+        "prompt:\n{prompt}"
+    );
+    assert!(prompt.contains("Effect Operations:"), "prompt:\n{prompt}");
+    assert!(
+        prompt.contains("fn record(id: Int, amount: Decimal): ()"),
+        "prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("Available Pure Helpers:"),
+        "prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("fn min_zero(v: Decimal) -> Decimal"),
+        "prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("Local Variables in Scope:"),
+        "prompt:\n{prompt}"
+    );
+    assert!(prompt.contains("amt: Decimal"), "prompt:\n{prompt}");
+    assert!(prompt.contains("next_bal: Decimal"), "prompt:\n{prompt}");
+    assert!(prompt.contains("Axiom Syntax Rules:"), "prompt:\n{prompt}");
+    assert!(prompt.contains("0.0d"), "prompt:\n{prompt}");
+    assert!(prompt.contains("Enum.Variant"), "prompt:\n{prompt}");
+    assert!(
+        prompt.contains("{ ...rec, field: val }"),
+        "prompt:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("match param < 0 { true => -param, false => param }"),
+        "hardcoded safe_abs hint must be removed:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("Repair Guidance:"),
+        "general repair guidance should be present:\n{prompt}"
+    );
+}
+
+#[test]
+fn patch_hole_in_source_preserves_comments_and_respects_lexical_boundaries() {
+    let valid_source = r#"// Top-level doc comment mentioning ?h1
+/* Block comment containing ?h1 */
+fn helper(x: Int) -> Int {
+    let msg = "literal with \"escaped\" quote and ?h1";
+    let ignored = ?h10;
+    ?h1 // trailing comment for ?h1
+}
+"#;
+
+    let patched = patch_hole_in_source(valid_source, "h1", "x + 1").expect("patch should succeed");
+    assert_eq!(
+        patched,
+        r#"// Top-level doc comment mentioning ?h1
+/* Block comment containing ?h1 */
+fn helper(x: Int) -> Int {
+    let msg = "literal with \"escaped\" quote and ?h1";
+    let ignored = ?h10;
+    x + 1 // trailing comment for ?h1
+}
+"#
+    );
+
+    // Zero matches fails closed with UnknownHole
+    let err_zero = patch_hole_in_source(valid_source, "missing", "0")
+        .expect_err("missing hole must fail closed");
+    assert!(matches!(err_zero, PoolError::UnknownHole(ref h) if h == "missing"));
+
+    // Duplicate matches fails closed with CasFailure
+    let dup_source = "fn f(x: Int) -> Int { ?h1 + ?h1 }";
+    let err_dup =
+        patch_hole_in_source(dup_source, "h1", "x").expect_err("duplicate hole must fail closed");
+    assert!(matches!(err_dup, PoolError::CasFailure(_)));
+
+    // Malformed replacement fails closed with Parse
+    let err_parse = patch_hole_in_source(valid_source, "h1", "if x {")
+        .expect_err("invalid replacement syntax must fail closed");
+    assert!(matches!(err_parse, PoolError::Parse(_)));
+
+    // Module-escape injection replacement fails closed with Parse
+    let err_escape = patch_hole_in_source(valid_source, "h1", "0 } fn injected() -> Int { 1")
+        .expect_err("module-escape replacement must fail closed");
+    assert!(matches!(err_escape, PoolError::Parse(_)));
 }
