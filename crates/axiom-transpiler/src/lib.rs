@@ -306,6 +306,13 @@ fn transpile_function(
 
     let mut body_code = String::new();
 
+    let non_copy_params: Vec<&str> = function
+        .params
+        .iter()
+        .filter(|p| !is_copy_type(&p.ty, module, &mut HashSet::new()))
+        .map(|p| p.name.as_str())
+        .collect();
+
     // 1. Generate parameter record type invariants and requires preconditions
     //    (erase clauses that reference ghost functions)
     let mut has_entry_checks = false;
@@ -321,7 +328,12 @@ fn transpile_function(
                     "type invariant failed for `{rec_name}` on parameter `{}`: {inv_str}",
                     param.name
                 ));
-                body_code.push_str(&format!("    debug_assert!({inv_str}, {msg});\n"));
+                let bindings: Vec<String> = non_copy_params
+                    .iter()
+                    .filter(|p_name| expr_mentions_ident(&inv, p_name))
+                    .map(|p_name| format!("let {p_name} = {p_name}.clone();"))
+                    .collect();
+                body_code.push_str(&format_debug_assert(&inv_str, &msg, &bindings, false));
                 has_entry_checks = true;
             }
         }
@@ -335,7 +347,12 @@ fn transpile_function(
     for req in &runtime_requires {
         let req_str = transpile_expr(req, &ctx)?;
         let msg = format_assert_message(&format!("requires clause failed: {req_str}"));
-        body_code.push_str(&format!("    debug_assert!({req_str}, {msg});\n"));
+        let bindings: Vec<String> = non_copy_params
+            .iter()
+            .filter(|p_name| expr_mentions_ident(req, p_name))
+            .map(|p_name| format!("let {p_name} = {p_name}.clone();"))
+            .collect();
+        body_code.push_str(&format_debug_assert(&req_str, &msg, &bindings, false));
         has_entry_checks = true;
     }
 
@@ -358,6 +375,28 @@ fn transpile_function(
             Vec::new()
         };
 
+    // Snapshot non-Copy parameters referenced by postconditions/return invariants before body runs.
+    let pre_snapshot_params: Vec<&str> = non_copy_params
+        .iter()
+        .copied()
+        .filter(|p_name| {
+            *p_name != "result"
+                && (runtime_ensures
+                    .iter()
+                    .any(|ens| expr_mentions_ident(ens, p_name))
+                    || runtime_return_invariants
+                        .iter()
+                        .any(|(_, inv)| expr_mentions_ident(inv, p_name)))
+        })
+        .collect();
+    for p_name in &pre_snapshot_params {
+        body_code.push_str(&format!(
+            "    #[cfg(debug_assertions)]\n    let __axiom_pre_{p_name} = {p_name}.clone();\n"
+        ));
+    }
+
+    let return_is_non_copy = !is_copy_type(&function.return_type, module, &mut HashSet::new());
+
     let body_expr = transpile_expr(&function.body, &ctx)?;
     if runtime_ensures.is_empty() && runtime_return_invariants.is_empty() {
         if !has_entry_checks {
@@ -374,14 +413,42 @@ fn transpile_function(
         for ens in &runtime_ensures {
             let ens_str = transpile_expr(ens, &ctx)?;
             let msg = format_assert_message(&format!("ensures clause failed: {ens_str}"));
-            body_code.push_str(&format!("    debug_assert!({ens_str}, {msg});\n"));
+            let mut bindings: Vec<String> = pre_snapshot_params
+                .iter()
+                .filter(|p_name| expr_mentions_ident(ens, p_name))
+                .map(|p_name| format!("let {p_name} = __axiom_pre_{p_name}.clone();"))
+                .collect();
+            let uses_pre_snapshot = !bindings.is_empty();
+            if return_is_non_copy && expr_mentions_ident(ens, "result") {
+                bindings.push("let result = result.clone();".to_string());
+            }
+            body_code.push_str(&format_debug_assert(
+                &ens_str,
+                &msg,
+                &bindings,
+                uses_pre_snapshot,
+            ));
         }
         for (rec_name, inv) in &runtime_return_invariants {
             let inv_str = transpile_expr(inv, &ctx)?;
             let msg = format_assert_message(&format!(
                 "return type invariant failed for `{rec_name}`: {inv_str}"
             ));
-            body_code.push_str(&format!("    debug_assert!({inv_str}, {msg});\n"));
+            let mut bindings: Vec<String> = pre_snapshot_params
+                .iter()
+                .filter(|p_name| expr_mentions_ident(inv, p_name))
+                .map(|p_name| format!("let {p_name} = __axiom_pre_{p_name}.clone();"))
+                .collect();
+            let uses_pre_snapshot = !bindings.is_empty();
+            if return_is_non_copy && expr_mentions_ident(inv, "result") {
+                bindings.push("let result = result.clone();".to_string());
+            }
+            body_code.push_str(&format_debug_assert(
+                &inv_str,
+                &msg,
+                &bindings,
+                uses_pre_snapshot,
+            ));
         }
         body_code.push_str("    result\n");
     }
@@ -391,6 +458,34 @@ fn transpile_function(
         function.name,
         rust_type(&function.return_type)
     ))
+}
+
+fn format_debug_assert(cond_str: &str, msg: &str, bindings: &[String], cfg_gate: bool) -> String {
+    let gate = if cfg_gate {
+        "    #[cfg(debug_assertions)]\n"
+    } else {
+        ""
+    };
+    if bindings.is_empty() {
+        format!("{gate}    debug_assert!({cond_str}, {msg});\n")
+    } else {
+        let mut out = format!("{gate}    debug_assert!({{\n");
+        for binding in bindings {
+            out.push_str(&format!("        {binding}\n"));
+        }
+        out.push_str(&format!("        {cond_str}\n    }}, {msg});\n"));
+        out
+    }
+}
+
+fn expr_mentions_ident(expr: &Expr, target_name: &str) -> bool {
+    let mut found = false;
+    axiom_ast::visit_expr(expr, &mut |node| {
+        if matches!(node, Expr::Ident(id) if id == target_name) {
+            found = true;
+        }
+    });
+    found
 }
 
 fn format_assert_message(msg: &str) -> String {
@@ -807,7 +902,11 @@ fn transpile_expr_with_prec(
                             .join(", ");
                         return Ok(format!("{handler_name}.{field}({args_str})"));
                     }
-                    if ctx.enum_names.iter().any(|&e| e == target_name) {
+                    let is_user_enum = ctx.enum_names.iter().any(|&e| e == target_name);
+                    let is_builtin_variant = ctx.type_env.lookup(target_name).is_none()
+                        && ((target_name == "Option" && field == "Some")
+                            || (target_name == "Result" && matches!(field.as_str(), "Ok" | "Err")));
+                    if is_user_enum || is_builtin_variant {
                         let args_str = args
                             .iter()
                             .map(|a| transpile_expr(a, ctx))
@@ -856,6 +955,12 @@ fn transpile_expr_with_prec(
                 {
                     let handler_name = camel_to_snake(target_name);
                     return Ok(format!("{handler_name}.{field}"));
+                }
+                if target_name == "Option"
+                    && field == "None"
+                    && ctx.type_env.lookup(target_name).is_none()
+                {
+                    return Ok("Option::None".to_string());
                 }
             }
             let target_str = transpile_expr_with_prec(target, ctx, PREC_ATOM)?;
@@ -961,6 +1066,35 @@ fn resolve_is_pattern(left: &Expr, right: &Expr, ctx: &TranspileContext) -> Opti
                                 });
                             }
                         }
+                    }
+                }
+                if !ctx.enum_names.contains(&enum_name.as_str()) {
+                    match (enum_name.as_str(), field.as_str()) {
+                        ("Option", "Some")
+                            if left_ty.is_none()
+                                || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Option" || s.starts_with("Option<")) =>
+                        {
+                            return Some("Option::Some(..)".into());
+                        }
+                        ("Option", "None")
+                            if left_ty.is_none()
+                                || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Option" || s.starts_with("Option<")) =>
+                        {
+                            return Some("Option::None".into());
+                        }
+                        ("Result", "Ok")
+                            if left_ty.is_none()
+                                || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Result" || s.starts_with("Result<")) =>
+                        {
+                            return Some("Result::Ok(..)".into());
+                        }
+                        ("Result", "Err")
+                            if left_ty.is_none()
+                                || matches!(left_ty, Some(Type::Custom(ref s)) if s == "Result" || s.starts_with("Result<")) =>
+                        {
+                            return Some("Result::Err(..)".into());
+                        }
+                        _ => {}
                     }
                 }
             }
