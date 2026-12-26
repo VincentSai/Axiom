@@ -1,5 +1,6 @@
 //! Content-addressed, offline-auditable proof certificates for Axiom verification runs.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,13 @@ pub struct CertSolverInfo {
     pub sha256: Option<String>,
 }
 
+/// Digest record for an imported dependency file covered by a [`CertifiedFile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertifiedImport {
+    pub path: String,
+    pub source_sha256: String,
+}
+
 /// Per-function verification and contract-strength evidence inside a [`CertifiedFile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertifiedFunction {
@@ -33,6 +41,10 @@ pub struct CertifiedFunction {
     pub mutants_killed: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mutants_tested: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants_equivalent: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants_total_generated: Option<usize>,
 }
 
 /// Per-file source digest and function evidence inside a [`ProofCertificate`].
@@ -42,6 +54,8 @@ pub struct CertifiedFile {
     pub source_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ast_module_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_files: Vec<CertifiedImport>,
     pub functions: Vec<CertifiedFunction>,
 }
 
@@ -89,6 +103,26 @@ pub fn source_ast_module_hash(source: &str) -> Option<String> {
     axiom_parser::parse_module(source)
         .ok()
         .map(|module| compute_module_hash(&module).as_str().to_owned())
+}
+
+/// Loads an Axiom entry file together with its transitive `import`s and returns
+/// the canonical `#mod_<sha256>` hash of the merged AST module, if loadable.
+pub fn source_ast_module_hash_for_path(path: &Path) -> Option<String> {
+    axiom_parser::load_module_with_imports(path)
+        .ok()
+        .map(|(m, _)| compute_module_hash(&m).as_str().to_owned())
+}
+
+fn resolve_cert_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
+    let raw_path = Path::new(raw);
+    if raw_path.is_relative() {
+        match base_dir {
+            Some(dir) => dir.join(raw_path),
+            None => raw_path.to_path_buf(),
+        }
+    } else {
+        raw_path.to_path_buf()
+    }
 }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
@@ -225,15 +259,7 @@ pub fn audit_certificate_with_policy(
         failures.push("certificate contains no certified files (fail-closed)".to_owned());
     }
     for file in &cert.files {
-        let raw_path = Path::new(&file.path);
-        let resolved = if raw_path.is_relative() {
-            match &opts.base_dir {
-                Some(dir) => dir.join(raw_path),
-                None => raw_path.to_path_buf(),
-            }
-        } else {
-            raw_path.to_path_buf()
-        };
+        let resolved = resolve_cert_path(&file.path, opts.base_dir.as_deref());
 
         let bytes = match fs::read(&resolved) {
             Ok(bytes) => bytes,
@@ -257,17 +283,87 @@ pub fn audit_certificate_with_policy(
             ));
         }
 
-        if let Some(expected_ast_hash) = &file.ast_module_hash {
-            if let Some(actual_ast_hash) = std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(source_ast_module_hash)
-            {
-                if actual_ast_hash != *expected_ast_hash {
+        let mut recorded_import_canonicals = HashSet::new();
+        for imp in &file.imported_files {
+            let imp_resolved = resolve_cert_path(&imp.path, opts.base_dir.as_deref());
+            let imp_bytes = match fs::read(&imp_resolved) {
+                Ok(bytes) => bytes,
+                Err(err) => {
                     files_match = false;
                     failures.push(format!(
-                        "ast_module_hash mismatch for `{}` (recorded `{expected_ast_hash}`, actual `{actual_ast_hash}`)",
-                        file.path
+                        "failed to read imported file `{}` of `{}` (resolved `{}`): {err}",
+                        imp.path,
+                        file.path,
+                        imp_resolved.display()
                     ));
+                    continue;
+                }
+            };
+
+            let actual_imp_sha = sha256_hex(&imp_bytes);
+            if !actual_imp_sha.eq_ignore_ascii_case(&imp.source_sha256) {
+                files_match = false;
+                failures.push(format!(
+                    "imported file source_sha256 mismatch for `{}` of `{}` (recorded `{}`, actual `{actual_imp_sha}`)",
+                    imp.path, file.path, imp.source_sha256
+                ));
+            }
+
+            match fs::canonicalize(&imp_resolved) {
+                Ok(canon) => {
+                    recorded_import_canonicals.insert(canon);
+                }
+                Err(err) => {
+                    files_match = false;
+                    failures.push(format!(
+                        "failed to canonicalize imported file `{}` of `{}` (resolved `{}`): {err}",
+                        imp.path,
+                        file.path,
+                        imp_resolved.display()
+                    ));
+                }
+            }
+        }
+
+        match axiom_parser::load_module_with_imports(&resolved) {
+            Err(err) => {
+                files_match = false;
+                failures.push(format!("failed to load imports for `{}`: {err}", file.path));
+            }
+            Ok((merged_module, loaded_paths)) => {
+                match fs::canonicalize(&resolved) {
+                    Ok(canonical_entry) => {
+                        for dep in loaded_paths {
+                            if dep != canonical_entry && !recorded_import_canonicals.contains(&dep)
+                            {
+                                files_match = false;
+                                failures.push(format!(
+                                    "imported dependency `{}` of `{}` is not recorded in certificate imported_files",
+                                    dep.display(),
+                                    file.path
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        files_match = false;
+                        failures.push(format!(
+                            "failed to canonicalize certified file `{}` (resolved `{}`): {err}",
+                            file.path,
+                            resolved.display()
+                        ));
+                    }
+                }
+
+                if let Some(expected_ast_hash) = &file.ast_module_hash {
+                    let actual_ast_hash = compute_module_hash(&merged_module);
+                    if actual_ast_hash.as_str() != expected_ast_hash {
+                        files_match = false;
+                        failures.push(format!(
+                            "ast_module_hash mismatch for `{}` (recorded `{expected_ast_hash}`, actual `{actual_ast_hash}`)",
+                            file.path
+                        ));
+                    }
                 }
             }
         }
@@ -319,18 +415,33 @@ pub fn audit_certificate_with_policy(
             }
             let status_ok = func.falsification_status.as_deref() == Some("Strong");
             let tested = func.mutants_tested.unwrap_or(0);
+            let equivalent = func.mutants_equivalent.unwrap_or(0);
             let killed_ok = tested > 0 && func.mutants_killed == func.mutants_tested;
-            if !status_ok || !killed_ok {
+            let not_truncated = match func.mutants_total_generated {
+                Some(total) => tested.saturating_add(equivalent) >= total,
+                None => true,
+            };
+            if !status_ok || !killed_ok || !not_truncated {
                 all_strong = false;
                 if opts.require_strong {
-                    failures.push(format!(
-                        "contracted function `{}` in `{}` is not mutation-strong (falsification_status={:?}, killed={:?}, tested={:?})",
-                        func.name,
-                        file.path,
-                        func.falsification_status,
-                        func.mutants_killed,
-                        func.mutants_tested
-                    ));
+                    if !not_truncated {
+                        failures.push(format!(
+                            "contracted function `{}` in `{}` has truncated mutation coverage (tested={tested}, equivalent={equivalent}, total_generated={:?})",
+                            func.name,
+                            file.path,
+                            func.mutants_total_generated
+                        ));
+                    }
+                    if !status_ok || !killed_ok {
+                        failures.push(format!(
+                            "contracted function `{}` in `{}` is not mutation-strong (falsification_status={:?}, killed={:?}, tested={:?})",
+                            func.name,
+                            file.path,
+                            func.falsification_status,
+                            func.mutants_killed,
+                            func.mutants_tested
+                        ));
+                    }
                 }
             }
         }
@@ -427,6 +538,7 @@ mod tests {
                 path: filename.to_owned(),
                 source_sha256,
                 ast_module_hash,
+                imported_files: Vec::new(),
                 functions: vec![CertifiedFunction {
                     name: "inc".to_owned(),
                     status: "Proved".to_owned(),
@@ -435,6 +547,8 @@ mod tests {
                     falsification_status: Some("Strong".to_owned()),
                     mutants_killed: Some(3),
                     mutants_tested: Some(3),
+                    mutants_equivalent: None,
+                    mutants_total_generated: None,
                 }],
             }],
             certificate_sha256: String::new(),
@@ -755,6 +869,8 @@ fn inc(x: Int) -> Int
             falsification_status: None,
             mutants_killed: None,
             mutants_tested: None,
+            mutants_equivalent: None,
+            mutants_total_generated: None,
         });
         sampled_strict = sampled_strict.seal();
         let report = audit_certificate(
@@ -795,6 +911,261 @@ fn inc(x: Int) -> Int
         );
         assert!(!skipped_report.passed);
         assert!(!skipped_report.facts.all_proved);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const HELPER_SOURCE: &str = r#"
+fn add_one(x: Int) -> Int
+    requires { x >= 0 }
+    ensures { result == x + 1 }
+{
+    x + 1
+}
+"#;
+
+    const MAIN_WITH_IMPORT_SOURCE: &str = r#"
+import "helper.ax";
+
+fn inc_twice(x: Int) -> Int
+    requires { x >= 0 }
+    ensures { result == x + 2 }
+{
+    add_one(add_one(x))
+}
+"#;
+
+    fn make_multifile_cert(dir: &Path) -> ProofCertificate {
+        let helper_path = dir.join("helper.ax");
+        let main_path = dir.join("main.ax");
+        fs::write(&helper_path, HELPER_SOURCE.as_bytes()).expect("write helper.ax");
+        fs::write(&main_path, MAIN_WITH_IMPORT_SOURCE.as_bytes()).expect("write main.ax");
+
+        let ast_module_hash = source_ast_module_hash_for_path(&main_path);
+        assert!(ast_module_hash.is_some());
+
+        ProofCertificate {
+            schema_version: String::new(),
+            axiom_version: "1.2.0".to_owned(),
+            verification_profile: CURRENT_VERIFICATION_PROFILE.to_owned(),
+            verification_profile_hash: current_verification_profile_hash().as_str().to_owned(),
+            solver: CertSolverInfo {
+                name: "z3".to_owned(),
+                version: "4.13.0".to_owned(),
+                sha256: Some(VALID_SOLVER_SHA.to_owned()),
+            },
+            strict: true,
+            contract_strength_checked: true,
+            files: vec![CertifiedFile {
+                path: "main.ax".to_owned(),
+                source_sha256: sha256_hex(MAIN_WITH_IMPORT_SOURCE.as_bytes()),
+                ast_module_hash,
+                imported_files: vec![CertifiedImport {
+                    path: "helper.ax".to_owned(),
+                    source_sha256: sha256_hex(HELPER_SOURCE.as_bytes()),
+                }],
+                functions: vec![CertifiedFunction {
+                    name: "inc_twice".to_owned(),
+                    status: "Proved".to_owned(),
+                    has_contracts: true,
+                    obligations_checked: 2,
+                    falsification_status: Some("Strong".to_owned()),
+                    mutants_killed: Some(3),
+                    mutants_tested: Some(3),
+                    mutants_equivalent: Some(0),
+                    mutants_total_generated: Some(3),
+                }],
+            }],
+            certificate_sha256: String::new(),
+        }
+        .seal()
+    }
+
+    #[test]
+    fn multifile_certificate_passes_when_untouched() {
+        let dir = unique_temp_dir("multifile_ok");
+        let cert = make_multifile_cert(&dir);
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(report.passed, "expected pass, got: {report:?}");
+        assert!(report.failures.is_empty());
+        assert!(report.facts.files_match);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multifile_certificate_fails_when_imported_file_modified() {
+        let dir = unique_temp_dir("multifile_tampered_imp");
+        let cert = make_multifile_cert(&dir);
+        fs::write(
+            dir.join("helper.ax"),
+            HELPER_SOURCE.replace("x + 1", "x + 2").as_bytes(),
+        )
+        .expect("tamper helper.ax");
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("imported file source_sha256 mismatch")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multifile_certificate_fails_when_imported_file_omitted() {
+        let dir = unique_temp_dir("multifile_omitted_imp");
+        let mut cert = make_multifile_cert(&dir);
+        cert.files[0].imported_files.clear();
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("is not recorded in certificate imported_files")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multifile_certificate_fails_when_ast_module_hash_is_wrong_merged_module() {
+        let dir = unique_temp_dir("multifile_wrong_ast");
+        let mut cert = make_multifile_cert(&dir);
+        // Hash of only the unmerged entry module does not match the merged module hash.
+        cert.files[0].ast_module_hash = source_ast_module_hash(MAIN_WITH_IMPORT_SOURCE);
+        cert = cert.seal();
+
+        let report = audit_certificate(
+            &cert,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!report.passed);
+        assert!(!report.facts.files_match);
+        assert!(report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("ast_module_hash mismatch")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_strong_rejects_truncated_and_accepts_full_with_equivalents() {
+        let dir = unique_temp_dir("mutation_truncation");
+
+        // Truncated without equivalents: 1 tested < 5 generated
+        let mut truncated = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        truncated.files[0].functions[0].mutants_tested = Some(1);
+        truncated.files[0].functions[0].mutants_killed = Some(1);
+        truncated.files[0].functions[0].mutants_equivalent = None;
+        truncated.files[0].functions[0].mutants_total_generated = Some(5);
+        truncated = truncated.seal();
+
+        let trunc_report = audit_certificate(
+            &truncated,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!trunc_report.passed);
+        assert!(!trunc_report.facts.all_strong);
+        assert!(trunc_report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("truncated mutation coverage")));
+
+        // Truncated even with equivalents: 1 tested + 2 equivalent < 5 generated
+        let mut trunc_eq = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        trunc_eq.files[0].functions[0].mutants_tested = Some(1);
+        trunc_eq.files[0].functions[0].mutants_killed = Some(1);
+        trunc_eq.files[0].functions[0].mutants_equivalent = Some(2);
+        trunc_eq.files[0].functions[0].mutants_total_generated = Some(5);
+        trunc_eq = trunc_eq.seal();
+
+        let trunc_eq_report = audit_certificate(
+            &trunc_eq,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!trunc_eq_report.passed);
+        assert!(!trunc_eq_report.facts.all_strong);
+        assert!(trunc_eq_report
+            .failures
+            .iter()
+            .any(|msg| msg.contains("truncated mutation coverage")));
+
+        // Non-truncated with equivalents: 2 tested + 1 equivalent == 3 generated
+        let mut full_eq = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        full_eq.files[0].functions[0].mutants_tested = Some(2);
+        full_eq.files[0].functions[0].mutants_killed = Some(2);
+        full_eq.files[0].functions[0].mutants_equivalent = Some(1);
+        full_eq.files[0].functions[0].mutants_total_generated = Some(3);
+        full_eq = full_eq.seal();
+
+        let full_eq_report = audit_certificate(
+            &full_eq,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(
+            full_eq_report.passed,
+            "expected pass with equivalents covering total, got: {full_eq_report:?}"
+        );
+        assert!(full_eq_report.facts.all_strong);
+        assert!(full_eq_report.failures.is_empty());
+
+        // Zero total generated with zero tested must still fail require_strong
+        let mut zero_total = make_valid_cert(&dir, "inc.ax", SAMPLE_SOURCE);
+        zero_total.files[0].functions[0].mutants_tested = Some(0);
+        zero_total.files[0].functions[0].mutants_killed = Some(0);
+        zero_total.files[0].functions[0].mutants_equivalent = Some(0);
+        zero_total.files[0].functions[0].mutants_total_generated = Some(0);
+        zero_total = zero_total.seal();
+
+        let zero_total_report = audit_certificate(
+            &zero_total,
+            &CertAuditOptions {
+                base_dir: Some(dir.clone()),
+                require_strong: true,
+                pinned_solver_sha256: None,
+            },
+        );
+        assert!(!zero_total_report.passed);
+        assert!(!zero_total_report.facts.all_strong);
 
         let _ = fs::remove_dir_all(&dir);
     }
