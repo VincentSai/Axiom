@@ -2,9 +2,20 @@
 
 A validated **15-task tiered typed-hole (`?hole`) benchmark suite** and **stdlib-only cross-platform runner** designed to measure real LLM code synthesis and Z3 counterexample-guided self-healing (`pass@1`, `healed_pass@k`, `healing_lift`).
 
-> **Honesty Guarantee — No Fabricated Scores**
+> **Honesty Guarantee — Real Live Results Only**
 >
-> No real LLM benchmark score is recorded in this repository until this suite is executed against a live LLM endpoint (Ollama, OpenAI, Anthropic, Gemini, or an OpenAI-compatible server). The runner refuses `--engine mock` by default; passing `--dry-run-mock` is strictly for pipeline plumbing checks and stamps all outputs with `DRY-RUN ONLY (MOCK ENGINE — NOT A REAL LLM)`.
+> All recorded scores below were generated directly against live LLM endpoints using `target/release/axiom.exe` with strict Z3 SMT verification (`--strict`, `max_steps = 3`, `timeout_secs = 60`). The runner refuses `--engine mock` by default; passing `--dry-run-mock` is strictly for pipeline plumbing checks and stamps all outputs with `DRY-RUN ONLY (MOCK ENGINE — NOT A REAL LLM)`.
+
+## Recorded Live Benchmark Runs (2026-12-27, commit `d7714e5`)
+
+| Engine | Model | `pass@1` | `healed_pass@3` | `healing_lift` | Avg Steps | Avg Latency | Reports |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `gemini` | `gemini-3.5-flash-lite` | 13/15 (86.7%) | **15/15 (100.0%)** | +2 (+13.3 pp) | 1.13 | 2253 ms | [MD](./results_gemini_3_5_flash_lite.md) / [JSON](./results_gemini_3_5_flash_lite.json) |
+| `openai-compat` (ChatAnywhere) | `gpt-4o-mini` | 12/15 (80.0%) | **14/15 (93.3%)** | +2 (+13.3 pp) | 1.27 | 3630 ms | [MD](./results_gpt_4o_mini_chatanywhere.md) / [JSON](./results_gpt_4o_mini_chatanywhere.json) |
+
+### Key Self-Healing Observations
+- **Gemini `gemini-3.5-flash-lite`**: Solved 13/15 on step 1; both `09_nested_order_invariant` and `10_ghost_spec_balance` failed step 1 with a parse error from type-prefixed record spread (`Order { ...order, ... }` / `Vault { ...v, ... }`) and self-healed on step 2 to 15/15 `PROVED`.
+- **ChatAnywhere `gpt-4o-mini`**: Solved 12/15 on step 1; `14_overflow_safe_midpoint` self-healed from a real Z3 SMT counterexample (`safe_midpoint::ensures_2` failed at `lo=0, hi=1` due to an off-by-one ceiling midpoint `+ 1`), `11_enum_state_transition` self-healed from tuple matching `match (status, event)` to nested `match`, and `10_ghost_spec_balance` exhausted 3 steps attempting unsupported record-pattern destructuring (`match v { Vault { ... } => ... }`).
 
 ## Files
 
