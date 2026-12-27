@@ -546,13 +546,7 @@ fn fail_closed_unsupported_option_and_result_payloads() {
         }
     "#;
     let module = parse_module(src).expect("parse fail_closed module");
-    for name in [
-        "opt_float",
-        "res_float",
-        "opt_string",
-        "res_string",
-        "opt_list",
-    ] {
+    for name in ["opt_float", "res_float", "opt_string", "res_string"] {
         let f = module.functions.iter().find(|f| f.name == name).unwrap();
         let res = verify_function_in_module(f, &module);
         assert!(
@@ -560,6 +554,17 @@ fn fail_closed_unsupported_option_and_result_payloads() {
             "expected Skipped (fail-closed) for `{name}`, got {res:?}"
         );
     }
+
+    let opt_list_fn = module
+        .functions
+        .iter()
+        .find(|f| f.name == "opt_list")
+        .unwrap();
+    let opt_list_res = verify_function_in_module(opt_list_fn, &module);
+    assert!(
+        opt_list_res.is_proved(),
+        "expected opt_list (Option<List<Int>>) Proved, got {opt_list_res:?}"
+    );
 
     let ok_fn = module
         .functions

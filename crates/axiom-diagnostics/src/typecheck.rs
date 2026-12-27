@@ -415,7 +415,13 @@ pub fn validate_module_declarations_and_invariants(
             }
             for (i, inv) in invariants.iter().enumerate() {
                 let mut inv_env = inv_base_env.clone();
-                match infer_expr_type_with_mode(inv, &mut inv_env, &ctx, true) {
+                match infer_expr_type_with_expected(
+                    inv,
+                    &mut inv_env,
+                    &ctx,
+                    true,
+                    Some(&Type::Bool),
+                ) {
                     Ok(ty) => {
                         if ty != Type::Bool {
                             return Err(TypeError {
@@ -508,7 +514,7 @@ pub fn check_function_types_with_ctx(
     // 1. Verify requires contracts evaluate to Bool
     for (i, req) in func.requires.iter().enumerate() {
         let mut req_env = env.clone();
-        match infer_expr_type_with_mode(req, &mut req_env, ctx, true) {
+        match infer_expr_type_with_expected(req, &mut req_env, ctx, true, Some(&Type::Bool)) {
             Ok(ty) => {
                 if ty != Type::Bool {
                     return Err(TypeError {
@@ -534,7 +540,7 @@ pub fn check_function_types_with_ctx(
     for (i, ens) in func.ensures.iter().enumerate() {
         let mut ens_env = env.clone();
         ens_env.insert("result".to_string(), func.return_type.clone());
-        match infer_expr_type_with_mode(ens, &mut ens_env, ctx, true) {
+        match infer_expr_type_with_expected(ens, &mut ens_env, ctx, true, Some(&Type::Bool)) {
             Ok(ty) => {
                 if ty != Type::Bool {
                     return Err(TypeError {
@@ -562,7 +568,13 @@ pub fn check_function_types_with_ctx(
         return Ok(());
     }
 
-    match infer_expr_type_with_mode(&func.body, &mut env, ctx, func.is_ghost) {
+    match infer_expr_type_with_expected(
+        &func.body,
+        &mut env,
+        ctx,
+        func.is_ghost,
+        Some(&func.return_type),
+    ) {
         Ok(inferred) => {
             if !is_type_compatible(&func.return_type, &inferred) {
                 return Err(TypeError {
@@ -587,11 +599,581 @@ pub fn check_function_types_with_ctx(
 
 pub use axiom_ast::expr_contains_raw;
 
+fn type_contains_wildcard(ty: &Type) -> bool {
+    if ty.is_wildcard() {
+        return true;
+    }
+    if let Some(inner) = ty.as_option_inner() {
+        return type_contains_wildcard(&inner);
+    }
+    if let Some((ok, err)) = ty.as_result_parts() {
+        return type_contains_wildcard(&ok) || type_contains_wildcard(&err);
+    }
+    if let Some(inner) = ty.as_list_inner() {
+        return type_contains_wildcard(&inner);
+    }
+    false
+}
+
+fn expr_may_produce_wildcard(expr: &Expr) -> bool {
+    match expr {
+        Expr::ListLit(elems) => elems.is_empty() || elems.iter().any(expr_may_produce_wildcard),
+        Expr::Ident(name) => name == "None",
+        Expr::FieldAccess { target, field } => {
+            field == "None" && matches!(target.as_ref(), Expr::Ident(en) if en == "Option")
+        }
+        Expr::Call { callee, args } => {
+            let is_res_or_opt = match callee.as_ref() {
+                Expr::Ident(name) => matches!(name.as_str(), "Ok" | "Err" | "Some"),
+                Expr::FieldAccess { target, field } => matches!(
+                    target.as_ref(),
+                    Expr::Ident(en)
+                        if (en == "Result" && matches!(field.as_str(), "Ok" | "Err"))
+                            || (en == "Option" && field == "Some")
+                ),
+                _ => false,
+            };
+            is_res_or_opt || args.iter().any(expr_may_produce_wildcard)
+        }
+        Expr::Block { .. } | Expr::Match { .. } => true,
+        _ => false,
+    }
+}
+
+fn pattern_binds_ident(pattern: &Pattern, name: &str) -> bool {
+    match pattern {
+        Pattern::Ident(id) => id == name,
+        Pattern::Variant { fields, .. } => fields.iter().any(|f| pattern_binds_ident(f, name)),
+        Pattern::Wildcard | Pattern::Literal(_) => false,
+    }
+}
+
+fn infer_best_effort(
+    expr: &Expr,
+    env: &HashMap<String, Type>,
+    ctx: &ModuleContext,
+    allow_ghost: bool,
+) -> Option<Type> {
+    let mut tmp = env.clone();
+    infer_expr_type_with_expected(expr, &mut tmp, ctx, allow_ghost, None).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ident_constraints_in_block(
+    name: &str,
+    stmts: &[Expr],
+    tail: Option<&Expr>,
+    expected_ty: Option<&Type>,
+    env: &HashMap<String, Type>,
+    ctx: &ModuleContext,
+    allow_ghost: bool,
+    out: &mut Vec<Type>,
+) {
+    let mut local_env = env.clone();
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let Expr::Let { name: lhs, value } = stmt {
+            if let Expr::Ident(id) = value.as_ref() {
+                if id == name {
+                    collect_ident_constraints_in_block(
+                        lhs,
+                        &stmts[i + 1..],
+                        tail,
+                        expected_ty,
+                        &local_env,
+                        ctx,
+                        allow_ghost,
+                        out,
+                    );
+                }
+            } else {
+                collect_ident_constraints_in_expr(
+                    name,
+                    value,
+                    None,
+                    &local_env,
+                    ctx,
+                    allow_ghost,
+                    out,
+                );
+            }
+            if lhs == name {
+                return;
+            }
+            if let Some(v_ty) = infer_best_effort(value, &local_env, ctx, allow_ghost) {
+                local_env.insert(lhs.clone(), v_ty);
+            }
+        } else {
+            collect_ident_constraints_in_expr(name, stmt, None, &local_env, ctx, allow_ghost, out);
+        }
+    }
+    if let Some(t) = tail {
+        collect_ident_constraints_in_expr(name, t, expected_ty, &local_env, ctx, allow_ghost, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ident_constraints_in_expr(
+    name: &str,
+    expr: &Expr,
+    expected_ty: Option<&Type>,
+    env: &HashMap<String, Type>,
+    ctx: &ModuleContext,
+    allow_ghost: bool,
+    out: &mut Vec<Type>,
+) {
+    match expr {
+        Expr::Ident(id) if id == name => {
+            if let Some(exp) = expected_ty {
+                out.push(exp.clone());
+            }
+        }
+        Expr::Block { statements, tail } => {
+            collect_ident_constraints_in_block(
+                name,
+                statements,
+                tail.as_deref(),
+                expected_ty,
+                env,
+                ctx,
+                allow_ghost,
+                out,
+            );
+        }
+        Expr::Match { target, arms } => {
+            collect_ident_constraints_in_expr(name, target, None, env, ctx, allow_ghost, out);
+            for arm in arms {
+                if !pattern_binds_ident(&arm.pattern, name) {
+                    collect_ident_constraints_in_expr(
+                        name,
+                        &arm.body,
+                        expected_ty,
+                        env,
+                        ctx,
+                        allow_ghost,
+                        out,
+                    );
+                }
+            }
+        }
+        Expr::Call { callee, args } => {
+            if let Expr::Ident(callee_name) = callee.as_ref() {
+                if !env.contains_key(callee_name) {
+                    if let Some((param_tys, _)) = ctx.functions.get(callee_name) {
+                        for (arg, param_ty) in args.iter().zip(param_tys) {
+                            collect_ident_constraints_in_expr(
+                                name,
+                                arg,
+                                Some(param_ty),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                    for variants in ctx.enums.values() {
+                        if let Some(field_tys) = variants.get(callee_name) {
+                            for (arg, field_ty) in args.iter().zip(field_tys) {
+                                collect_ident_constraints_in_expr(
+                                    name,
+                                    arg,
+                                    Some(field_ty),
+                                    env,
+                                    ctx,
+                                    allow_ghost,
+                                    out,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    match (callee_name.as_str(), args.as_slice()) {
+                        ("Some", [arg]) => {
+                            let inner = expected_ty.and_then(Type::as_option_inner);
+                            collect_ident_constraints_in_expr(
+                                name,
+                                arg,
+                                inner.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
+                        ("Ok", [arg]) => {
+                            let ok_ty = expected_ty
+                                .and_then(Type::as_result_parts)
+                                .map(|(ok, _)| ok);
+                            collect_ident_constraints_in_expr(
+                                name,
+                                arg,
+                                ok_ty.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
+                        ("Err", [arg]) => {
+                            let err_ty = expected_ty
+                                .and_then(Type::as_result_parts)
+                                .map(|(_, err)| err);
+                            collect_ident_constraints_in_expr(
+                                name,
+                                arg,
+                                err_ty.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
+                        ("push", [xs, val]) => {
+                            let xs_exp = expected_ty
+                                .filter(|t| t.as_list_inner().is_some())
+                                .cloned()
+                                .or_else(|| {
+                                    infer_best_effort(val, env, ctx, allow_ghost)
+                                        .map(Type::make_list)
+                                });
+                            let val_exp = expected_ty.and_then(Type::as_list_inner).or_else(|| {
+                                infer_best_effort(xs, env, ctx, allow_ghost)
+                                    .and_then(|t| t.as_list_inner())
+                            });
+                            collect_ident_constraints_in_expr(
+                                name,
+                                xs,
+                                xs_exp.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            collect_ident_constraints_in_expr(
+                                name,
+                                val,
+                                val_exp.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
+                        ("concat", [xs, ys]) => {
+                            let xs_exp = expected_ty
+                                .filter(|t| t.as_list_inner().is_some())
+                                .cloned()
+                                .or_else(|| {
+                                    infer_best_effort(ys, env, ctx, allow_ghost)
+                                        .filter(|t| t.as_list_inner().is_some())
+                                });
+                            let ys_exp = expected_ty
+                                .filter(|t| t.as_list_inner().is_some())
+                                .cloned()
+                                .or_else(|| {
+                                    infer_best_effort(xs, env, ctx, allow_ghost)
+                                        .filter(|t| t.as_list_inner().is_some())
+                                });
+                            collect_ident_constraints_in_expr(
+                                name,
+                                xs,
+                                xs_exp.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            collect_ident_constraints_in_expr(
+                                name,
+                                ys,
+                                ys_exp.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Expr::FieldAccess { target, field } = callee.as_ref() {
+                if let Expr::Ident(target_name) = target.as_ref() {
+                    if !env.contains_key(target_name) {
+                        if let Some(variants) = ctx.enums.get(target_name) {
+                            if let Some(field_tys) = variants.get(field) {
+                                for (arg, field_ty) in args.iter().zip(field_tys) {
+                                    collect_ident_constraints_in_expr(
+                                        name,
+                                        arg,
+                                        Some(field_ty),
+                                        env,
+                                        ctx,
+                                        allow_ghost,
+                                        out,
+                                    );
+                                }
+                                return;
+                            }
+                        } else if let Some(ops) = ctx.effects.get(target_name) {
+                            if let Some((param_tys, _)) = ops.get(field) {
+                                for (arg, param_ty) in args.iter().zip(param_tys) {
+                                    collect_ident_constraints_in_expr(
+                                        name,
+                                        arg,
+                                        Some(param_ty),
+                                        env,
+                                        ctx,
+                                        allow_ghost,
+                                        out,
+                                    );
+                                }
+                                return;
+                            }
+                        } else if args.len() == 1 {
+                            match (target_name.as_str(), field.as_str()) {
+                                ("Option", "Some") => {
+                                    let inner = expected_ty.and_then(Type::as_option_inner);
+                                    collect_ident_constraints_in_expr(
+                                        name,
+                                        &args[0],
+                                        inner.as_ref(),
+                                        env,
+                                        ctx,
+                                        allow_ghost,
+                                        out,
+                                    );
+                                    return;
+                                }
+                                ("Result", "Ok") => {
+                                    let ok_ty = expected_ty
+                                        .and_then(Type::as_result_parts)
+                                        .map(|(ok, _)| ok);
+                                    collect_ident_constraints_in_expr(
+                                        name,
+                                        &args[0],
+                                        ok_ty.as_ref(),
+                                        env,
+                                        ctx,
+                                        allow_ghost,
+                                        out,
+                                    );
+                                    return;
+                                }
+                                ("Result", "Err") => {
+                                    let err_ty = expected_ty
+                                        .and_then(Type::as_result_parts)
+                                        .map(|(_, err)| err);
+                                    collect_ident_constraints_in_expr(
+                                        name,
+                                        &args[0],
+                                        err_ty.as_ref(),
+                                        env,
+                                        ctx,
+                                        allow_ghost,
+                                        out,
+                                    );
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            collect_ident_constraints_in_expr(name, callee, None, env, ctx, allow_ghost, out);
+            for arg in args {
+                collect_ident_constraints_in_expr(name, arg, None, env, ctx, allow_ghost, out);
+            }
+        }
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                let lt = infer_best_effort(left, env, ctx, allow_ghost);
+                let rt = infer_best_effort(right, env, ctx, allow_ghost);
+                collect_ident_constraints_in_expr(
+                    name,
+                    left,
+                    rt.as_ref(),
+                    env,
+                    ctx,
+                    allow_ghost,
+                    out,
+                );
+                collect_ident_constraints_in_expr(
+                    name,
+                    right,
+                    lt.as_ref(),
+                    env,
+                    ctx,
+                    allow_ghost,
+                    out,
+                );
+            } else {
+                collect_ident_constraints_in_expr(name, left, None, env, ctx, allow_ghost, out);
+                collect_ident_constraints_in_expr(name, right, None, env, ctx, allow_ghost, out);
+            }
+        }
+        Expr::UnaryOp { operand, .. } => {
+            collect_ident_constraints_in_expr(name, operand, None, env, ctx, allow_ghost, out);
+        }
+        Expr::FieldAccess { target, .. } => {
+            collect_ident_constraints_in_expr(name, target, None, env, ctx, allow_ghost, out);
+        }
+        Expr::ListLit(elems) => {
+            let elem_exp = expected_ty.and_then(Type::as_list_inner);
+            for elem in elems {
+                collect_ident_constraints_in_expr(
+                    name,
+                    elem,
+                    elem_exp.as_ref(),
+                    env,
+                    ctx,
+                    allow_ghost,
+                    out,
+                );
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_ident_constraints_in_expr(name, target, None, env, ctx, allow_ghost, out);
+            collect_ident_constraints_in_expr(
+                name,
+                index,
+                Some(&Type::Int),
+                env,
+                ctx,
+                allow_ghost,
+                out,
+            );
+        }
+        Expr::RecordInit { ty_name, fields } => {
+            let rec_fields = ty_name.as_ref().and_then(|rn| ctx.records.get(rn));
+            for (f_name, f_val) in fields {
+                let f_exp = rec_fields.and_then(|fs| fs.get(f_name));
+                collect_ident_constraints_in_expr(name, f_val, f_exp, env, ctx, allow_ghost, out);
+            }
+        }
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let base_exp = ty_name.as_ref().map(|n| Type::Custom(n.clone()));
+            collect_ident_constraints_in_expr(
+                name,
+                base,
+                base_exp.as_ref(),
+                env,
+                ctx,
+                allow_ghost,
+                out,
+            );
+            let rec_fields =
+                match base_exp.or_else(|| infer_best_effort(base, env, ctx, allow_ghost)) {
+                    Some(Type::Custom(ref rn)) => ctx.records.get(rn),
+                    _ => None,
+                };
+            for (f_name, f_val) in updates {
+                let f_exp = rec_fields.and_then(|fs| fs.get(f_name));
+                collect_ident_constraints_in_expr(name, f_val, f_exp, env, ctx, allow_ghost, out);
+            }
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            collect_ident_constraints_in_expr(
+                name,
+                start,
+                Some(&Type::Int),
+                env,
+                ctx,
+                allow_ghost,
+                out,
+            );
+            collect_ident_constraints_in_expr(
+                name,
+                end,
+                Some(&Type::Int),
+                env,
+                ctx,
+                allow_ghost,
+                out,
+            );
+            if var != name {
+                collect_ident_constraints_in_expr(
+                    name,
+                    body,
+                    Some(&Type::Bool),
+                    env,
+                    ctx,
+                    allow_ghost,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_let_binding_expected_type(
+    name: &str,
+    rest: &[Expr],
+    tail: Option<&Expr>,
+    expected_ty: Option<&Type>,
+    env: &HashMap<String, Type>,
+    ctx: &ModuleContext,
+    allow_ghost: bool,
+) -> Option<Type> {
+    let mut constraints = Vec::new();
+    collect_ident_constraints_in_block(
+        name,
+        rest,
+        tail,
+        expected_ty,
+        env,
+        ctx,
+        allow_ghost,
+        &mut constraints,
+    );
+    let mut resolved: Option<Type> = None;
+    for cand in constraints {
+        resolved = match resolved {
+            None => Some(cand),
+            Some(curr) => Some(unify_inferred_types(&curr, &cand)?),
+        };
+    }
+    resolved.filter(|ty| !type_contains_wildcard(ty))
+}
+
 fn infer_expr_type_with_mode(
     expr: &Expr,
     env: &mut HashMap<String, Type>,
     ctx: &ModuleContext,
     allow_ghost: bool,
+) -> Result<Type, String> {
+    infer_expr_type_with_expected(expr, env, ctx, allow_ghost, None)
+}
+
+fn infer_expr_type_with_expected(
+    expr: &Expr,
+    env: &mut HashMap<String, Type>,
+    ctx: &ModuleContext,
+    allow_ghost: bool,
+    expected_ty: Option<&Type>,
 ) -> Result<Type, String> {
     match expr {
         Expr::Literal(Literal::Int(_)) => Ok(Type::Int),
@@ -613,7 +1195,11 @@ fn infer_expr_type_with_mode(
                 }
             }
             if name == "None" {
-                Ok(Type::make_option(Type::Custom("_".to_string())))
+                if let Some(exp) = expected_ty.filter(|t| t.as_option_inner().is_some()) {
+                    Ok(exp.clone())
+                } else {
+                    Ok(Type::make_option(Type::Custom("_".to_string())))
+                }
             } else if name == "Some" || name == "Ok" || name == "Err" {
                 Err(format!("constructor `{name}` requires 1 argument"))
             } else {
@@ -628,11 +1214,41 @@ fn infer_expr_type_with_mode(
         }
         Expr::Block { statements, tail } => {
             let mut block_env = env.clone();
-            for s in statements {
-                infer_expr_type_with_mode(s, &mut block_env, ctx, allow_ghost)?;
+            for (i, s) in statements.iter().enumerate() {
+                if let Expr::Let { name, value } = s {
+                    let hint_ty = if expr_may_produce_wildcard(value) {
+                        infer_let_binding_expected_type(
+                            name,
+                            &statements[i + 1..],
+                            tail.as_deref(),
+                            expected_ty,
+                            &block_env,
+                            ctx,
+                            allow_ghost,
+                        )
+                    } else {
+                        None
+                    };
+                    let val_ty = infer_expr_type_with_expected(
+                        value,
+                        &mut block_env,
+                        ctx,
+                        allow_ghost,
+                        hint_ty.as_ref(),
+                    )?;
+                    if type_contains_wildcard(&val_ty) {
+                        return Err(format!(
+                            "cannot infer concrete type for local binding `{name}` (inferred `{}`)",
+                            val_ty.format_canonical()
+                        ));
+                    }
+                    block_env.insert(name.clone(), val_ty);
+                } else {
+                    infer_expr_type_with_expected(s, &mut block_env, ctx, allow_ghost, None)?;
+                }
             }
             if let Some(t) = tail {
-                infer_expr_type_with_mode(t, &mut block_env, ctx, allow_ghost)
+                infer_expr_type_with_expected(t, &mut block_env, ctx, allow_ghost, expected_ty)
             } else {
                 Ok(Type::Unit)
             }
@@ -869,7 +1485,13 @@ fn infer_expr_type_with_mode(
             for arm in arms {
                 let mut arm_env = env.clone();
                 bind_pattern_types(&arm.pattern, &target_ty, &mut arm_env, ctx)?;
-                let arm_ty = infer_expr_type_with_mode(&arm.body, &mut arm_env, ctx, allow_ghost)?;
+                let arm_ty = infer_expr_type_with_expected(
+                    &arm.body,
+                    &mut arm_env,
+                    ctx,
+                    allow_ghost,
+                    expected_ty,
+                )?;
                 if let Some(ref prev_ty) = acc_ty {
                     match unify_inferred_types(prev_ty, &arm_ty) {
                         Some(unified) => acc_ty = Some(unified),
@@ -1025,6 +1647,9 @@ fn infer_expr_type_with_mode(
                 }
                 if !env.contains_key(name) {
                     if name == "Option" && field == "None" {
+                        if let Some(exp) = expected_ty.filter(|t| t.as_option_inner().is_some()) {
+                            return Ok(exp.clone());
+                        }
                         return Ok(Type::make_option(Type::Custom("_".to_string())));
                     }
                     if name == "Option" && field == "Some" {
@@ -1051,8 +1676,47 @@ fn infer_expr_type_with_mode(
         }
         Expr::Call { callee, args } => {
             let mut arg_types = Vec::new();
-            for arg in args {
-                arg_types.push(infer_expr_type_with_mode(arg, env, ctx, allow_ghost)?);
+            for (arg_idx, arg) in args.iter().enumerate() {
+                let arg_exp: Option<Type> = match callee.as_ref() {
+                    Expr::Ident(name) if !env.contains_key(name) => match name.as_str() {
+                        "Some" if arg_idx == 0 => expected_ty.and_then(Type::as_option_inner),
+                        "Ok" if arg_idx == 0 => expected_ty
+                            .and_then(Type::as_result_parts)
+                            .map(|(ok, _)| ok),
+                        "Err" if arg_idx == 0 => expected_ty
+                            .and_then(Type::as_result_parts)
+                            .map(|(_, err)| err),
+                        "push" if arg_idx == 0 => {
+                            expected_ty.filter(|t| t.as_list_inner().is_some()).cloned()
+                        }
+                        "push" if arg_idx == 1 => expected_ty.and_then(Type::as_list_inner),
+                        "concat" => expected_ty.filter(|t| t.as_list_inner().is_some()).cloned(),
+                        _ => None,
+                    },
+                    Expr::FieldAccess { target, field } => match target.as_ref() {
+                        Expr::Ident(name) if !env.contains_key(name) && arg_idx == 0 => {
+                            match (name.as_str(), field.as_str()) {
+                                ("Option", "Some") => expected_ty.and_then(Type::as_option_inner),
+                                ("Result", "Ok") => expected_ty
+                                    .and_then(Type::as_result_parts)
+                                    .map(|(ok, _)| ok),
+                                ("Result", "Err") => expected_ty
+                                    .and_then(Type::as_result_parts)
+                                    .map(|(_, err)| err),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                arg_types.push(infer_expr_type_with_expected(
+                    arg,
+                    env,
+                    ctx,
+                    allow_ghost,
+                    arg_exp.as_ref(),
+                )?);
             }
             if let Expr::Ident(ref callee_name) = **callee {
                 if !allow_ghost && ctx.ghost_functions.contains(callee_name) {
@@ -1089,10 +1753,15 @@ fn infer_expr_type_with_mode(
                                     arg_types.len()
                                 ));
                             }
-                            return Ok(Type::make_result(
-                                arg_types[0].clone(),
-                                Type::Custom("_".to_string()),
-                            ));
+                            let inferred =
+                                Type::make_result(arg_types[0].clone(), Type::Custom("_".into()));
+                            if let Some(exp) = expected_ty.filter(|t| t.as_result_parts().is_some())
+                            {
+                                if let Some(unified) = unify_inferred_types(exp, &inferred) {
+                                    return Ok(unified);
+                                }
+                            }
+                            return Ok(inferred);
                         }
                         "Err" => {
                             if arg_types.len() != 1 {
@@ -1101,10 +1770,15 @@ fn infer_expr_type_with_mode(
                                     arg_types.len()
                                 ));
                             }
-                            return Ok(Type::make_result(
-                                Type::Custom("_".to_string()),
-                                arg_types[0].clone(),
-                            ));
+                            let inferred =
+                                Type::make_result(Type::Custom("_".into()), arg_types[0].clone());
+                            if let Some(exp) = expected_ty.filter(|t| t.as_result_parts().is_some())
+                            {
+                                if let Some(unified) = unify_inferred_types(exp, &inferred) {
+                                    return Ok(unified);
+                                }
+                            }
+                            return Ok(inferred);
                         }
                         "None" => {
                             return Err(format!(
@@ -1241,10 +1915,15 @@ fn infer_expr_type_with_mode(
                                     arg_types.len()
                                 ));
                             }
-                            return Ok(Type::make_result(
-                                arg_types[0].clone(),
-                                Type::Custom("_".to_string()),
-                            ));
+                            let inferred =
+                                Type::make_result(arg_types[0].clone(), Type::Custom("_".into()));
+                            if let Some(exp) = expected_ty.filter(|t| t.as_result_parts().is_some())
+                            {
+                                if let Some(unified) = unify_inferred_types(exp, &inferred) {
+                                    return Ok(unified);
+                                }
+                            }
+                            return Ok(inferred);
                         }
                         if target_name == "Result" && field == "Err" {
                             if arg_types.len() != 1 {
@@ -1253,10 +1932,15 @@ fn infer_expr_type_with_mode(
                                     arg_types.len()
                                 ));
                             }
-                            return Ok(Type::make_result(
-                                Type::Custom("_".to_string()),
-                                arg_types[0].clone(),
-                            ));
+                            let inferred =
+                                Type::make_result(Type::Custom("_".into()), arg_types[0].clone());
+                            if let Some(exp) = expected_ty.filter(|t| t.as_result_parts().is_some())
+                            {
+                                if let Some(unified) = unify_inferred_types(exp, &inferred) {
+                                    return Ok(unified);
+                                }
+                            }
+                            return Ok(inferred);
                         }
                     }
                     if field != "len" {
@@ -1285,7 +1969,11 @@ fn infer_expr_type_with_mode(
         Expr::Raw(_) => Err("Expr::Raw cannot be safely typechecked".into()),
         Expr::ListLit(elems) => {
             if elems.is_empty() {
-                Ok(Type::make_list(Type::Custom("_".to_string())))
+                if let Some(exp) = expected_ty.filter(|t| t.as_list_inner().is_some()) {
+                    Ok(exp.clone())
+                } else {
+                    Ok(Type::make_list(Type::Custom("_".to_string())))
+                }
             } else {
                 let mut elem_ty = infer_expr_type_with_mode(&elems[0], env, ctx, allow_ghost)?;
                 for elem in &elems[1..] {

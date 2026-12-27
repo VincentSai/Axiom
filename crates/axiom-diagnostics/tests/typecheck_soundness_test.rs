@@ -486,3 +486,62 @@ fn incremental_diagnostics_verifies_siblings_alongside_hole_and_type_error() {
         "expected good sibling to verify, got: {good_report:?}"
     );
 }
+
+#[test]
+fn bidirectional_let_type_propagation_and_ambiguous_rejection() {
+    let valid = r#"
+        fn let_empty_ret() -> List<Int> {
+            let xs = [];
+            xs
+        }
+        fn let_none_ret() -> Option<Int> {
+            let x = Option.None;
+            x
+        }
+        fn let_empty_push() -> List<Int> {
+            let xs = [];
+            push(xs, 1)
+        }
+        fn let_empty_some() -> Option<List<Int>> {
+            let xs = [];
+            Option.Some(xs)
+        }
+        fn let_ok_ret() -> Result<Int, Int> {
+            let r = Result.Ok(1);
+            r
+        }
+        fn let_empty_alias_push() -> List<Int> {
+            let xs = [];
+            let ys = xs;
+            push(ys, 2)
+        }
+    "#;
+    let reports = diagnose_source(valid);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.status != DiagnosticStatus::TypeError),
+        "expected no TypeError for valid bidirectional let bindings, got: {reports:?}"
+    );
+
+    assert_type_error(
+        "fn ambig_list() -> Int { let xs = []; 0 }",
+        &["cannot infer concrete type", "xs", "List<_>"],
+    );
+    assert_type_error(
+        "fn ambig_none() -> Int { let x = Option.None; 0 }",
+        &["cannot infer concrete type", "x", "Option<_>"],
+    );
+    assert_type_error(
+        "fn ambig_ok() -> Int { let r = Result.Ok(1); 0 }",
+        &["cannot infer concrete type", "r", "Result<Int, _>"],
+    );
+    assert_type_error(
+        "fn ambig_len() -> Int { let xs = []; len(xs) }",
+        &["cannot infer concrete type", "xs", "List<_>"],
+    );
+    assert_type_error(
+        "fn conflict() -> List<Int> { let xs = []; let ys = push(xs, true); xs }",
+        &["cannot infer concrete type", "xs"],
+    );
+}

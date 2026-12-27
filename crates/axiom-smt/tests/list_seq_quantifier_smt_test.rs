@@ -480,3 +480,331 @@ fn push_nonneg_buggy_mutant_found_by_bounded_seq_witness() {
         "expected CounterExample for push(xs, 0) via bounded-Seq witness fallback, got {res:?}"
     );
 }
+
+#[test]
+fn option_and_result_of_list_int_proved() {
+    require_z3();
+    let src = r#"
+        fn wrap_opt_list(xs: List<Int>) -> Option<List<Int>>
+            ensures {
+                result is Some,
+                match result {
+                    Some(inner) => len(inner) == len(xs) && inner == xs,
+                    None => false,
+                },
+            }
+        {
+            Option.Some(xs)
+        }
+
+        fn head_from_opt_list(opt: Option<List<Int>>) -> Int
+            ensures {
+                (opt is None) => result == 0,
+                match opt {
+                    Some(xs) => (len(xs) > 0 => result == xs[0]) && (len(xs) == 0 => result == 0),
+                    None => result == 0,
+                },
+            }
+        {
+            match opt {
+                Some(xs) => if len(xs) > 0 { xs[0] } else { 0 },
+                None => 0,
+            }
+        }
+
+        fn opt_empty_list() -> Option<List<Int>>
+            ensures {
+                result == Option.Some([]),
+                match result {
+                    Some(xs) => len(xs) == 0,
+                    None => false,
+                },
+            }
+        {
+            Option.Some([])
+        }
+
+        fn wrap_res_list(xs: List<Int>, ok: Bool) -> Result<List<Int>, Int>
+            ensures {
+                ok => (result is Ok && result == Result.Ok(xs)),
+                (!ok) => (result is Err && result == Result.Err(-1)),
+            }
+        {
+            if ok {
+                Result.Ok(xs)
+            } else {
+                Result.Err(-1)
+            }
+        }
+
+        fn res_list_len(r: Result<List<Int>, Int>) -> Int
+            ensures {
+                match r {
+                    Ok(xs) => result == len(xs),
+                    Err(e) => result == e,
+                },
+            }
+        {
+            match r {
+                Ok(xs) => len(xs),
+                Err(e) => e,
+            }
+        }
+    "#;
+    let module = parse_module(src).expect("parse option_and_result_of_list_int");
+    for f in &module.functions {
+        let (res, obs) = verify_function_with_obligations(f, &module);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+}
+
+#[test]
+fn option_of_list_record_enforces_invariants() {
+    require_z3();
+    let valid_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn all_opt_accounts_nonneg(opt: Option<List<Account>>) -> Bool
+            ensures { result == true }
+        {
+            match opt {
+                Some(accounts) => forall i in 0..len(accounts) { accounts[i].balance >= 0.0d },
+                None => true,
+            }
+        }
+
+        fn wrap_valid_accounts(accounts: List<Account>) -> Option<List<Account>>
+            ensures {
+                result is Some,
+                result == Option.Some(accounts),
+            }
+        {
+            Option.Some(accounts)
+        }
+
+        fn make_valid_opt_account(id: Int) -> Option<List<Account>>
+            ensures { result is Some }
+        {
+            Option.Some([Account { id: id, balance: 10.0d }])
+        }
+    "#;
+    let valid_mod = parse_module(valid_src).expect("parse valid option list Account");
+    for f in &valid_mod.functions {
+        let (res, obs) = verify_function_with_obligations(f, &valid_mod);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+
+    let bad_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn make_bad_opt_account() -> Option<List<Account>> {
+            Option.Some([Account { id: 1, balance: -1.0d }])
+        }
+    "#;
+    let bad_mod = parse_module(bad_src).expect("parse bad option list Account");
+    let (res, obs) = verify_function_with_obligations(&bad_mod.functions[0], &bad_mod);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for negative Account balance in Option<List<Account>>, got {res:?}"
+    );
+    assert!(
+        obs.iter().any(
+            |ob| ob.kind == ObligationKind::TypeInvariant("Account".into())
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })
+        ),
+        "expected failed TypeInvariant(Account) obligation, got {obs:?}"
+    );
+
+    let bad_res_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn make_bad_res_account() -> Result<List<Account>, Int> {
+            Result.Ok([Account { id: 1, balance: -2.0d }])
+        }
+    "#;
+    let bad_res_mod = parse_module(bad_res_src).expect("parse bad result list Account");
+    let (res, obs) = verify_function_with_obligations(&bad_res_mod.functions[0], &bad_res_mod);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for negative Account balance in Result<List<Account>, Int>, got {res:?}"
+    );
+    assert!(
+        obs.iter().any(
+            |ob| ob.kind == ObligationKind::TypeInvariant("Account".into())
+                && matches!(ob.outcome, ObligationOutcome::Failed { .. })
+        ),
+        "expected failed TypeInvariant(Account) obligation, got {obs:?}"
+    );
+}
+
+#[test]
+fn unsupported_option_and_result_of_list_fail_closed_as_skipped() {
+    require_z3();
+    let cases = [
+        (
+            "opt_list_float",
+            r#"
+                fn id_opt_floats(x: Option<List<Float>>) -> Option<List<Float>>
+                    ensures { result == x }
+                { x }
+            "#,
+        ),
+        (
+            "opt_list_string",
+            r#"
+                fn id_opt_strings(x: Option<List<String>>) -> Option<List<String>>
+                    ensures { result == x }
+                { x }
+            "#,
+        ),
+        (
+            "res_list_float_int",
+            r#"
+                fn id_res_floats(x: Result<List<Float>, Int>) -> Result<List<Float>, Int>
+                    ensures { result == x }
+                { x }
+            "#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let module = parse_module(src).unwrap_or_else(|e| panic!("parse {name}: {e:?}"));
+        let func = &module.functions[0];
+        if name == "opt_list_string" {
+            assert!(
+                generate_smtlib2_with_module(func, Some(&module)).is_err(),
+                "expected SMT encoding Err for {name}"
+            );
+        }
+        let res = verify_function_in_module(func, &module);
+        assert!(
+            matches!(res, SmtResult::Skipped(_)),
+            "expected SmtResult::Skipped for {name}, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn bidirectional_let_propagation_proved_and_ambiguous_skipped() {
+    require_z3();
+    let valid_src = r#"
+        fn let_empty_return() -> List<Int>
+            ensures { result == [], len(result) == 0 }
+        {
+            let xs = [];
+            xs
+        }
+
+        fn let_none_return() -> Option<Int>
+            ensures { result is None }
+        {
+            let x = Option.None;
+            x
+        }
+
+        fn let_empty_then_push() -> List<Int>
+            ensures { len(result) == 1, result[0] == 7 }
+        {
+            let xs = [];
+            push(xs, 7)
+        }
+
+        fn let_empty_in_option_some() -> Option<List<Int>>
+            ensures { result == Option.Some([]) }
+        {
+            let xs = [];
+            Option.Some(xs)
+        }
+
+        fn let_ok_return() -> Result<Int, Int>
+            ensures { result == Result.Ok(42) }
+        {
+            let r = Result.Ok(42);
+            r
+        }
+
+        fn let_empty_chained_push() -> List<Int>
+            ensures { len(result) == 1, result[0] == 3 }
+        {
+            let xs = [];
+            let ys = xs;
+            push(ys, 3)
+        }
+    "#;
+    let valid_mod = parse_module(valid_src).expect("parse bidirectional let valid");
+    for f in &valid_mod.functions {
+        let (res, obs) = verify_function_with_obligations(f, &valid_mod);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+
+    let ambiguous_cases = [
+        (
+            "ambiguous_empty_list",
+            r#"
+                fn ambig_list() -> Int
+                    ensures { result == 0 }
+                {
+                    let xs = [];
+                    0
+                }
+            "#,
+        ),
+        (
+            "ambiguous_option_none",
+            r#"
+                fn ambig_none() -> Int
+                    ensures { result == 0 }
+                {
+                    let x = Option.None;
+                    0
+                }
+            "#,
+        ),
+        (
+            "ambiguous_empty_len",
+            r#"
+                fn ambig_len() -> Int
+                    ensures { result == 0 }
+                {
+                    let xs = [];
+                    len(xs)
+                }
+            "#,
+        ),
+    ];
+    for (name, src) in ambiguous_cases {
+        let module = parse_module(src).unwrap_or_else(|e| panic!("parse {name}: {e:?}"));
+        let res = verify_function_in_module(&module.functions[0], &module);
+        assert!(
+            matches!(res, SmtResult::Skipped(_)),
+            "expected fail-closed Skipped for {name}, got {res:?}"
+        );
+    }
+}

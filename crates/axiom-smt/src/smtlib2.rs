@@ -2988,14 +2988,26 @@ fn record_expr_to_field_smts(
             if let Some(ref mut env) = child_ctx.type_env {
                 env.push_scope();
             }
-            for s in statements {
+            for (stmt_idx, s) in statements.iter().enumerate() {
                 if let Expr::Let { name, value } = s {
-                    let inferred_ty = child_ctx
+                    let base_ty = child_ctx
                         .inlined_param_types
                         .borrow()
                         .get(name)
                         .cloned()
                         .or_else(|| child_ctx.infer_type(value));
+                    let inferred_ty = match base_ty {
+                        Some(ref t) if !type_contains_wildcard(t) => Some(t.clone()),
+                        other => infer_let_binding_expected_type(
+                            name,
+                            other.as_ref(),
+                            &statements[stmt_idx + 1..],
+                            tail.as_deref(),
+                            None,
+                            &child_ctx,
+                        )
+                        .or(other),
+                    };
                     if is_record_expr(value, &child_ctx) {
                         let rec_fields =
                             record_expr_to_field_smts(value, &child_var_types, &child_ctx)?;
@@ -4978,6 +4990,258 @@ fn expr_to_field_path(expr: &Expr) -> Option<String> {
     }
 }
 
+fn pattern_binds_ident(pattern: &Pattern, name: &str) -> bool {
+    match pattern {
+        Pattern::Ident(id) => id == name,
+        Pattern::Variant { fields, .. } => fields.iter().any(|f| pattern_binds_ident(f, name)),
+        Pattern::Wildcard | Pattern::Literal(_) => false,
+    }
+}
+
+fn collect_ident_constraints_in_block(
+    name: &str,
+    stmts: &[Expr],
+    tail: Option<&Expr>,
+    expected_ty: Option<&Type>,
+    ctx: &SmtContext,
+    out: &mut Vec<Type>,
+) {
+    let mut local_ctx = ctx.clone();
+    if let Some(ref mut env) = local_ctx.type_env {
+        env.push_scope();
+    }
+    for (i, stmt) in stmts.iter().enumerate() {
+        if let Expr::Let { name: lhs, value } = stmt {
+            // Check RHS before shadowing takes effect.
+            if let Expr::Ident(id) = value.as_ref() {
+                if id == name {
+                    collect_ident_constraints_in_block(
+                        lhs,
+                        &stmts[i + 1..],
+                        tail,
+                        expected_ty,
+                        &local_ctx,
+                        out,
+                    );
+                }
+            } else {
+                collect_ident_constraints_in_expr(name, value, None, &local_ctx, out);
+            }
+            if lhs == name {
+                // Shadowed: remaining statements and tail refer to the inner binding.
+                return;
+            }
+            if let Some(v_ty) = local_ctx.infer_type(value) {
+                if let Some(ref mut env) = local_ctx.type_env {
+                    env.insert(lhs.clone(), v_ty);
+                }
+            }
+        } else {
+            collect_ident_constraints_in_expr(name, stmt, None, &local_ctx, out);
+        }
+    }
+    if let Some(t) = tail {
+        collect_ident_constraints_in_expr(name, t, expected_ty, &local_ctx, out);
+    }
+}
+
+fn collect_ident_constraints_in_expr(
+    name: &str,
+    expr: &Expr,
+    expected_ty: Option<&Type>,
+    ctx: &SmtContext,
+    out: &mut Vec<Type>,
+) {
+    match expr {
+        Expr::Ident(id) if id == name => {
+            if let Some(exp) = expected_ty {
+                out.push(exp.clone());
+            }
+        }
+        Expr::Block { statements, tail } => {
+            collect_ident_constraints_in_block(
+                name,
+                statements,
+                tail.as_deref(),
+                expected_ty,
+                ctx,
+                out,
+            );
+        }
+        Expr::Match { target, arms } => {
+            collect_ident_constraints_in_expr(name, target, None, ctx, out);
+            for arm in arms {
+                if !pattern_binds_ident(&arm.pattern, name) {
+                    collect_ident_constraints_in_expr(name, &arm.body, expected_ty, ctx, out);
+                }
+            }
+        }
+        Expr::Call { callee, args } => {
+            if let Some((_, variant)) = is_builtin_option_result_callee(callee, ctx) {
+                if args.len() == 1 {
+                    let arg_exp = match variant {
+                        "Some" => expected_ty.and_then(Type::as_option_inner),
+                        "Ok" => expected_ty
+                            .and_then(Type::as_result_parts)
+                            .map(|(ok, _)| ok),
+                        "Err" => expected_ty
+                            .and_then(Type::as_result_parts)
+                            .map(|(_, err)| err),
+                        _ => None,
+                    };
+                    collect_ident_constraints_in_expr(name, &args[0], arg_exp.as_ref(), ctx, out);
+                    return;
+                }
+            }
+            if let Some(list_op) = as_builtin_list_op(callee, args, ctx) {
+                match list_op {
+                    BuiltinListOp::Len(xs) => {
+                        collect_ident_constraints_in_expr(name, xs, None, ctx, out);
+                    }
+                    BuiltinListOp::Push(xs, val) => {
+                        let xs_exp = expected_ty
+                            .filter(|t| t.as_list_inner().is_some())
+                            .cloned()
+                            .or_else(|| ctx.infer_type(val).map(Type::make_list));
+                        let val_exp = expected_ty
+                            .and_then(Type::as_list_inner)
+                            .or_else(|| ctx.infer_type(xs).and_then(|t| t.as_list_inner()));
+                        collect_ident_constraints_in_expr(name, xs, xs_exp.as_ref(), ctx, out);
+                        collect_ident_constraints_in_expr(name, val, val_exp.as_ref(), ctx, out);
+                    }
+                    BuiltinListOp::Concat(xs, ys) => {
+                        let xs_exp = expected_ty
+                            .filter(|t| t.as_list_inner().is_some())
+                            .cloned()
+                            .or_else(|| ctx.infer_type(ys).filter(|t| t.as_list_inner().is_some()));
+                        let ys_exp = expected_ty
+                            .filter(|t| t.as_list_inner().is_some())
+                            .cloned()
+                            .or_else(|| ctx.infer_type(xs).filter(|t| t.as_list_inner().is_some()));
+                        collect_ident_constraints_in_expr(name, xs, xs_exp.as_ref(), ctx, out);
+                        collect_ident_constraints_in_expr(name, ys, ys_exp.as_ref(), ctx, out);
+                    }
+                }
+                return;
+            }
+            if let Some((_, variant_def)) = is_enum_variant_callee(callee, ctx) {
+                for (arg, field_def) in args.iter().zip(&variant_def.fields) {
+                    collect_ident_constraints_in_expr(name, arg, Some(&field_def.ty), ctx, out);
+                }
+                return;
+            }
+            if let Expr::Ident(fn_name) = callee.as_ref() {
+                if let Some(target_func) = ctx.functions.get(fn_name) {
+                    for (arg, param) in args.iter().zip(&target_func.params) {
+                        collect_ident_constraints_in_expr(name, arg, Some(&param.ty), ctx, out);
+                    }
+                    return;
+                }
+            }
+            collect_ident_constraints_in_expr(name, callee, None, ctx, out);
+            for arg in args {
+                collect_ident_constraints_in_expr(name, arg, None, ctx, out);
+            }
+        }
+        Expr::BinaryOp { left, op, right } => {
+            if matches!(op, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                let lt = ctx.infer_type(left);
+                let rt = ctx.infer_type(right);
+                collect_ident_constraints_in_expr(name, left, rt.as_ref(), ctx, out);
+                collect_ident_constraints_in_expr(name, right, lt.as_ref(), ctx, out);
+            } else {
+                collect_ident_constraints_in_expr(name, left, None, ctx, out);
+                collect_ident_constraints_in_expr(name, right, None, ctx, out);
+            }
+        }
+        Expr::UnaryOp { operand, .. } => {
+            collect_ident_constraints_in_expr(name, operand, None, ctx, out);
+        }
+        Expr::FieldAccess { target, .. } => {
+            collect_ident_constraints_in_expr(name, target, None, ctx, out);
+        }
+        Expr::ListLit(elems) => {
+            let elem_exp = expected_ty.and_then(Type::as_list_inner);
+            for elem in elems {
+                collect_ident_constraints_in_expr(name, elem, elem_exp.as_ref(), ctx, out);
+            }
+        }
+        Expr::Index { target, index } => {
+            collect_ident_constraints_in_expr(name, target, None, ctx, out);
+            collect_ident_constraints_in_expr(name, index, Some(&Type::Int), ctx, out);
+        }
+        Expr::RecordInit { ty_name, fields } => {
+            let rec_fields = ty_name.as_ref().and_then(|rn| ctx.records.get(rn));
+            for (f_name, f_val) in fields {
+                let f_exp = rec_fields
+                    .and_then(|fs| fs.iter().find(|(k, _)| k == f_name))
+                    .map(|(_, ty)| ty);
+                collect_ident_constraints_in_expr(name, f_val, f_exp, ctx, out);
+            }
+        }
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let base_exp = ty_name.as_ref().map(|n| Type::Custom(n.clone()));
+            collect_ident_constraints_in_expr(name, base, base_exp.as_ref(), ctx, out);
+            let rec_fields = match base_exp.or_else(|| ctx.infer_type(base)) {
+                Some(Type::Custom(ref rn)) => ctx.records.get(rn),
+                _ => None,
+            };
+            for (f_name, f_val) in updates {
+                let f_exp = rec_fields
+                    .and_then(|fs| fs.iter().find(|(k, _)| k == f_name))
+                    .map(|(_, ty)| ty);
+                collect_ident_constraints_in_expr(name, f_val, f_exp, ctx, out);
+            }
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            collect_ident_constraints_in_expr(name, start, Some(&Type::Int), ctx, out);
+            collect_ident_constraints_in_expr(name, end, Some(&Type::Int), ctx, out);
+            if var != name {
+                collect_ident_constraints_in_expr(name, body, Some(&Type::Bool), ctx, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Attempts to infer a concrete (wildcard-free) type for a local `let` binding
+/// initialized with `[]`, `Option.None`, `Result.Ok`, or `Result.Err` by unifying
+/// downstream uses with `expected_ty`. Returns `None` if unconstrained or conflicting.
+fn infer_let_binding_expected_type(
+    name: &str,
+    base_ty: Option<&Type>,
+    rest: &[Expr],
+    tail: Option<&Expr>,
+    expected_ty: Option<&Type>,
+    ctx: &SmtContext,
+) -> Option<Type> {
+    let mut constraints = Vec::new();
+    collect_ident_constraints_in_block(name, rest, tail, expected_ty, ctx, &mut constraints);
+    let mut resolved = base_ty.cloned();
+    for cand in constraints {
+        resolved = match resolved {
+            None => Some(cand),
+            Some(curr) => Some(axiom_ast::unify_inferred_types(&curr, &cand)?),
+        };
+    }
+    resolved.filter(|ty| !type_contains_wildcard(ty))
+}
+
 fn build_block_smt(
     statements: &[Expr],
     tail: Option<&Expr>,
@@ -4996,12 +5260,19 @@ fn build_block_smt(
     let rest = &statements[1..];
 
     if let Expr::Let { name, value } = first {
-        let inferred_ty = ctx
+        let base_ty = ctx
             .inlined_param_types
             .borrow()
             .get(name)
             .cloned()
             .or_else(|| ctx.infer_type(value));
+        let inferred_ty = match base_ty {
+            Some(ref t) if !type_contains_wildcard(t) => Some(t.clone()),
+            other => {
+                infer_let_binding_expected_type(name, other.as_ref(), rest, tail, expected_ty, ctx)
+                    .or(other)
+            }
+        };
         if is_record_expr(value, ctx) {
             let rec_fields = record_expr_to_field_smts(value, var_types, ctx)?;
             let mut child_ctx = ctx.clone();
@@ -5969,7 +6240,7 @@ fn collect_safety_obligations_recursive(
             if let Some(ref mut env) = curr_ctx.type_env {
                 env.push_scope();
             }
-            for stmt in statements {
+            for (stmt_idx, stmt) in statements.iter().enumerate() {
                 if let Expr::Let { name, value } = stmt {
                     collect_safety_obligations_recursive(
                         value,
@@ -5981,12 +6252,24 @@ fn collect_safety_obligations_recursive(
                         depth,
                     )?;
                     let expanded_val = substitute_expr_with_subs(value, &curr_subs);
-                    let val_ty = curr_ctx
+                    let base_ty = curr_ctx
                         .inlined_param_types
                         .borrow()
                         .get(name)
                         .cloned()
                         .or_else(|| curr_ctx.infer_type(value));
+                    let val_ty = match base_ty {
+                        Some(ref t) if !type_contains_wildcard(t) => Some(t.clone()),
+                        other => infer_let_binding_expected_type(
+                            name,
+                            other.as_ref(),
+                            &statements[stmt_idx + 1..],
+                            tail.as_deref(),
+                            None,
+                            &curr_ctx,
+                        )
+                        .or(other),
+                    };
                     let is_dec = val_ty == Some(Type::Decimal) || curr_ctx.is_decimal(value);
                     curr_ctx.local_decimals.insert(name.clone(), is_dec);
                     curr_ctx.local_dt_records.remove(name);
