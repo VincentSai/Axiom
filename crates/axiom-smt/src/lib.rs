@@ -28,10 +28,10 @@ pub use process_supervisor::{
     ProcessSupervisor, TimeoutPolicy,
 };
 pub use smtlib2::{
-    generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
-    generate_smtlib2, generate_smtlib2_and_obligations, generate_smtlib2_with_module,
-    generate_smtlib2_with_module_and_obligations, generate_structured_smtlib2_with_module,
-    GeneratedObligation, StructuredSmtQuery,
+    generate_bounded_seq_precondition_witness_smtlib2, generate_precondition_check_smtlib2,
+    generate_requires_well_formedness_smtlib2, generate_smtlib2, generate_smtlib2_and_obligations,
+    generate_smtlib2_with_module, generate_smtlib2_with_module_and_obligations,
+    generate_structured_smtlib2_with_module, GeneratedObligation, StructuredSmtQuery,
 };
 pub use z3_solver::{
     compute_file_sha256, find_z3_executable, get_z3_version, resolve_solver_identity, run_z3_query,
@@ -120,10 +120,22 @@ pub fn check_precondition_vacuity_fail_closed(
                 func.name
             ),
         }),
-        Ok(Z3Result::Unknown(reason)) => Err(SmtResult::Unknown(format!(
-            "Precondition satisfiability for `{}` is unknown ({}). Aborting to prevent vacuous proof.",
-            func.name, reason
-        ))),
+        Ok(Z3Result::Unknown(reason)) => {
+            // Witness-only bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
+            for max_len in [1usize, 2usize] {
+                if let Ok(Some(witness_query)) =
+                    generate_bounded_seq_precondition_witness_smtlib2(func, module, max_len)
+                {
+                    if let Ok(Z3Result::Sat(_)) = run_z3_query(z3_path, &witness_query) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(SmtResult::Unknown(format!(
+                "Precondition satisfiability for `{}` is unknown ({}). Aborting to prevent vacuous proof.",
+                func.name, reason
+            )))
+        }
         Err(err) => Err(SmtResult::Unknown(format!(
             "Vacuity check solver error for `{}`: {}. Aborting to prevent vacuous proof.",
             func.name, err

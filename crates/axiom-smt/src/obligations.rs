@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::falsification::{check_contract_strength_with_solver, FalsificationReport};
 use crate::internal_solver;
 use crate::smtlib2::{
-    collect_param_invariants, collect_return_invariants, generate_precondition_check_smtlib2,
+    collect_param_invariants, collect_return_invariants,
+    generate_bounded_seq_precondition_witness_smtlib2, generate_precondition_check_smtlib2,
     generate_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
     is_uncontracted_ghost_helper, return_type_invariant_record_name,
 };
@@ -356,10 +357,22 @@ fn check_precondition_vacuity_with_runner(
                 func.name
             ),
         }),
-        Ok(Z3Result::Unknown(reason)) => Err(SmtResult::Unknown(format!(
-            "Precondition satisfiability for `{}` is unknown ({}). Aborting to prevent vacuous proof.",
-            func.name, reason
-        ))),
+        Ok(Z3Result::Unknown(reason)) => {
+            // Witness-only bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
+            for max_len in [1usize, 2usize] {
+                if let Ok(Some(witness_query)) =
+                    generate_bounded_seq_precondition_witness_smtlib2(func, Some(module), max_len)
+                {
+                    if let Ok(Z3Result::Sat(_)) = run_query(&witness_query) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(SmtResult::Unknown(format!(
+                "Precondition satisfiability for `{}` is unknown ({}). Aborting to prevent vacuous proof.",
+                func.name, reason
+            )))
+        }
         Err(err) => Err(SmtResult::Unknown(format!(
             "Vacuity check solver error for `{}`: {}. Aborting to prevent vacuous proof.",
             func.name, err

@@ -1,8 +1,9 @@
 use axiom_parser::parse_module;
+use axiom_smt::z3_solver::{run_z3_query, Z3Result};
 use axiom_smt::{
-    check_contract_strength, find_z3_executable, generate_smtlib2_with_module,
-    verify_function_in_module, verify_function_with_obligations, FalsificationStatus,
-    ObligationKind, ObligationOutcome, SmtResult,
+    check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_smtlib2,
+    generate_smtlib2_with_module, verify_function_in_module, verify_function_with_obligations,
+    FalsificationStatus, ObligationKind, ObligationOutcome, SmtResult,
 };
 
 fn require_z3() {
@@ -807,4 +808,85 @@ fn bidirectional_let_propagation_proved_and_ambiguous_skipped() {
             "expected fail-closed Skipped for {name}, got {res:?}"
         );
     }
+}
+
+#[test]
+fn bounded_seq_precondition_witness_proves_nested_list_and_mixed_lengths_sat() {
+    let z3 = find_z3_executable().expect("Z3 executable is required");
+
+    let nested_src = r#"
+        fn first_cell(matrix: List<List<Int>>) -> Int
+            requires {
+                len(matrix) > 0,
+                len(matrix[0]) > 0,
+            }
+            ensures { result == matrix[0][0] }
+        {
+            matrix[0][0]
+        }
+    "#;
+    let nested_mod = parse_module(nested_src).expect("parse nested_src");
+    let nested_q = generate_bounded_seq_precondition_witness_smtlib2(
+        &nested_mod.functions[0],
+        Some(&nested_mod),
+        1,
+    )
+    .expect("generate witness query for first_cell")
+    .expect("first_cell has Seq param");
+    assert!(
+        nested_q.contains("(seq.unit (seq.unit"),
+        "expected nested (seq.unit (seq.unit witness shape in:\n{nested_q}"
+    );
+    let nested_res = run_z3_query(&z3, &nested_q).expect("run Z3 on first_cell witness query");
+    assert!(
+        matches!(nested_res, Z3Result::Sat(_)),
+        "expected Sat for first_cell witness query, got {nested_res:?}"
+    );
+
+    let mixed_src = r#"
+        fn mixed_lens(a: List<Int>, b: List<Int>) -> Int
+            requires {
+                len(a) == 0,
+                len(b) == 2,
+            }
+            ensures { result == len(b) }
+        {
+            len(b)
+        }
+    "#;
+    let mixed_mod = parse_module(mixed_src).expect("parse mixed_src");
+    let mixed_q = generate_bounded_seq_precondition_witness_smtlib2(
+        &mixed_mod.functions[0],
+        Some(&mixed_mod),
+        2,
+    )
+    .expect("generate witness query for mixed_lens")
+    .expect("mixed_lens has Seq params");
+    let mixed_res = run_z3_query(&z3, &mixed_q).expect("run Z3 on mixed_lens witness query");
+    assert!(
+        matches!(mixed_res, Z3Result::Sat(_)),
+        "expected Sat for mixed_lens witness query, got {mixed_res:?}"
+    );
+}
+
+#[test]
+fn vacuous_nested_list_precondition_still_rejected() {
+    require_z3();
+    let src = r#"
+        fn impossible_matrix(matrix: List<List<Int>>) -> Int
+            requires {
+                len(matrix) > 0,
+                len(matrix) == 0,
+            }
+            ensures { result == 0 }
+        {
+            0
+        }
+    "#;
+    let module = parse_module(src).expect("parse impossible_matrix");
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(
+        matches!(res, SmtResult::VacuousContract { .. }),
+        "expected VacuousContract for impossible_matrix, got {res:?}, obs={obs:?}"
+    );
 }

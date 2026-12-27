@@ -5409,6 +5409,143 @@ pub fn generate_precondition_check_smtlib2(
     Ok(smt)
 }
 
+fn build_seq_witness_shapes(
+    sort: &str,
+    max_len: usize,
+    depth: usize,
+    decls: &mut String,
+    counter: &mut usize,
+) -> Vec<String> {
+    let mut shapes = vec![format!("(as seq.empty {sort})")];
+    if max_len == 0 {
+        return shapes;
+    }
+    let Some(inner) = sort.strip_prefix("(Seq ").and_then(|s| s.strip_suffix(')')) else {
+        return shapes;
+    };
+
+    if depth >= 3 {
+        let id = *counter;
+        *counter += 1;
+        let c = format!("__ax_wit_{id}");
+        decls.push_str(&format!("(declare-const {c} {inner})\n"));
+        shapes.push(format!("(seq.unit {c})"));
+        return shapes;
+    }
+
+    // len == 1 witnesses
+    if inner.starts_with("(Seq ") {
+        let inner_shapes =
+            build_seq_witness_shapes(inner, max_len.min(2), depth + 1, decls, counter);
+        for s in inner_shapes {
+            shapes.push(format!("(seq.unit {s})"));
+        }
+    } else {
+        let id = *counter;
+        *counter += 1;
+        let c = format!("__ax_wit_{id}");
+        decls.push_str(&format!("(declare-const {c} {inner})\n"));
+        shapes.push(format!("(seq.unit {c})"));
+    }
+
+    // len == 2 witnesses
+    if max_len >= 2 {
+        if inner.starts_with("(Seq ") {
+            let s0_list = build_seq_witness_shapes(inner, 1, depth + 1, decls, counter);
+            let s1_list = build_seq_witness_shapes(inner, 1, depth + 1, decls, counter);
+            let s0 = s0_list
+                .last()
+                .cloned()
+                .unwrap_or_else(|| format!("(as seq.empty {inner})"));
+            let s1 = s1_list
+                .last()
+                .cloned()
+                .unwrap_or_else(|| format!("(as seq.empty {inner})"));
+            shapes.push(format!("(seq.++ (seq.unit {s0}) (seq.unit {s1}))"));
+        } else {
+            let id0 = *counter;
+            *counter += 1;
+            let c0 = format!("__ax_wit_{id0}");
+            let id1 = *counter;
+            *counter += 1;
+            let c1 = format!("__ax_wit_{id1}");
+            decls.push_str(&format!("(declare-const {c0} {inner})\n"));
+            decls.push_str(&format!("(declare-const {c1} {inner})\n"));
+            shapes.push(format!("(seq.++ (seq.unit {c0}) (seq.unit {c1}))"));
+        }
+    }
+
+    shapes
+}
+
+/// Generates a witness-only bounded-`Seq` restriction of `generate_precondition_check_smtlib2`.
+///
+/// Soundness contract: ONLY `Z3Result::Sat(_)` from this query proves the preconditions are
+/// satisfiable (non-vacuous). `Unsat` or `Unknown` from a restricted witness query MUST NEVER
+/// be reported as `VacuousContract`.
+pub fn generate_bounded_seq_precondition_witness_smtlib2(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    let base_query = generate_precondition_check_smtlib2(func, module)?;
+    if base_query.is_empty() {
+        return Ok(None);
+    }
+
+    let dummy_mod = Module {
+        types: vec![],
+        functions: vec![func.clone()],
+        effects: vec![],
+    };
+    let effective_module = module.unwrap_or(&dummy_mod);
+    let ctx = SmtContext::from_module(effective_module);
+
+    let mut flat_params = Vec::new();
+    for p in &func.params {
+        flatten_type_to_smt(
+            &p.name,
+            &p.ty,
+            &ctx.records,
+            &ctx.enums,
+            &mut flat_params,
+            0,
+        )?;
+    }
+
+    let seq_params: Vec<(String, String)> = flat_params
+        .into_iter()
+        .filter(|(_, smt_ty)| smt_ty.starts_with("(Seq "))
+        .collect();
+    if seq_params.is_empty() {
+        return Ok(None);
+    }
+
+    let mut witness_decls = String::new();
+    let mut witness_asserts = String::new();
+    let mut counter = 0usize;
+    for (name, smt_ty) in &seq_params {
+        let shapes = build_seq_witness_shapes(smt_ty, max_len, 0, &mut witness_decls, &mut counter);
+        let disjuncts: Vec<String> = shapes
+            .into_iter()
+            .map(|s| format!("(= {name} {s})"))
+            .collect();
+        if disjuncts.len() == 1 {
+            witness_asserts.push_str(&format!("(assert {})\n", disjuncts[0]));
+        } else {
+            witness_asserts.push_str(&format!("(assert (or {}))\n", disjuncts.join(" ")));
+        }
+    }
+
+    let Some((prefix, suffix)) = base_query.rsplit_once("(check-sat)") else {
+        return Ok(None);
+    };
+
+    Ok(Some(format!(
+        "{prefix}; Witness-only bounded-Seq satisfiability restriction (max_len={max_len})\n{witness_decls}{witness_asserts}(check-sat){suffix}"
+    )))
+}
+
 /// Translates the safety obligations and call-site precondition obligations within `func.requires`
 /// into an SMT-LIB2 query to verify that the preconditions are well-formed (free from division by zero,
 /// invalid arguments to callee functions, etc.) WITHOUT assuming the preconditions themselves.
