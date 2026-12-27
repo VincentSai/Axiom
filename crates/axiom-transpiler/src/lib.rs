@@ -154,12 +154,17 @@ fn transpile_type_definition(definition: &TypeDef, module: &Module) -> String {
             } else {
                 "#[derive(Debug, Clone, PartialEq)]"
             };
+            let allow_attr = if name.contains("__") {
+                "#[allow(non_camel_case_types)]\n"
+            } else {
+                ""
+            };
             let fields = fields
                 .iter()
                 .map(|field| format!("    pub {}: {},", field.name, rust_type(&field.ty)))
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{derives}\npub struct {name} {{\n{fields}\n}}\n")
+            format!("{derives}\n{allow_attr}pub struct {name} {{\n{fields}\n}}\n")
         }
         TypeDef::Enum { name, variants } => {
             let mut visiting = HashSet::from([name.clone()]);
@@ -172,6 +177,11 @@ fn transpile_type_definition(definition: &TypeDef, module: &Module) -> String {
                 "#[derive(Debug, Clone, Copy, PartialEq)]"
             } else {
                 "#[derive(Debug, Clone, PartialEq)]"
+            };
+            let allow_attr = if name.contains("__") {
+                "#[allow(non_camel_case_types)]\n"
+            } else {
+                ""
             };
             let variants = variants
                 .iter()
@@ -190,7 +200,7 @@ fn transpile_type_definition(definition: &TypeDef, module: &Module) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            format!("{derives}\npub enum {name} {{\n{variants}\n}}\n")
+            format!("{derives}\n{allow_attr}pub enum {name} {{\n{variants}\n}}\n")
         }
     }
 }
@@ -218,7 +228,16 @@ fn transpile_effect_definition(effect: &EffectDecl) -> String {
             ret_str
         ));
     }
-    format!("pub trait {} {{\n{}\n}}\n", effect.name, ops.join("\n"))
+    let allow_attr = if effect.name.contains("__") {
+        "#[allow(non_camel_case_types)]\n"
+    } else {
+        ""
+    };
+    format!(
+        "{allow_attr}pub trait {} {{\n{}\n}}\n",
+        effect.name,
+        ops.join("\n")
+    )
 }
 
 fn camel_to_snake(s: &str) -> String {
@@ -453,8 +472,20 @@ fn transpile_function(
         body_code.push_str("    result\n");
     }
 
+    let allow_non_snake = function.name.contains("__")
+        || function.params.iter().any(|p| p.name.contains("__"))
+        || function
+            .effects
+            .iter()
+            .any(|eff| camel_to_snake(eff).contains("__"));
+    let allow_attr = if allow_non_snake {
+        "#[allow(non_snake_case)]\n"
+    } else {
+        ""
+    };
+
     Ok(format!(
-        "pub fn {}({params}) -> {} {{\n{body_code}}}\n",
+        "{allow_attr}pub fn {}({params}) -> {} {{\n{body_code}}}\n",
         function.name,
         rust_type(&function.return_type)
     ))
@@ -790,7 +821,7 @@ fn transpile_expr_with_prec(
                 )));
             }
 
-            let scaled_expr = match (left_ty, right_ty, op) {
+            let scaled_expr = match (left_ty.as_ref(), right_ty.as_ref(), op) {
                 (Some(Type::Decimal), Some(Type::Decimal), BinaryOperator::Multiply) => {
                     let l = render_operand(left, &left_coerced, PREC_CAST)?;
                     let r = render_operand(right, &right_coerced, PREC_CAST)?;
@@ -830,9 +861,32 @@ fn transpile_expr_with_prec(
                 return Ok(wrap_if_needed(rendered, PREC_CAST, min_prec));
             }
 
+            if matches!(op, BinaryOperator::Add)
+                && left_ty == Some(Type::String)
+                && (right_ty == Some(Type::String)
+                    || matches!(
+                        right.as_ref(),
+                        Expr::Call { callee, args }
+                            if args.is_empty()
+                                && matches!(callee.as_ref(), Expr::FieldAccess { field, .. } if field == "to_string")
+                    ))
+            {
+                let l = render_operand(left, &left_coerced, PREC_ADD)?;
+                let r = render_operand(right, &right_coerced, PREC_UNARY)?;
+                return Ok(wrap_if_needed(format!("{l} + &{r}"), PREC_ADD, min_prec));
+            }
+
             let (op_prec, left_min_prec, right_min_prec) = binary_op_prec(op);
-            let left_str = render_operand(left, &left_coerced, left_min_prec)?;
+            let mut left_str = render_operand(left, &left_coerced, left_min_prec)?;
             let mut right_str = render_operand(right, &right_coerced, right_min_prec)?;
+            // Rust parses `<` immediately after `as i64` as generic arguments (e.g. `xs.len() as i64 < n`).
+            if matches!(
+                op,
+                BinaryOperator::LessThan | BinaryOperator::LessThanOrEqual
+            ) && left_str.ends_with(" as i64")
+            {
+                left_str = format!("({left_str})");
+            }
             // Avoid emitting ambiguous-looking `a - -b` when subtracting a negative literal or negate.
             if matches!(op, BinaryOperator::Subtract)
                 && (matches!(
@@ -939,8 +993,12 @@ fn transpile_expr_with_prec(
             // Case 1b: Built-in list operations (`xs.len()`, `len(xs)`, `push(xs, v)`, `concat(xs, ys)`)
             if let Expr::FieldAccess { target, field } = callee.as_ref() {
                 if field == "len" && args.is_empty() {
-                    let xs_str = transpile_expr(target, ctx)?;
-                    return Ok(format!("(({xs_str}).len() as i64)"));
+                    let xs_str = transpile_expr_with_prec(target, ctx, PREC_ATOM)?;
+                    return Ok(wrap_if_needed(
+                        format!("{xs_str}.len() as i64"),
+                        PREC_CAST,
+                        min_prec,
+                    ));
                 }
             }
             if let Expr::Ident(func_name) = callee.as_ref() {
@@ -951,8 +1009,12 @@ fn transpile_expr_with_prec(
                 if !is_user_fn && !is_effect && !is_enum && !is_local {
                     match (func_name.as_str(), args.as_slice()) {
                         ("len", [xs]) => {
-                            let xs_str = transpile_expr(xs, ctx)?;
-                            return Ok(format!("(({xs_str}).len() as i64)"));
+                            let xs_str = transpile_expr_with_prec(xs, ctx, PREC_ATOM)?;
+                            return Ok(wrap_if_needed(
+                                format!("{xs_str}.len() as i64"),
+                                PREC_CAST,
+                                min_prec,
+                            ));
                         }
                         ("push", [xs, v]) => {
                             let xs_str = transpile_expr(xs, ctx)?;
@@ -1101,15 +1163,15 @@ fn transpile_expr_with_prec(
             }
         }
         Expr::Index { target, index } => {
-            let target_str = transpile_expr(target, ctx)?;
-            let index_str = transpile_expr(index, ctx)?;
+            let target_str = transpile_expr_with_prec(target, ctx, PREC_ATOM)?;
+            let index_str = transpile_expr_with_prec(index, ctx, PREC_CAST)?;
             let is_copy = ctx
                 .type_env
                 .infer_type(target)
                 .and_then(|t| t.as_list_inner())
                 .is_some_and(|elem_ty| is_copy_type(&elem_ty, ctx.module, &mut HashSet::new()));
             let suffix = if is_copy { "" } else { ".clone()" };
-            Ok(format!("({target_str})[({index_str}) as usize]{suffix}"))
+            Ok(format!("{target_str}[{index_str} as usize]{suffix}"))
         }
         Expr::Forall {
             var,

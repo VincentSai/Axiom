@@ -174,15 +174,15 @@ fn list_and_quantifier_transpile_compile_and_run() {
         "expected vec![1, 2, 3]:\n{rust}"
     );
     assert!(
-        rust.contains("(xs)[(i) as usize]\n") || rust.contains("(xs)[(i) as usize] "),
+        rust.contains("xs[i as usize]\n") || rust.contains("xs[i as usize] "),
         "Copy element List<Int> should index without .clone():\n{rust}"
     );
     assert!(
-        !rust.contains("(xs)[(i) as usize].clone() * 2"),
+        !rust.contains("xs[i as usize].clone() * 2"),
         "Copy element List<Decimal> should index without .clone():\n{rust}"
     );
     assert!(
-        rust.contains("(xs)[(i) as usize].clone()"),
+        rust.contains("xs[i as usize].clone()"),
         "non-Copy element List<Account> should index with .clone():\n{rust}"
     );
     assert!(
@@ -202,7 +202,7 @@ fn list_and_quantifier_transpile_compile_and_run() {
         "concat should clone and extend:\n{rust}"
     );
     assert!(
-        rust.contains("((xs).len() as i64)"),
+        rust.contains("xs.len() as i64"),
         "len should cast usize to i64:\n{rust}"
     );
 
@@ -460,7 +460,7 @@ fn noncopy_push_and_concat_and_list_decimal_type_alias() {
         "List<Decimal> literal must trigger Decimal alias:\n{rust}"
     );
     assert!(
-        rust.contains("((matrix)[(r) as usize].clone())[(c) as usize]"),
+        rust.contains("matrix[r as usize].clone()[c as usize]"),
         "nested List<List<Int>> should clone outer row and copy inner Int:\n{rust}"
     );
 
