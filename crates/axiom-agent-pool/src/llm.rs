@@ -39,15 +39,24 @@ const DEFAULT_ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
-const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 
 const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
 const DEFAULT_OLLAMA_MODEL: &str = "qwen2.5-coder:7b";
 
 const DEFAULT_OPENAI_COMPAT_MODEL: &str = "gpt-4o-mini";
 
-const SYSTEM_PROMPT: &str =
-    "You are an expert formal verification coding agent writing pure expressions in the Axiom language. Output ONLY the raw Axiom pure expression to fill the hole. Do NOT wrap with `fn`, do NOT include explanations, markdown code blocks, or extra text.";
+const SYSTEM_PROMPT: &str = "\
+You are an expert formal verification coding agent writing pure expressions in the Axiom language.
+Output ONLY the raw pure Axiom expression to fill the hole. Do NOT wrap with `fn`, do NOT use `return`, do NOT include explanations, markdown code blocks, or extra text.
+
+Axiom Expression Syntax Cheat Sheet:
+- Conditionals: `if cond { a } else { b }` (braces `{ ... }` and `else` are ALWAYS required; NEVER write `if ... then ...` or `cond ? a : b`).
+- Pattern matching: `match x { Pat => expr, _ => fallback }` (dot syntax for enum variants: `Enum.Variant(v)`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`).
+- Decimal literals: require `d` suffix (`0.0d`, `100.0d`). NEVER mix `Decimal` with `Float`, and NEVER mix `Decimal` with `Int` in `+`, `-`, `%` (only `*` and `/` allow `Decimal`/`Int` scaling).
+- Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }`.
+- Blocks: `{ let a = e1; tail_expr }` (no loops, no mutation).
+- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.";
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -1294,5 +1303,15 @@ mod tests {
         );
         assert!(!msg.contains("sk-super-secret-1234"));
         assert!(msg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gemini_default_model_and_system_prompt_syntax_hints() {
+        assert_eq!(LlmProvider::Gemini.default_model(), "gemini-3.5-flash-lite");
+        assert!(SYSTEM_PROMPT.contains("if cond { a } else { b }"));
+        assert!(SYSTEM_PROMPT.contains("NEVER write `if ... then ...`"));
+        assert!(SYSTEM_PROMPT.contains("0.0d"));
+        assert!(SYSTEM_PROMPT.contains("Option.Some(v)"));
+        assert!(SYSTEM_PROMPT.contains("forall i in start..end"));
     }
 }

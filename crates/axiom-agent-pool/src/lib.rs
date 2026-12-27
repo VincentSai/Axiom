@@ -12,7 +12,9 @@ use axiom_db::{
 };
 use axiom_hole_extractor::extract_holes;
 pub use axiom_hole_extractor::HoleTask;
-use axiom_parser::{load_module_with_imports, parse_expr, parse_module, LoadError, ParseError};
+use axiom_parser::{
+    load_module_with_imports, parse_expr, parse_module, parse_strict_expr, LoadError, ParseError,
+};
 use axiom_smt::verify_function_with_obligations;
 pub use axiom_smt::{ObligationOutcome, ObligationReport, SmtResult};
 use serde::{Deserialize, Serialize};
@@ -695,7 +697,7 @@ impl AgentTaskPool {
             return Err(PoolError::AlreadyResolved(hole_id.to_owned()));
         }
 
-        let solution = parse_expr(solution_source)?;
+        let solution = parse_strict_expr(solution_source)?;
         if axiom_ast::expr_contains_hole(&solution) {
             return Err(PoolError::CandidateContainsHole(hole_id.to_owned()));
         }
@@ -771,7 +773,7 @@ impl AgentTaskPool {
 
         let was_provisional = current_status == HoleStatus::Provisional;
 
-        let solution = parse_expr(solution_source)?;
+        let solution = parse_strict_expr(solution_source)?;
         if axiom_ast::expr_contains_hole(&solution) {
             return Err(PoolError::CandidateContainsHole(hole_id.to_owned()));
         }
@@ -1525,7 +1527,7 @@ pub fn patch_hole_in_source(
     match matches.as_slice() {
         [] => Err(PoolError::UnknownHole(hole_id.to_string())),
         [(start, end)] => {
-            parse_expr(replacement_expr)?;
+            parse_strict_expr(replacement_expr)?;
             let mut patched =
                 String::with_capacity(source.len() - (end - start) + replacement_expr.len());
             patched.push_str(&source[..*start]);
@@ -1917,5 +1919,31 @@ mod tests {
             base_deps, ghost_deps,
             "changing a transitive ghost helper must change dependency_hashes"
         );
+    }
+
+    #[test]
+    fn submit_rejects_if_then_else_with_parse_error_not_raw_type_error() {
+        let source = r#"
+            fn abs_val(x: Int) -> Int
+                ensures { result >= 0 }
+            {
+                ?body
+            }
+        "#;
+        let mut pool = AgentTaskPool::from_source(source).expect("source parses");
+        let err = pool
+            .submit_solution_with_outcome("body", "if x < 0 then -x else x", "test-agent")
+            .expect_err("if..then..else must be rejected");
+        match err {
+            PoolError::Parse(parse_err) => {
+                assert!(
+                    parse_err.message.contains("not `then`")
+                        || parse_err.message.contains("expected `{`"),
+                    "expected actionable syntax message, got: {}",
+                    parse_err.message
+                );
+            }
+            other => panic!("expected PoolError::Parse, got: {other:?}"),
+        }
     }
 }

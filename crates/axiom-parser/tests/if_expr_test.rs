@@ -1,5 +1,5 @@
 use axiom_ast::{BinaryOperator, Expr, Literal, MatchArm, Pattern, UnaryOperator};
-use axiom_parser::{parse_expr, parse_module};
+use axiom_parser::{parse_expr, parse_module, parse_strict_expr};
 
 fn bool_match(target: Expr, then_branch: Expr, else_branch: Expr) -> Expr {
     Expr::Match {
@@ -307,4 +307,44 @@ fn identifiers_starting_with_if_or_else_are_not_keywords() {
             right: Box::new(Expr::Ident("elsewhere".into())),
         }
     );
+}
+
+#[test]
+fn if_with_then_keyword_returns_actionable_parse_error() {
+    let err = parse_expr("if x < 0 then -x else x")
+        .expect_err("brace-less if..then..else must fail with ParseError, not Expr::Raw");
+    assert!(
+        err.message.contains("not `then`"),
+        "expected error mentioning `not \\`then\\``, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn parse_strict_expr_rejects_malformed_if_and_match_without_raw_fallback() {
+    let then_err = parse_strict_expr("if x < 0 then -x else x")
+        .expect_err("parse_strict_expr must reject if..then..else");
+    assert!(
+        then_err.message.contains("expected `{`") || then_err.message.contains("not `then`"),
+        "unexpected error for if..then..else: {}",
+        then_err.message
+    );
+
+    assert!(
+        parse_strict_expr("if a { 1 }").is_err(),
+        "parse_strict_expr must reject if without else"
+    );
+    assert!(
+        parse_strict_expr("if a { 1 } else 2").is_err(),
+        "parse_strict_expr must reject else without braces"
+    );
+    assert!(
+        parse_strict_expr("match x { 1 => }").is_err(),
+        "parse_strict_expr must reject malformed match arm"
+    );
+
+    // Valid expressions continue to parse cleanly.
+    assert!(parse_strict_expr("if x < 0 { -x } else { x }").is_ok());
+    assert!(parse_strict_expr("match x { 0 => 1, _ => x }").is_ok());
+    assert!(parse_strict_expr("{ let a = 1; a + 2 }").is_ok());
 }

@@ -1184,6 +1184,16 @@ fn rewrite_pattern(
 }
 
 pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
+    parse_expr_inner(source, true)
+}
+
+/// Parse a standalone expression strictly, returning an actionable `ParseError`
+/// instead of falling back to `Expr::Raw` for malformed `if` or `match` syntax.
+pub fn parse_strict_expr(source: &str) -> Result<Expr, ParseError> {
+    parse_expr_inner(source, false)
+}
+
+fn parse_expr_inner(source: &str, allow_legacy_raw: bool) -> Result<Expr, ParseError> {
     let mut parser = Parser::new(source);
     parser.skip_whitespace();
     parser.check_unterminated_comment()?;
@@ -1224,7 +1234,10 @@ pub fn parse_expr(source: &str) -> Result<Expr, ParseError> {
     parser.check_unterminated_comment()?;
 
     let trimmed = source.trim();
-    if trimmed.starts_with("if ") || trimmed.starts_with("match ") {
+    if allow_legacy_raw
+        && ((trimmed.starts_with("if ") && trimmed.contains('{'))
+            || (trimmed.starts_with("match ") && trimmed.contains('{')))
+    {
         Ok(Expr::Raw(trimmed.to_owned()))
     } else {
         parser.offset = start_offset;
@@ -1987,6 +2000,14 @@ impl<'a> Parser<'a> {
                 return Err(err);
             }
         };
+
+        if self.starts_word("then") {
+            let err = self.error(
+                "expected `{` after `if` condition (Axiom uses `if cond { a } else { b }`, not `then`)",
+            );
+            self.offset = start_offset;
+            return Err(err);
+        }
 
         let then_branch = match self.parse_if_branch() {
             Ok(expr) => expr,

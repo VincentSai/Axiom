@@ -258,15 +258,12 @@ pub fn build_hole_prompt_with_obligations(
     }
 
     prompt.push_str("\nAxiom Syntax Rules:\n");
-    prompt
-        .push_str("  - Use `0.0d` suffix for Decimal literals (do not mix Decimal with Float).\n");
-    prompt.push_str("  - Use `Enum.Variant` dot syntax for enum constructors and patterns (e.g., `Fee.Flat(1.0d)`, `Fee.Free`).\n");
-    prompt.push_str("  - Use `{ ...rec, field: val }` for immutable record updates.\n");
-    prompt.push_str(
-        "  - Pure `if cond { a } else { b }` expressions always require an `else` branch.\n",
-    );
-    prompt
-        .push_str("  - No loops or mutation; use pure expressions, `let` bindings, and `match`.\n");
+    prompt.push_str("  - Pure `if cond { a } else { b }` expressions ALWAYS require braces `{ ... }` and an `else` branch (NEVER write `if ... then ...` or `cond ? a : b`).\n");
+    prompt.push_str("  - Use `0.0d` suffix for Decimal literals; NEVER mix Decimal with Float, and NEVER mix Decimal with Int in `+`, `-`, `%` (only `*` and `/` allow Decimal/Int scaling).\n");
+    prompt.push_str("  - Use `Enum.Variant` dot syntax for constructors and `match` patterns (e.g., `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`, `Fee.Flat(1.0d)`, `match x { Pat => expr, _ => fallback }`).\n");
+    prompt.push_str("  - Records: construct `Type { field: val }` and immutable update `{ ...rec, field: val }`.\n");
+    prompt.push_str("  - Blocks: `{ let a = e; tail }` (no loops, no mutation, no `return`).\n");
+    prompt.push_str("  - Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.\n");
 
     prompt.push_str("\nFormal Contracts:\n");
     prompt.push_str("  Requires (Preconditions):\n");
