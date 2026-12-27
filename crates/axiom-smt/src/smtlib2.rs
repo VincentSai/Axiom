@@ -5409,18 +5409,70 @@ pub fn generate_precondition_check_smtlib2(
     Ok(smt)
 }
 
-fn build_seq_witness_shapes(
-    sort: &str,
+fn collect_flattened_list_params(
+    prefix: &str,
+    ty: &Type,
+    ctx: &SmtContext,
+    out: &mut Vec<(String, Type)>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    if ty.as_list_inner().is_some() {
+        out.push((prefix.replace('.', "_"), ty.clone()));
+    } else if let Type::Custom(rec_name) = ty {
+        if let Some(fields) = ctx.records.get(rec_name) {
+            for (f_name, f_ty) in fields {
+                let field_prefix = format!("{prefix}.{f_name}");
+                collect_flattened_list_params(&field_prefix, f_ty, ctx, out, depth + 1);
+            }
+        }
+    }
+}
+
+fn ground_elem_domain_clauses(expr_smt: &str, elem_ty: &Type, ctx: &SmtContext) -> Vec<String> {
+    match elem_ty {
+        Type::Int | Type::Decimal => vec![format!(
+            "(and (>= {expr_smt} (- 9223372036854775808)) (<= {expr_smt} 9223372036854775807))"
+        )],
+        Type::Bool | Type::Unit => Vec::new(),
+        _ => {
+            if let Some(enum_sort) = ctx.smt_enum_key_for_type(elem_ty) {
+                enum_payload_obligations(expr_smt, &enum_sort, ctx)
+                    .into_iter()
+                    .map(|(_, c)| c)
+                    .collect()
+            } else if let Type::Custom(rec_name) = elem_ty {
+                if ctx.record_dts.contains(rec_name) {
+                    record_dt_payload_obligations(expr_smt, rec_name, ctx)
+                        .into_iter()
+                        .map(|(_, c)| c)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn build_ground_seq_witness_shapes(
+    list_ty: &Type,
     max_len: usize,
     depth: usize,
+    ctx: &SmtContext,
     decls: &mut String,
     counter: &mut usize,
-) -> Vec<String> {
-    let mut shapes = vec![format!("(as seq.empty {sort})")];
+) -> Vec<(String, Vec<String>)> {
+    let sort = axiom_type_to_smt_sort(list_ty);
+    let mut shapes = vec![(format!("(as seq.empty {sort})"), Vec::new())];
     if max_len == 0 {
         return shapes;
     }
-    let Some(inner) = sort.strip_prefix("(Seq ").and_then(|s| s.strip_suffix(')')) else {
+    let Some(elem_ty) = list_ty.as_list_inner() else {
         return shapes;
     };
 
@@ -5428,40 +5480,59 @@ fn build_seq_witness_shapes(
         let id = *counter;
         *counter += 1;
         let c = format!("__ax_wit_{id}");
-        decls.push_str(&format!("(declare-const {c} {inner})\n"));
-        shapes.push(format!("(seq.unit {c})"));
+        let elem_sort = axiom_type_to_smt_sort(&elem_ty);
+        decls.push_str(&format!("(declare-const {c} {elem_sort})\n"));
+        let bounds = if let Some(inner) = elem_ty.as_list_inner() {
+            list_payload_obligations(&c, &inner, ctx)
+                .into_iter()
+                .map(|(_, clause)| clause)
+                .collect()
+        } else {
+            ground_elem_domain_clauses(&c, &elem_ty, ctx)
+        };
+        shapes.push((format!("(seq.unit {c})"), bounds));
         return shapes;
     }
 
-    // len == 1 witnesses
-    if inner.starts_with("(Seq ") {
-        let inner_shapes =
-            build_seq_witness_shapes(inner, max_len.min(2), depth + 1, decls, counter);
-        for s in inner_shapes {
-            shapes.push(format!("(seq.unit {s})"));
+    // len == 1 witnesses (quantifier-free for nested List<List<...>> up to depth 3)
+    if elem_ty.as_list_inner().is_some() {
+        let inner_shapes = build_ground_seq_witness_shapes(
+            &elem_ty,
+            max_len.min(2),
+            depth + 1,
+            ctx,
+            decls,
+            counter,
+        );
+        for (s, b) in inner_shapes {
+            shapes.push((format!("(seq.unit {s})"), b));
         }
     } else {
         let id = *counter;
         *counter += 1;
         let c = format!("__ax_wit_{id}");
-        decls.push_str(&format!("(declare-const {c} {inner})\n"));
-        shapes.push(format!("(seq.unit {c})"));
+        let elem_sort = axiom_type_to_smt_sort(&elem_ty);
+        decls.push_str(&format!("(declare-const {c} {elem_sort})\n"));
+        let bounds = ground_elem_domain_clauses(&c, &elem_ty, ctx);
+        shapes.push((format!("(seq.unit {c})"), bounds));
     }
 
     // len == 2 witnesses
     if max_len >= 2 {
-        if inner.starts_with("(Seq ") {
-            let s0_list = build_seq_witness_shapes(inner, 1, depth + 1, decls, counter);
-            let s1_list = build_seq_witness_shapes(inner, 1, depth + 1, decls, counter);
-            let s0 = s0_list
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("(as seq.empty {inner})"));
-            let s1 = s1_list
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("(as seq.empty {inner})"));
-            shapes.push(format!("(seq.++ (seq.unit {s0}) (seq.unit {s1}))"));
+        if elem_ty.as_list_inner().is_some() {
+            let mut s0_list =
+                build_ground_seq_witness_shapes(&elem_ty, 1, depth + 1, ctx, decls, counter);
+            let mut s1_list =
+                build_ground_seq_witness_shapes(&elem_ty, 1, depth + 1, ctx, decls, counter);
+            let inner_sort = axiom_type_to_smt_sort(&elem_ty);
+            let (s0, mut b0) = s0_list
+                .pop()
+                .unwrap_or_else(|| (format!("(as seq.empty {inner_sort})"), Vec::new()));
+            let (s1, b1) = s1_list
+                .pop()
+                .unwrap_or_else(|| (format!("(as seq.empty {inner_sort})"), Vec::new()));
+            b0.extend(b1);
+            shapes.push((format!("(seq.++ (seq.unit {s0}) (seq.unit {s1}))"), b0));
         } else {
             let id0 = *counter;
             *counter += 1;
@@ -5469,16 +5540,20 @@ fn build_seq_witness_shapes(
             let id1 = *counter;
             *counter += 1;
             let c1 = format!("__ax_wit_{id1}");
-            decls.push_str(&format!("(declare-const {c0} {inner})\n"));
-            decls.push_str(&format!("(declare-const {c1} {inner})\n"));
-            shapes.push(format!("(seq.++ (seq.unit {c0}) (seq.unit {c1}))"));
+            let elem_sort = axiom_type_to_smt_sort(&elem_ty);
+            decls.push_str(&format!("(declare-const {c0} {elem_sort})\n"));
+            decls.push_str(&format!("(declare-const {c1} {elem_sort})\n"));
+            let mut bounds = ground_elem_domain_clauses(&c0, &elem_ty, ctx);
+            bounds.extend(ground_elem_domain_clauses(&c1, &elem_ty, ctx));
+            shapes.push((format!("(seq.++ (seq.unit {c0}) (seq.unit {c1}))"), bounds));
         }
     }
 
     shapes
 }
 
-/// Generates a witness-only bounded-`Seq` restriction of `generate_precondition_check_smtlib2`.
+/// Generates a witness-only bounded-`Seq` restriction of `generate_precondition_check_smtlib2`
+/// with **quantifier-free** per-branch ground element bounds/invariants for finite `Seq` shapes.
 ///
 /// Soundness contract: ONLY `Z3Result::Sat(_)` from this query proves the preconditions are
 /// satisfiable (non-vacuous). `Unsat` or `Unknown` from a restricted witness query MUST NEVER
@@ -5488,18 +5563,37 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
     module: Option<&Module>,
     max_len: usize,
 ) -> Result<Option<String>, String> {
-    let base_query = generate_precondition_check_smtlib2(func, module)?;
-    if base_query.is_empty() {
-        return Ok(None);
-    }
-
     let dummy_mod = Module {
         types: vec![],
         functions: vec![func.clone()],
         effects: vec![],
     };
     let effective_module = module.unwrap_or(&dummy_mod);
-    let ctx = SmtContext::from_module(effective_module);
+    let param_invariants = collect_param_invariants(func, effective_module);
+    if func.requires.is_empty() && param_invariants.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ctx = SmtContext::from_module(effective_module);
+    ctx.current_func = Some(func);
+    ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
+
+    let mut list_params = Vec::new();
+    for p in &func.params {
+        collect_flattened_list_params(&p.name, &p.ty, &ctx, &mut list_params, 0);
+    }
+    if list_params.is_empty() {
+        return Ok(None);
+    }
+
+    let mut smt = String::new();
+    smt.push_str("; Axiom Witness-Only Bounded-Seq Precondition Satisfiability Query for: ");
+    smt.push_str(&func.name);
+    smt.push_str(&format!(
+        " (max_len={max_len})\n(reset)\n(set-logic ALL)\n\n"
+    ));
+
+    smt.push_str(&emit_enum_declarations(&ctx));
 
     let mut flat_params = Vec::new();
     for p in &func.params {
@@ -5512,23 +5606,43 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
             0,
         )?;
     }
+    for (name, smt_ty) in &flat_params {
+        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+    }
+    smt.push('\n');
 
-    let seq_params: Vec<(String, String)> = flat_params
-        .into_iter()
-        .filter(|(_, smt_ty)| smt_ty.starts_with("(Seq "))
-        .collect();
-    if seq_params.is_empty() {
-        return Ok(None);
+    for (name, smt_ty) in &flat_params {
+        if smt_ty == "Int" {
+            smt.push_str(&format!(
+                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
+                name, name
+            ));
+        } else if ctx.enums.contains_key(smt_ty.as_str()) {
+            emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
+        }
     }
 
     let mut witness_decls = String::new();
     let mut witness_asserts = String::new();
     let mut counter = 0usize;
-    for (name, smt_ty) in &seq_params {
-        let shapes = build_seq_witness_shapes(smt_ty, max_len, 0, &mut witness_decls, &mut counter);
+    for (sym, list_ty) in &list_params {
+        let shapes = build_ground_seq_witness_shapes(
+            list_ty,
+            max_len,
+            0,
+            &ctx,
+            &mut witness_decls,
+            &mut counter,
+        );
         let disjuncts: Vec<String> = shapes
             .into_iter()
-            .map(|s| format!("(= {name} {s})"))
+            .map(|(shape, bounds)| {
+                if bounds.is_empty() {
+                    format!("(= {sym} {shape})")
+                } else {
+                    format!("(and (= {sym} {shape}) {})", bounds.join(" "))
+                }
+            })
             .collect();
         if disjuncts.len() == 1 {
             witness_asserts.push_str(&format!("(assert {})\n", disjuncts[0]));
@@ -5536,14 +5650,31 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
             witness_asserts.push_str(&format!("(assert (or {}))\n", disjuncts.join(" ")));
         }
     }
+    smt.push_str("; Quantifier-free finite Seq witness shapes with per-branch element bounds\n");
+    smt.push_str(&witness_decls);
+    smt.push_str(&witness_asserts);
+    smt.push('\n');
 
-    let Some((prefix, suffix)) = base_query.rsplit_once("(check-sat)") else {
-        return Ok(None);
-    };
+    let mut var_types: HashMap<String, String> = HashMap::new();
+    for (name, smt_ty) in &flat_params {
+        var_types.insert(name.clone(), smt_ty.clone());
+    }
 
-    Ok(Some(format!(
-        "{prefix}; Witness-only bounded-Seq satisfiability restriction (max_len={max_len})\n{witness_decls}{witness_asserts}(check-sat){suffix}"
-    )))
+    smt.push_str("; Assert all parameter invariants and preconditions\n");
+    for (rec_name, inv) in &param_invariants {
+        let inlined_inv = inline_calls(inv, &ctx, 0)?;
+        let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
+        smt.push_str(&format!("; Invariant for record `{rec_name}`\n"));
+        smt.push_str(&format!("(assert {})\n", inv_expr));
+    }
+    for req in &func.requires {
+        let inlined_req = inline_calls(req, &ctx, 0)?;
+        let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
+        smt.push_str(&format!("(assert {})\n", req_expr));
+    }
+    smt.push_str("\n(check-sat)\n");
+
+    Ok(Some(smt))
 }
 
 /// Translates the safety obligations and call-site precondition obligations within `func.requires`

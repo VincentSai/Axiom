@@ -837,6 +837,10 @@ fn bounded_seq_precondition_witness_proves_nested_list_and_mixed_lengths_sat() {
         nested_q.contains("(seq.unit (seq.unit"),
         "expected nested (seq.unit (seq.unit witness shape in:\n{nested_q}"
     );
+    assert!(
+        !nested_q.contains("(forall "),
+        "witness query for first_cell must be quantifier-free, got:\n{nested_q}"
+    );
     let nested_res = run_z3_query(&z3, &nested_q).expect("run Z3 on first_cell witness query");
     assert!(
         matches!(nested_res, Z3Result::Sat(_)),
@@ -862,10 +866,56 @@ fn bounded_seq_precondition_witness_proves_nested_list_and_mixed_lengths_sat() {
     )
     .expect("generate witness query for mixed_lens")
     .expect("mixed_lens has Seq params");
+    assert!(
+        !mixed_q.contains("(forall "),
+        "witness query for mixed_lens must be quantifier-free, got:\n{mixed_q}"
+    );
     let mixed_res = run_z3_query(&z3, &mixed_q).expect("run Z3 on mixed_lens witness query");
     assert!(
         matches!(mixed_res, Z3Result::Sat(_)),
         "expected Sat for mixed_lens witness query, got {mixed_res:?}"
+    );
+}
+
+#[test]
+fn bounded_seq_precondition_witness_respects_record_element_invariants() {
+    let z3 = find_z3_executable().expect("Z3 executable is required");
+    let src = r#"
+        type Acc = {
+            balance: Decimal,
+        } invariant {
+            balance >= 0.0d,
+        }
+
+        fn bad_acc_req(xs: List<Acc>) -> Int
+            requires {
+                len(xs) > 0,
+                xs[0].balance < 0.0d,
+            }
+            ensures { result == 0 }
+        {
+            0
+        }
+    "#;
+    let module = parse_module(src).expect("parse bad_acc_req");
+    let q =
+        generate_bounded_seq_precondition_witness_smtlib2(&module.functions[0], Some(&module), 1)
+            .expect("generate witness query for bad_acc_req")
+            .expect("bad_acc_req has Seq param");
+    assert!(
+        !q.contains("(forall "),
+        "witness query for bad_acc_req must be quantifier-free, got:\n{q}"
+    );
+    let q_res = run_z3_query(&z3, &q).expect("run Z3 on bad_acc_req witness query");
+    assert!(
+        matches!(q_res, Z3Result::Unsat),
+        "expected Unsat for witness query violating Acc element invariant, got {q_res:?}"
+    );
+
+    let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
+    assert!(
+        matches!(res, SmtResult::VacuousContract { .. }),
+        "expected VacuousContract for bad_acc_req, got {res:?}, obs={obs:?}"
     );
 }
 
