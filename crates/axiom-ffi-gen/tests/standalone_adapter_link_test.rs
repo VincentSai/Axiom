@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,7 +7,7 @@ use axiom_ffi_gen::{
     generate_c_header, generate_c_header_with_prefix, generate_standalone_c_abi_rust_adapter,
     generate_typescript_bindings, generate_typescript_bindings_with_options, FfiError,
 };
-use axiom_parser::parse_module;
+use axiom_parser::{load_module_with_imports, parse_module};
 
 const STANDALONE_MODULE_SOURCE: &str = r#"
     effect Ledger {
@@ -541,4 +542,99 @@ int main(void) {
         run_out.status.code()
     );
     assert!(stdout.contains("UNIT_ENUM_4BYTE_ABI_PARITY_SUCCESS"));
+}
+
+#[test]
+fn standalone_adapter_fails_closed_when_zero_pure_functions_are_exportable() {
+    let option_source = r#"
+        fn maybe_inc(x: Int) -> Option<Int> {
+            Option.Some(x + 1)
+        }
+    "#;
+    let option_module = parse_module(option_source).expect("option source should parse");
+    let option_err = generate_standalone_c_abi_rust_adapter(&option_module)
+        .expect_err("Option<Int>-only module should fail closed");
+    match option_err {
+        FfiError::UnsupportedType(msg) => {
+            assert!(
+                msg.contains("maybe_inc"),
+                "error should name first skipped function: {msg}"
+            );
+            assert!(
+                msg.contains("Option<Int>"),
+                "error should name unsupported C-ABI type: {msg}"
+            );
+        }
+        other => panic!("expected FfiError::UnsupportedType, got {other:?}"),
+    }
+
+    let list_source = r#"
+        fn sum_items(xs: List<Int>) -> Int {
+            0
+        }
+    "#;
+    let list_module = parse_module(list_source).expect("list source should parse");
+    let list_err = generate_standalone_c_abi_rust_adapter(&list_module)
+        .expect_err("List<Int>-only module should fail closed");
+    match list_err {
+        FfiError::UnsupportedType(msg) => {
+            assert!(
+                msg.contains("sum_items"),
+                "error should name first skipped function: {msg}"
+            );
+            assert!(
+                msg.contains("List<Int>"),
+                "error should name unsupported C-ABI type: {msg}"
+            );
+        }
+        other => panic!("expected FfiError::UnsupportedType, got {other:?}"),
+    }
+}
+
+#[test]
+fn namespaced_demo_standalone_adapter_compiles_with_deny_warnings() {
+    let entry_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/namespaced_demo/main.ax");
+    let (module, _) =
+        load_module_with_imports(&entry_path).expect("namespaced_demo should load with imports");
+
+    let adapter = generate_standalone_c_abi_rust_adapter(&module)
+        .expect("namespaced_demo standalone adapter should generate");
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock valid")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "axiom-namespaced-ffi-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+
+    let adapter_path = temp_dir.join("adapter.rs");
+    let out_path = temp_dir.join(if cfg!(windows) {
+        "axiom_namespaced_demo.lib"
+    } else {
+        "libaxiom_namespaced_demo.a"
+    });
+    fs::write(&adapter_path, &adapter).expect("adapter should be written");
+
+    let compile = Command::new("rustc")
+        .arg("--crate-type")
+        .arg("staticlib")
+        .arg("--edition=2021")
+        .arg("-D")
+        .arg("warnings")
+        .arg(&adapter_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .expect("rustc should run");
+    let stderr = String::from_utf8_lossy(&compile.stderr);
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    assert!(
+        compile.status.success(),
+        "namespaced_demo rust-adapter failed under -D warnings:\n{stderr}\nGenerated adapter:\n{adapter}"
+    );
 }
