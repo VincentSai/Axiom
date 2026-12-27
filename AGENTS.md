@@ -86,8 +86,8 @@ axiom solver-info [--json]
    }
    ```
    - `invariant { ... }` clauses may reference fields bare (`balance`) or via `self.` (`self.balance`).
-   - Propagated recursively across nested Record fields and `List<Record>` elements, auto-injected as `requires` assumptions for Record parameters, and checked as `ObligationKind::TypeInvariant(type_name)` proof obligations for Record return values, pure call-site arguments, and local `let` Record constructions/updates. Supports `Enum(Record)` payloads and structural `Record == Record`.
-   - Bounded `List<T>` literals (`[...]`), indexing (`xs[i]`), `len(xs)` / `xs.len()`, `push(xs, v)`, `concat(xs, ys)`, and bounded quantifiers (`forall` / `exists i in start..end { pred }`) encode via Z3 `Seq` theory with `ObligationKind::IndexOutOfBounds` safety obligations; `List<Float>` and `List<String>` fail closed (`Skipped`).
+   - Propagated recursively across nested Record fields and `List<Record>` elements, auto-injected as `requires` assumptions for Record parameters, and checked as `ObligationKind::TypeInvariant(type_name)` proof obligations for Record return values, pure call-site arguments, and local `let` Record constructions/updates (incl. type-prefixed `Type { ...base, field: val }` whose `ty_name` is strictly validated against `base`). Supports `Enum(Record)` payloads and structural `Record == Record`.
+   - Bounded `List<T>` literals (`[...]`), indexing (`xs[i]`), `len(xs)` / `xs.len()`, `push(xs, v)`, `concat(xs, ys)`, `Option<List<T>>` / `Result<List<T>, E>`, bidirectional `let` type propagation (`let xs = []; xs`, `let x = Option.None; x`), and bounded quantifiers (`forall` / `exists i in start..end { pred }`) encode via Z3 `Seq` theory with `ObligationKind::IndexOutOfBounds` safety obligations; `List<Float>` and `List<String>` fail closed (`Skipped`).
 7. **Ghost Functions (`ghost fn`)**:
    ```axiom
    ghost fn total_balance(a: Account, b: Account) -> Decimal {
@@ -100,7 +100,7 @@ axiom solver-info [--json]
    - `ghost fn` is completely erased (omitted) in `axiom-transpiler`, `axiom-ffi-gen`, `axiom-wit`, and Unity bridge codegen.
 8. **Verification Profile & Solver Provenance**:
    - Never bypass `SealedSolverBinary` SHA-256 sealing (incl. `verify_post_integrity()` after persistent parallel Z3 batches) or `VerificationReceipt::is_currently_valid_proved` checks.
-   - Current profile: `axiom-smt-v14-bounded-list-seq-and-quantifiers`. When SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` so stale receipts are invalidated and re-verified.
+   - Current profile: `axiom-smt-v15-option-result-list-and-bidirectional-let`. When SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` so stale receipts are invalidated and re-verified.
 9. **Respect Scoped Work**: Only modify files required for your task. Do not commit untracked temp files or unrelated `graphify-out/` churn.
 
 ## 3. Workspace Map
@@ -111,15 +111,15 @@ axiom solver-info [--json]
 | `crates/axiom-parser` | Lexer, parser, and multi-file `import` resolver (`load_module_with_imports`) for `.ax` source files |
 | `crates/axiom-effects` | Effect checking (`UndefinedEffect`, `UndeclaredEffect`, `DisallowedExternalCall`, pure contract enforcement) and handlers |
 | `crates/axiom-hole-extractor` | Extracts `?hole` definitions into isolated `HoleTask` v2 JSON contexts (`type_definitions`, `effect_signatures`, `available_helpers`, `local_bindings`) |
-| `crates/axiom-smt` | SMT-LIB2 encoder (recursive/nested/call-site/local Record invariants, `Enum(Record)`, structural `Record == Record`, bounded `List<T>` via Z3 `Seq`, `List<Record>` element invariants, bounded `forall`/`exists`, `ObligationKind::IndexOutOfBounds`), persistent parallel `SealedSolverBinary` Z3 runner, process watchdog, `if`-condition falsification, and cascade verifier |
-| `crates/axiom-diagnostics` | Strict `typecheck` (incl. duplicate-declaration, `Decimal`/`Int` discipline, and strict generic `Option<T>`/`Result<T, E>`/`List<T>` checks), 3-function self-hosted `generated_gate_policy.rs`, incremental diagnostics, and pipeline orchestrator returning `DiagnosticReport` |
-| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profile (`v14`), and `ProofCertificate` (`certificate.rs`) |
-| `crates/axiom-vfs` | Lossless comment-preserving formatter (`format_source` in `fmt.rs`, incl. `import` lines) and deterministic sync/export between `.ax` source files and `AstDatabase` (`--canonical-ast` idiomatic `if / else if / else` projection) |
-| `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop with comment-preserving `--apply` patcher, and zero-dep universal LLM engine (`llm.rs`: `openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`) |
-| `crates/axiom-transpiler` | Transpiles verified, hole-free Axiom AST to Rust (recursive `Pattern::Variant` typing, scoped `RecordUpdate`, strict `Decimal`/`Int`, `Vec<T>` lists & bounded `forall`/`exists` quantifiers, `non_fmt_panics`-safe assertions, erases `ghost fn`) |
-| `crates/axiom-ffi-gen` | Generates TypeScript declarations (incl. `--ts-bigint`), C headers, Rust C-ABI glue, and zero-shim standalone C-ABI adapter (erases `ghost fn`) |
+| `crates/axiom-smt` | SMT-LIB2 encoder (recursive/nested/call-site/local Record invariants, `Enum(Record)`, structural `Record == Record`, monomorphized `Option<T>`/`Result<T, E>` incl. `Option<List<T>>`/`Result<List<T>, E>`, bounded `List<T>` via Z3 `Seq`, `List<Record>` element invariants, bounded `forall`/`exists`, `ObligationKind::IndexOutOfBounds`), persistent parallel `SealedSolverBinary` Z3 runner, process watchdog, `if`-condition falsification, and cascade verifier |
+| `crates/axiom-diagnostics` | Strict `typecheck` (incl. duplicate-declaration, `Decimal`/`Int` discipline, strict generic `Option<T>`/`Result<T, E>`/`List<T>`, `RecordUpdate` `ty_name` checks, and bidirectional `let` propagation), 3-function self-hosted `generated_gate_policy.rs`, incremental diagnostics, and pipeline orchestrator returning `DiagnosticReport` |
+| `crates/axiom-db` | Content-addressed AST DB (`NodeHash`), commit DAG, task envelopes, receipts, verification profile (`v15`), and `ProofCertificate` (`certificate.rs`) |
+| `crates/axiom-vfs` | Lossless comment-preserving formatter (`format_source` in `fmt.rs`, incl. `import` lines, inline contract braces, CRLF normalization on `--check`) and deterministic sync/export between `.ax` source files and `AstDatabase` (`--canonical-ast` idiomatic `if / else if / else` projection) |
+| `crates/axiom-agent-pool` | `AgentTaskPool`, `VerifiedWorkspace`, CAS rebase, `CasEvent`, auto-heal loop with comment-preserving `--apply` patcher, `parse_strict_expr` gating, and zero-dep universal LLM engine (`llm.rs`: `openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`) |
+| `crates/axiom-transpiler` | Transpiles verified, hole-free Axiom AST to Rust (recursive `Pattern::Variant` typing, scoped `RecordUpdate`, strict `Decimal`/`Int`, `Vec<T>` lists & bounded `forall`/`exists` quantifiers, `non_fmt_panics`-safe assertions, warning-free `__` lint allows, erases `ghost fn`) |
+| `crates/axiom-ffi-gen` | Generates TypeScript declarations (incl. `--ts-bigint`), C headers, Rust C-ABI glue, and fail-closed zero-shim standalone C-ABI adapter (rejects 0-export modules, erases `ghost fn`) |
 | `crates/axiom-wit` | Generates WebAssembly Component Model (`.wit`) interfaces (`type decimal = s64;`) and guest Rust glue (erases `ghost fn`) |
-| `crates/axiom-cli` | `axiom` CLI binary, `audit-cert`, SARIF 2.1.0 output, async stdio `axiom lsp` (`definition`, `completion`, `documentSymbol`, live `AX003`), and Unity bridge generator (`bridge.rs`) |
+| `crates/axiom-cli` | `axiom` CLI binary, `audit-cert`, SARIF 2.1.0 output (also integrated in official `action.yml`), async stdio `axiom lsp` (`definition`, `completion`, `documentSymbol`, live `AX003`), and Unity bridge generator (`bridge.rs`) |
 
 ## 4. Agent Skills (`skills/`)
 

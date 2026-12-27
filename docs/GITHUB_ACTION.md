@@ -84,7 +84,7 @@ jobs:
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `paths` | yes | — | One or more `.ax` files or directories (whitespace- or newline-separated; `#` comment lines ignored). |
-| `version` | no | `'latest'` | Release tag (e.g., `v1.2.0`), `'latest'`, `'source'` (build from action repo), or `'path'` (use pre-installed `axiom` on `PATH`). |
+| `version` | no | `'latest'` | Release tag (e.g., `v1.3.0`), `'latest'`, `'source'` (build from action repo), or `'path'` (use pre-installed `axiom` on `PATH`). |
 | `axiom-bin` | no | `''` | Explicit path to a prebuilt `axiom` binary (overrides `version`). |
 | `repository` | no | `'VincentSai/Axiom'` | GitHub repository slug hosting Axiom release archives. |
 | `github-token` | no | `${{ github.token }}` | Optional token for GitHub Releases API requests. |

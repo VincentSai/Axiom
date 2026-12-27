@@ -2,15 +2,31 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.2.0` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.0` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-27
+
 ### Added
+- **Module Namespaces (`import "path.ax" as Alias;`)**: Added aliased module imports with 2-pass canonical lexical lowering, cycle and path-traversal checks, alias-aware `axiom lsp` support, and `examples/namespaced_demo/` (`common.ax`, `v1.ax`, `v2.ax`, `main.ax`).
+- **Native Monomorphized `Option<T>` / `Result<T, E>` & Strict Generics**: Added monomorphized SMT-LIB2 datatypes for `Option<T>`, `Result<T, E>`, and `Unit` payloads — including `Option<List<T>>` and `Result<List<T>, E>` — with strict generic arity/unification checks, nested `match`/`is` support, recursive Record invariant propagation, non-`Copy` transpiler `debug_assert!` safety, and `examples/option_result_demo.ax`.
+- **Bounded `List<T>` (Z3 `Seq`), Bounded Quantifiers & Bidirectional `let`**: Added `List<T>` literals (`[...]`), indexing (`xs[i]`), `len(xs)` / `xs.len()`, `push(xs, v)`, `concat(xs, ys)`, bounded `forall` / `exists i in start..end { pred }`, `ObligationKind::IndexOutOfBounds` safety obligations, refutation-only bounded-`Seq` witness fallback, bidirectional `let` type propagation (`let xs = []; xs`, `let x = Option.None; x`), LSP completions, and `examples/list_quantifier_demo.ax`.
+- **Official Cross-Platform GitHub Action**: Added [`action.yml`](action.yml) and [`docs/GITHUB_ACTION.md`](docs/GITHUB_ACTION.md) (Ubuntu, macOS, Windows) with SHA-256 verified release downloads, safe archive extraction, fail-closed SARIF 2.1.0 upload (even on failing PRs), offline `ProofCertificate` auditing, and CI dogfooding.
+- **15-Task Real LLM Self-Healing Benchmark Suite**: Added `examples/benchmark_llm/` (`tasks.json`, 15 tiered `.ax` templates, stdlib-only `run_benchmark.py` / `run_benchmark.ps1`) and recorded live 5-model results in [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md): `gemini-3.5-flash-lite` (`15/15`), `gpt-5.4-mini` (`15/15`), `deepseek-chat` (`15/15`), `gpt-4o-mini` (`14/15`), and `gpt-4.1-mini` (`13/15`).
+- **Type-Prefixed Record Updates & Strict Hole Parsing**: Added `Type { ...base, field: val }` record-update syntax (including qualified `Alias.Type { ...base, ... }`), `parse_strict_expr` (rejecting malformed `if`/`match` without `Expr::Raw` fallback), and sharper `match` record-pattern / tuple diagnostics.
 - **`export-wit --guest-rust`**: Wired `axiom_wit::generate_wit_guest_rust_glue` to the `axiom export-wit` CLI behind `--guest-rust`.
 - **`--unsafe-unverified` Override on Binding Generators**: Added explicit opt-in `--unsafe-unverified` flags to `export-ffi`, `export-wit`, and `bridge` after bringing them under the shared fail-closed code-emission gate.
 
+### Changed
+- Bumped workspace crate version to `1.3.0` (MSRV Rust `1.82`, Z3 `5.x`) and `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v15-option-result-list-and-bidirectional-let` (invalidating `v12`/`v13`/`v14` receipts by design).
+- Updated `axiom pool solve --engine gemini` default model to `gemini-3.5-flash-lite` and enriched auto-heal prompts with an Axiom syntax cheat sheet.
+
 ### Fixed
+- **`Expr::RecordUpdate` `ty_name` Soundness Validation**: Preserved and type-checked `ty_name` on `Type { ...base, field: val }` against `base`'s resolved type across AST, parser, typecheck, SMT, falsification, LSP, VFS, and transpiler, and added `List<T>` sort token handling.
+- **`axiom fmt` Inline Contract Braces & CRLF Check**: Kept contract braces inline during lossless formatting and normalized CRLF line endings on `axiom fmt --check` for Windows parity.
+- **`axiom-transpiler` Clean-Lint Emission**: Emitted `__` lint allows, dropped redundant index/`len` parens, borrowed string RHS on `+`, and avoided `non_fmt_panics` in generated assertions.
+- **`axiom-ffi-gen` Fail-Closed 0-Export `rust-adapter`**: Rejected modules with zero exported functions in standalone C-ABI adapter generation and silenced `__` type lints.
 - **Fail-Closed Code-Emission Gate Across All Backends**: Factored `enforce_code_emission_gate` and applied effect, typecheck, unresolved-hole, and SMT proof checks to `emit-rust`, `run`, `export-ffi`, `export-wit`, and `bridge`.
 - **Multi-File & Non-Truncated Proof Certificates**: `axiom verify --emit-cert` now records transitive `imported_files` SHA-256 digests and merged `ast_module_hash`, defaults to uncapped mutation testing when `--max-mutants` is omitted, and records `mutants_equivalent` / `mutants_total_generated`. `axiom audit-cert --require-strong` rejects unrecorded/tampered imports and truncated mutation coverage.
 - **Import Root-Dir Path-Traversal Containment**: `load_module_with_imports` rejects absolute and escaping relative `import` paths with `LoadError::PathTraversal`, surfaced with actionable hints in `axiom verify` and `axiom check`.
