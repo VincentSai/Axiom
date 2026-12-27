@@ -935,7 +935,23 @@ fn infer_expr_type_with_mode(
                 Ok(Type::Unit)
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            if let Some(ref expected_name) = ty_name {
+                if !ctx.records.contains_key(expected_name) {
+                    if ctx.enums.contains_key(expected_name) {
+                        return Err(format!(
+                            "type `{expected_name}` in record update is an enum, not a record"
+                        ));
+                    }
+                    return Err(format!(
+                        "unknown record type `{expected_name}` in record update"
+                    ));
+                }
+            }
             let mut base_ty = infer_expr_type_with_mode(base, env, ctx, allow_ghost)?;
             let mut seen_updates = HashSet::new();
             let mut update_types = Vec::with_capacity(updates.len());
@@ -947,19 +963,23 @@ fn infer_expr_type_with_mode(
                 update_types.push((fname, fty));
             }
             if matches!(base.as_ref(), Expr::Hole(_)) {
-                let update_field_names: Vec<&str> =
-                    updates.iter().map(|(f, _)| f.as_str()).collect();
-                for (rec_name, rec_fields) in &ctx.records {
-                    if update_field_names
-                        .iter()
-                        .all(|f| rec_fields.contains_key(*f))
-                    {
-                        base_ty = Type::Custom(rec_name.clone());
-                        break;
+                if let Some(ref expected_name) = ty_name {
+                    base_ty = Type::Custom(expected_name.clone());
+                } else {
+                    let update_field_names: Vec<&str> =
+                        updates.iter().map(|(f, _)| f.as_str()).collect();
+                    for (rec_name, rec_fields) in &ctx.records {
+                        if update_field_names
+                            .iter()
+                            .all(|f| rec_fields.contains_key(*f))
+                        {
+                            base_ty = Type::Custom(rec_name.clone());
+                            break;
+                        }
                     }
-                }
-                if matches!(base_ty, Type::Unit) {
-                    return Ok(base_ty);
+                    if matches!(base_ty, Type::Unit) {
+                        return Ok(base_ty);
+                    }
                 }
             }
             let Type::Custom(ref name) = base_ty else {
@@ -967,6 +987,13 @@ fn infer_expr_type_with_mode(
                     "cannot perform record update on non-record type `{base_ty:?}`"
                 ));
             };
+            if let Some(ref expected_name) = ty_name {
+                if expected_name != name {
+                    return Err(format!(
+                        "record update type mismatch: expected `{expected_name}`, got base of type `{name}`"
+                    ));
+                }
+            }
             let Some(expected_fields) = ctx.records.get(name) else {
                 return Err(format!("unknown record type `{name}` in record update"));
             };

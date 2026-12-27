@@ -696,7 +696,11 @@ fn collect_structural_mutants(
                 );
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
             // Drop individual updates (forgetting to update a field)
             for (idx, (field_name, _)) in updates.iter().enumerate() {
                 let label = format!("drop record update {field_name}");
@@ -708,6 +712,7 @@ fn collect_structural_mutants(
                     emit(
                         label,
                         Expr::RecordUpdate {
+                            ty_name: ty_name.clone(),
                             base: base.clone(),
                             updates: new_updates,
                         },
@@ -728,6 +733,7 @@ fn collect_structural_mutants(
                     emit(
                         mutation,
                         Expr::RecordUpdate {
+                            ty_name: ty_name.clone(),
                             base: base.clone(),
                             updates: new_updates,
                         },
@@ -744,6 +750,7 @@ fn collect_structural_mutants(
                         emit(
                             mutation,
                             Expr::RecordUpdate {
+                                ty_name: ty_name.clone(),
                                 base: base.clone(),
                                 updates: new_updates,
                             },
@@ -1183,15 +1190,25 @@ fn format_expr_compact(expr: &Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Expr::RecordUpdate { base, updates } => format!(
-            "{{ ...{}, {} }}",
-            format_expr_compact(base),
-            updates
-                .iter()
-                .map(|(k, v)| format!("{k}: {}", format_expr_compact(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let prefix = ty_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
+            format!(
+                "{prefix}{{ ...{}, {} }}",
+                format_expr_compact(base),
+                updates
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", format_expr_compact(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Expr::Match { target, arms } => format!(
             "match {} {{ {} }}",
             format_expr_compact(target),

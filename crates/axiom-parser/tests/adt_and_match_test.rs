@@ -123,6 +123,7 @@ fn parses_immutable_record_update() {
     assert_eq!(
         expr,
         Expr::RecordUpdate {
+            ty_name: None,
             base: Box::new(Expr::Ident("p1".into())),
             updates: vec![("x".into(), Expr::Literal(axiom_ast::Literal::Float(3.0)),)],
         }

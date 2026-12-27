@@ -594,6 +594,7 @@ fn record_with_enum_field_and_invariant_proved_by_z3() {
             enum_val("GateDecision", "Approved"),
         )],
         body: Expr::RecordUpdate {
+            ty_name: None,
             base: Box::new(Expr::Ident("o".into())),
             updates: vec![("status".into(), enum_val("GateDecision", "Approved"))],
         },

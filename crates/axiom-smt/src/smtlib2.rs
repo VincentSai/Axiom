@@ -378,7 +378,7 @@ fn collect_supported_enums(module: &Module) -> SupportedDatatypes {
                         self.scan_expr_for_list_records(v);
                     }
                 }
-                Expr::RecordUpdate { base, updates } => {
+                Expr::RecordUpdate { base, updates, .. } => {
                     self.scan_expr_for_list_records(base);
                     for (_, v) in updates {
                         self.scan_expr_for_list_records(v);
@@ -2955,7 +2955,7 @@ fn record_expr_to_field_smts(
             }
             Ok(sub_fields)
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             let base_rec_tys = match ctx.infer_type(base) {
                 Some(Type::Custom(ref rn)) => ctx.records.get(rn),
                 _ => None,
@@ -3336,7 +3336,7 @@ fn collect_expr_identifiers(expr: &Expr, names: &mut HashSet<String>) {
                 collect_expr_identifiers(v, names);
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             collect_expr_identifiers(base, names);
             for (f, v) in updates {
                 names.insert(f.clone());
@@ -3516,7 +3516,11 @@ fn alpha_rename_locals(
                 fields: new_fields,
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
             let new_base = alpha_rename_locals(base, call_id, seq, renames, ctx);
             let new_updates = updates
                 .iter()
@@ -3528,6 +3532,7 @@ fn alpha_rename_locals(
                 })
                 .collect();
             Expr::RecordUpdate {
+                ty_name: ty_name.clone(),
                 base: Box::new(new_base),
                 updates: new_updates,
             }
@@ -3712,7 +3717,7 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                     return Ok(f_expr.clone());
                 }
             }
-            if let Expr::RecordUpdate { base, updates } = &inlined_target {
+            if let Expr::RecordUpdate { base, updates, .. } = &inlined_target {
                 if let Some((_, f_expr)) = updates.iter().rev().find(|(k, _)| k == field) {
                     return Ok(f_expr.clone());
                 }
@@ -3740,13 +3745,18 @@ fn inline_calls(expr: &Expr, ctx: &SmtContext, depth: usize) -> Result<Expr, Str
                 fields: new_fields,
             })
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
             let new_base = inline_calls(base, ctx, depth)?;
             let new_updates = updates
                 .iter()
                 .map(|(k, v)| Ok((k.clone(), inline_calls(v, ctx, depth)?)))
                 .collect::<Result<_, String>>()?;
             Ok(Expr::RecordUpdate {
+                ty_name: ty_name.clone(),
                 base: Box::new(new_base),
                 updates: new_updates,
             })
@@ -3889,13 +3899,18 @@ fn substitute_expr(expr: &Expr, subs: &HashMap<String, Expr>) -> Expr {
                 fields: new_fields,
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
             let new_base = substitute_expr(base, subs);
             let new_updates = updates
                 .iter()
                 .map(|(k, v)| (k.clone(), substitute_expr(v, subs)))
                 .collect();
             Expr::RecordUpdate {
+                ty_name: ty_name.clone(),
                 base: Box::new(new_base),
                 updates: new_updates,
             }
@@ -5442,7 +5457,12 @@ fn substitute_expr_with_subs(expr: &Expr, subs: &HashMap<String, Expr>) -> Expr 
                 .map(|(k, v)| (k.clone(), substitute_expr_with_subs(v, subs)))
                 .collect(),
         },
-        Expr::RecordUpdate { base, updates } => Expr::RecordUpdate {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => Expr::RecordUpdate {
+            ty_name: ty_name.clone(),
             base: Box::new(substitute_expr_with_subs(base, subs)),
             updates: updates
                 .iter()
@@ -6617,7 +6637,7 @@ fn collect_safety_obligations_recursive(
                 }
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             collect_safety_obligations_recursive(
                 base,
                 var_types,

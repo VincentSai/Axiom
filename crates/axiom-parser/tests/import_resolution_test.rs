@@ -657,3 +657,49 @@ fn missing_eff() -> Int with [A.MissingEff] { 0 }
     .expect("from_source should resolve aliased imports");
     assert!(vmod.functions.iter().any(|f| f.name == "mod_a__foo"));
 }
+
+#[test]
+fn alias_qualified_record_update_rewrites_ty_name() {
+    let dir = TempDir::new("ns_rec_upd");
+    dir.write(
+        "billing.ax",
+        r#"
+type Order = { total: Decimal, shipping: Decimal }
+fn waive_in_module(o: Order) -> Order { Order { ...o, shipping: 0.0d } }
+"#,
+    );
+    let entry = dir.write(
+        "entry.ax",
+        r#"
+import "billing.ax" as Billing;
+fn waive(order: Billing.Order) -> Billing.Order {
+    Billing.Order { ...order, shipping: 0.0d }
+}
+"#,
+    );
+
+    let (module, _) = load_module_with_imports(&entry).expect("should load");
+    let waive = module.functions.iter().find(|f| f.name == "waive").unwrap();
+    assert!(
+        matches!(
+            &waive.body,
+            axiom_ast::Expr::RecordUpdate { ty_name: Some(name), .. } if name == "billing__Order"
+        ),
+        "expected canonicalized ty_name `billing__Order`, got {:?}",
+        waive.body
+    );
+
+    let waive_mod = module
+        .functions
+        .iter()
+        .find(|f| f.name == "billing__waive_in_module")
+        .unwrap();
+    assert!(
+        matches!(
+            &waive_mod.body,
+            axiom_ast::Expr::RecordUpdate { ty_name: Some(name), .. } if name == "billing__Order"
+        ),
+        "expected canonicalized ty_name `billing__Order` inside imported module, got {:?}",
+        waive_mod.body
+    );
+}

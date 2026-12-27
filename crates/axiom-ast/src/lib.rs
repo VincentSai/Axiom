@@ -118,6 +118,8 @@ fn type_to_sort_token(ty: &Type) -> Option<String> {
                     type_to_sort_token(&ok)?,
                     type_to_sort_token(&err)?
                 ))
+            } else if let Some(inner) = ty.as_list_inner() {
+                Some(format!("__ax_List__{}__end", type_to_sort_token(&inner)?))
             } else if s.is_empty()
                 || s == "_"
                 || s.contains('<')
@@ -448,6 +450,8 @@ pub enum Expr {
         fields: Vec<(String, Expr)>,
     },
     RecordUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ty_name: Option<String>,
         base: Box<Expr>,
         updates: Vec<(String, Expr)>,
     },
@@ -796,7 +800,12 @@ fn rewrite_invariant_expr(
                 })
                 .collect(),
         },
-        Expr::RecordUpdate { base, updates } => Expr::RecordUpdate {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => Expr::RecordUpdate {
+            ty_name: ty_name.clone(),
             base: Box::new(rewrite_invariant_expr(
                 base,
                 target_expr,
@@ -932,7 +941,7 @@ pub fn visit_expr<F: FnMut(&Expr)>(expr: &Expr, f: &mut F) {
                 visit_expr(val, f);
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             visit_expr(base, f);
             for (_, val) in updates {
                 visit_expr(val, f);
@@ -1030,7 +1039,7 @@ pub fn visit_expr_mut_control<F: FnMut(&mut Expr) -> VisitControl>(
             }
             VisitControl::Continue
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             if visit_expr_mut_control(base, f) == VisitControl::Break {
                 return VisitControl::Break;
             }
@@ -1270,6 +1279,48 @@ mod tests {
         assert_ne!(s1, s2);
         assert!(s1.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         assert!(s2.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+
+        // List<T> inside Option / Result
+        let opt_list_int = Type::make_option(Type::make_list(Type::Int));
+        assert_eq!(
+            opt_list_int.smt_monomorphized_sort_name(),
+            Some("__ax_Opt____ax_List__Int__end__end".into())
+        );
+        let res_list_int_bool = Type::make_result(Type::make_list(Type::Int), Type::Bool);
+        assert_eq!(
+            res_list_int_bool.smt_monomorphized_sort_name(),
+            Some("__ax_Res____ax_List__Int__end__sep__Bool__end".into())
+        );
+        let opt_list_opt_int = Type::make_option(Type::make_list(Type::make_option(Type::Int)));
+        let list_opt_int_in_opt = Type::make_option(Type::make_option(Type::make_list(Type::Int)));
+        let l1 = opt_list_opt_int.smt_monomorphized_sort_name().unwrap();
+        let l2 = list_opt_int_in_opt.smt_monomorphized_sort_name().unwrap();
+        assert_ne!(l1, l2);
+        assert!(l1.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        assert!(l2.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+
+        assert_eq!(
+            Type::make_list(Type::Int).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::make_list(Type::Float)).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::make_list(Type::String)).smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_option(Type::make_list(Type::Custom("_".into())))
+                .smt_monomorphized_sort_name(),
+            None
+        );
+        assert_eq!(
+            Type::make_result(Type::Int, Type::make_list(Type::Float))
+                .smt_monomorphized_sort_name(),
+            None
+        );
     }
 
     #[test]

@@ -595,15 +595,25 @@ fn format_expr(expression: &Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Expr::RecordUpdate { base, updates } => format!(
-            "{{ ...{}, {} }}",
-            format_expr(base),
-            updates
-                .iter()
-                .map(|(name, value)| format!("{name}: {}", format_expr(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let prefix = ty_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
+            format!(
+                "{prefix}{{ ...{}, {} }}",
+                format_expr(base),
+                updates
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {}", format_expr(value)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Expr::Match { .. } => "match expression".into(),
         Expr::ListLit(elems) => format!(
             "[{}]",

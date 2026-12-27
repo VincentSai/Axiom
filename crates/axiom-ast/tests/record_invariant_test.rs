@@ -128,6 +128,7 @@ fn does_not_rewrite_call_targets_shadowed_lets_non_fields_or_record_keys() {
         },
         // RecordUpdate: base rewritten, update key untouched, update value rewritten
         Expr::RecordUpdate {
+            ty_name: None,
             base: Box::new(Expr::Ident("self".into())),
             updates: vec![("balance".into(), Expr::Ident("balance".into()))],
         },
@@ -190,6 +191,7 @@ fn does_not_rewrite_call_targets_shadowed_lets_non_fields_or_record_keys() {
     assert_eq!(
         expanded[4],
         Expr::RecordUpdate {
+            ty_name: None,
             base: Box::new(Expr::Ident("a".into())),
             updates: vec![("balance".into(), acc_balance)],
         }

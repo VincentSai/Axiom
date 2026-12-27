@@ -452,7 +452,7 @@ fn expr_contains_float_operation(expr: &Expr, type_env: &mut TypeEnv) -> bool {
         Expr::RecordInit { fields, .. } => fields
             .iter()
             .any(|(_, v)| expr_contains_float_operation(v, type_env)),
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             expr_contains_float_operation(base, type_env)
                 || updates
                     .iter()
@@ -584,7 +584,7 @@ fn expr_contains_decimal(expr: &Expr, type_env: &mut TypeEnv) -> bool {
         Expr::RecordInit { fields, .. } => fields
             .iter()
             .any(|(_, v)| expr_contains_decimal(v, type_env)),
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             expr_contains_decimal(base, type_env)
                 || updates
                     .iter()
@@ -712,7 +712,7 @@ fn expr_may_overflow(expr: &Expr, type_env: &mut TypeEnv) -> bool {
         Expr::RecordInit { fields, .. } => {
             fields.iter().any(|(_, v)| expr_may_overflow(v, type_env))
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             expr_may_overflow(base, type_env)
                 || updates.iter().any(|(_, v)| expr_may_overflow(v, type_env))
         }

@@ -929,22 +929,9 @@ fn rewrite_expr(
             }
         }
         Expr::RecordInit { ty_name, fields } => {
-            let new_ty_name = ty_name.as_ref().map(|raw| {
-                if let Some((alias, rec)) = raw.split_once('.') {
-                    if !rec.contains('.') {
-                        if let Some(exp) = aliases.get(alias) {
-                            if let Some(canon) = exp.records.get(rec) {
-                                return canon.clone();
-                            }
-                        }
-                    }
-                    raw.clone()
-                } else if !own_prefix.is_empty() && own.records.contains(raw) {
-                    format!("{own_prefix}{raw}")
-                } else {
-                    raw.clone()
-                }
-            });
+            let new_ty_name = ty_name
+                .as_ref()
+                .map(|raw| rewrite_base_type_name(raw, own_prefix, own, aliases));
             Expr::RecordInit {
                 ty_name: new_ty_name,
                 fields: fields
@@ -958,7 +945,14 @@ fn rewrite_expr(
                     .collect(),
             }
         }
-        Expr::RecordUpdate { base, updates } => Expr::RecordUpdate {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => Expr::RecordUpdate {
+            ty_name: ty_name
+                .as_ref()
+                .map(|raw| rewrite_base_type_name(raw, own_prefix, own, aliases)),
             base: Box::new(rewrite_expr(base, own_prefix, own, aliases, shadowed)),
             updates: updates
                 .iter()
@@ -2075,6 +2069,7 @@ impl<'a> Parser<'a> {
                 self.parse_record_fields()?
             };
             Ok(Expr::RecordUpdate {
+                ty_name: None,
                 base: Box::new(base),
                 updates,
             })
@@ -2173,6 +2168,7 @@ impl<'a> Parser<'a> {
                 self.parse_record_fields()?
             };
             Ok(Expr::RecordUpdate {
+                ty_name: Some(ty_name),
                 base: Box::new(base),
                 updates,
             })

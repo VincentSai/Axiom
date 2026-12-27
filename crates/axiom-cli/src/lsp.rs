@@ -1871,15 +1871,25 @@ fn format_expr(expr: &Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Expr::RecordUpdate { base, updates } => format!(
-            "{{ ...{}, {} }}",
-            format_expr(base),
-            updates
-                .iter()
-                .map(|(k, v)| format!("{k}: {}", format_expr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let prefix = ty_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
+            format!(
+                "{prefix}{{ ...{}, {} }}",
+                format_expr(base),
+                updates
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", format_expr(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Expr::Match { target, arms } => {
             let arms_str: Vec<String> = arms
                 .iter()

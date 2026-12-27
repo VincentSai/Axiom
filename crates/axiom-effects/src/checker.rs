@@ -225,7 +225,7 @@ fn collect_calls(expression: &Expr, calls: &mut Vec<Vec<String>>) {
                 collect_calls(value, calls);
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             collect_calls(base, calls);
             for (_, value) in updates {
                 collect_calls(value, calls);

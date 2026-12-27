@@ -418,7 +418,7 @@ fn contains_hole_or_unsupported(expr: &Expr, ctx: Option<&SolverContext>) -> boo
         Expr::RecordInit { fields, .. } => fields
             .iter()
             .any(|(_, e)| contains_hole_or_unsupported(e, ctx)),
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             contains_hole_or_unsupported(base, ctx)
                 || updates
                     .iter()
@@ -500,7 +500,7 @@ fn extract_constants(expr: &Expr, list: &mut Vec<f64>) {
                 extract_constants(f_expr, list);
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             extract_constants(base, list);
             for (_, f_expr) in updates {
                 extract_constants(f_expr, list);
@@ -654,7 +654,7 @@ fn eval_expr_internal(
             }
             Ok(Value::Record(map))
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             let base_val = eval_expr_internal(base, env, ctx, depth + 1)?;
             if let Value::Record(mut map) = base_val {
                 for (f_name, f_expr) in updates {

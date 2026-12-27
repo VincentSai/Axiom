@@ -689,7 +689,7 @@ fn collect_hole_occurrences<'a>(
                 collect_hole_occurrences(module, value, env, scopes, out);
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             collect_hole_occurrences(module, base, env, scopes, out);
             for (_, value) in updates {
                 collect_hole_occurrences(module, value, env, scopes, out);
@@ -838,7 +838,15 @@ fn format_expr_at_precedence(expression: &Expr, parent_precedence: u8) -> String
                 .join(", ");
             (format!("{name} {{ {fields} }}"), 8)
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let prefix = ty_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
             let updates = updates
                 .iter()
                 .map(|(field, value)| format!("{field}: {}", format_expr(value)))
@@ -846,7 +854,7 @@ fn format_expr_at_precedence(expression: &Expr, parent_precedence: u8) -> String
                 .join(", ");
             let separator = if updates.is_empty() { "" } else { ", " };
             (
-                format!("{{ ...{}{separator}{updates} }}", format_expr(base)),
+                format!("{prefix}{{ ...{}{separator}{updates} }}", format_expr(base)),
                 8,
             )
         }

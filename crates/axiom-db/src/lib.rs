@@ -2105,7 +2105,7 @@ pub fn replace_hole_in_expr(expression: &mut Expr, hole_id: &str, solution: &Exp
         Expr::RecordInit { fields, .. } => fields.iter_mut().fold(false, |changed, (_, value)| {
             replace_hole_in_expr(value, hole_id, solution) | changed
         }),
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             let base_changed = replace_hole_in_expr(base, hole_id, solution);
             let updates_changed = updates.iter_mut().fold(false, |changed, (_, value)| {
                 replace_hole_in_expr(value, hole_id, solution) | changed

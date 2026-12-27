@@ -106,6 +106,41 @@ fn record_update_rejects_non_record_and_duplicate_fields() {
 }
 
 #[test]
+fn record_update_validates_explicit_ty_name() {
+    let matching = r#"
+        type A = { x: Int }
+        fn ok(a: A) -> A { A { ...a, x: 2 } }
+    "#;
+    let reports = diagnose_source(matching);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.status != DiagnosticStatus::TypeError),
+        "matching RecordUpdate ty_name should succeed, got: {reports:?}"
+    );
+
+    let mismatch = r#"
+        type A = { x: Int }
+        type B = { x: Int }
+        fn bad(a: A) -> B { B { ...a, x: 1 } }
+    "#;
+    assert_type_error(mismatch, &["mismatch", "B", "A"]);
+
+    let unknown_ty = r#"
+        type A = { x: Int }
+        fn bad(a: A) -> A { Ghost { ...a, x: 1 } }
+    "#;
+    assert_type_error(unknown_ty, &["unknown record type", "Ghost"]);
+
+    let enum_ty = r#"
+        type A = { x: Int }
+        type Kind = | One | Two
+        fn bad(a: A) -> A { Kind { ...a, x: 1 } }
+    "#;
+    assert_type_error(enum_ty, &["Kind", "enum", "not a record"]);
+}
+
+#[test]
 fn record_update_allows_hole_base_fallback() {
     let module = Module {
         types: vec![TypeDef::Record {
@@ -131,6 +166,7 @@ fn record_update_allows_hole_base_fallback() {
             requires: vec![],
             ensures: vec![],
             body: Expr::RecordUpdate {
+                ty_name: None,
                 base: Box::new(Expr::Hole("base".into())),
                 updates: vec![("x".into(), Expr::Literal(Literal::Int(42)))],
             },
@@ -140,6 +176,17 @@ fn record_update_allows_hole_base_fallback() {
     assert!(
         check_module_types(&module).is_ok(),
         "RecordUpdate with Expr::Hole base should remain allowed during typecheck"
+    );
+
+    let mut bad_hole_mod = module.clone();
+    bad_hole_mod.functions[0].body = Expr::RecordUpdate {
+        ty_name: Some("Missing".into()),
+        base: Box::new(Expr::Hole("base".into())),
+        updates: vec![("x".into(), Expr::Literal(Literal::Int(42)))],
+    };
+    assert!(
+        check_module_types(&bad_hole_mod).is_err(),
+        "RecordUpdate with Hole base and unknown ty_name must fail typecheck"
     );
 }
 

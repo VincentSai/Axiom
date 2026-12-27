@@ -356,12 +356,20 @@ fn format_expr(expr: &Expr, context_precedence: u8) -> String {
                 None => format!("{{ {fields} }}"),
             }
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate {
+            ty_name,
+            base,
+            updates,
+        } => {
+            let prefix = ty_name
+                .as_deref()
+                .map(|n| format!("{n} "))
+                .unwrap_or_default();
             let updates = format_record_fields(updates);
             if updates.is_empty() {
-                format!("{{ ...{} }}", format_expr(base, 0))
+                format!("{prefix}{{ ...{} }}", format_expr(base, 0))
             } else {
-                format!("{{ ...{}, {updates} }}", format_expr(base, 0))
+                format!("{prefix}{{ ...{}, {updates} }}", format_expr(base, 0))
             }
         }
         Expr::Match { target, arms } => {

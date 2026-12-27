@@ -356,6 +356,7 @@ fn parses_type_prefixed_record_update_and_rejects_record_pattern_and_tuple() {
     assert_eq!(
         unqualified,
         Expr::RecordUpdate {
+            ty_name: Some("Order".into()),
             base: Box::new(Expr::Ident("order".into())),
             updates: vec![("shipping".into(), Expr::Literal(Literal::Decimal(0)))],
         }
@@ -366,6 +367,7 @@ fn parses_type_prefixed_record_update_and_rejects_record_pattern_and_tuple() {
     assert_eq!(
         qualified,
         Expr::RecordUpdate {
+            ty_name: Some("Billing.Order".into()),
             base: Box::new(Expr::Ident("order".into())),
             updates: vec![("shipping".into(), Expr::Literal(Literal::Decimal(0)))],
         }

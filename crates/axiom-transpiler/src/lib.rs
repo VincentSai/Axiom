@@ -596,7 +596,7 @@ fn expr_mentions_decimal(expr: &Expr) -> bool {
             expr_mentions_decimal(target) || arms.iter().any(|arm| expr_mentions_decimal(&arm.body))
         }
         Expr::RecordInit { fields, .. } => fields.iter().any(|(_, v)| expr_mentions_decimal(v)),
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             expr_mentions_decimal(base) || updates.iter().any(|(_, v)| expr_mentions_decimal(v))
         }
         Expr::FieldAccess { target, .. } => expr_mentions_decimal(target),
@@ -1031,7 +1031,7 @@ fn transpile_expr_with_prec(
                 .join(", ");
             Ok(format!("{name} {{ {fields_str} }}"))
         }
-        Expr::RecordUpdate { base, updates } => {
+        Expr::RecordUpdate { base, updates, .. } => {
             let base_str = transpile_expr(base, ctx)?;
             let updates_str = updates
                 .iter()
