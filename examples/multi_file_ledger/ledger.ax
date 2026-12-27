@@ -46,7 +46,7 @@ fn sweep_to_reserve(w: Wallet, amount: Decimal) -> Wallet
         result.reserve.id == w.reserve.id,
         (w.primary.balance >= amount) => (
             result.primary.balance == w.primary.balance - amount
-                && result.reserve.balance == w.reserve.balance + amount
+            && result.reserve.balance == w.reserve.balance + amount
         ),
         (w.primary.balance < amount) => (result == w),
     }

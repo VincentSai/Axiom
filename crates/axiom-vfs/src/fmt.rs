@@ -833,10 +833,16 @@ impl Formatter {
             && self.top_state == TopState::FnClauses
             && Self::is_fn_clause_keyword(&tok);
 
+        let is_contract_open_brace = self.is_top_level()
+            && matches!(self.top_state, TopState::FnClauses | TopState::FnReturnType)
+            && tok.kind == TokenKind::LBrace
+            && matches!(self.prev_text.as_deref(), Some("requires" | "ensures"));
+
         let force_fn_body_newline = self.is_top_level()
             && matches!(self.top_state, TopState::FnClauses | TopState::FnReturnType)
             && tok.kind == TokenKind::LBrace
-            && self.fn_had_clauses;
+            && self.fn_had_clauses
+            && !is_contract_open_brace;
 
         let force_top_decl_newline = self.is_top_level()
             && self.top_state == TopState::Idle
@@ -869,6 +875,10 @@ impl Formatter {
             force_newline = true;
             force_blank = !self.out.is_empty() && tok.newlines_before >= 2;
             target_indent = self.delim_stack.last().map_or(0, |f| f.outer_indent);
+        } else if is_contract_open_brace && !had_leading_trivia {
+            // Keep `requires {` and `ensures {` inline, repairing previously split output.
+            force_newline = false;
+            target_indent = 1;
         } else if tok.newlines_before > 0 && !self.out.is_empty() {
             force_newline = true;
             force_blank = tok.newlines_before >= 2;
@@ -884,6 +894,7 @@ impl Formatter {
         } else if self.is_top_level() {
             if (self.top_state == TopState::EnumMultiLine && tok.kind == TokenKind::Pipe)
                 || (self.top_state == TopState::FnClauses && Self::is_fn_clause_keyword(&tok))
+                || is_contract_open_brace
             {
                 target_indent = 1;
             } else if Self::is_top_decl_keyword(&tok)

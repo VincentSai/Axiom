@@ -527,3 +527,125 @@ fn check(xs: List<Int>, target: Int) -> Bool
         "formatter must be idempotent"
     );
 }
+
+#[test]
+fn keeps_contract_and_invariant_braces_inline_and_repairs_split_output() {
+    let clean = r#"type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+}
+
+fn deposit(a: Account, amount: Decimal) -> Account
+    requires {
+        amount > 0.0d,
+    }
+    ensures {
+        result.id == a.id,
+        result.balance == a.balance + amount,
+    }
+{
+    { ...a, balance: a.balance + amount }
+}
+"#;
+
+    let formatted = assert_roundtrip(clean, "inline_contract_braces", true);
+    assert_eq!(
+        formatted, clean,
+        "already formatted source must be unchanged"
+    );
+    assert!(!formatted.contains("requires\n{"), "{formatted}");
+    assert!(!formatted.contains("ensures\n{"), "{formatted}");
+    assert!(formatted.contains("} invariant {"), "{formatted}");
+    assert!(
+        formatted.contains("    requires {\n        amount > 0.0d,\n    }"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("    ensures {\n        result.id == a.id,\n        result.balance == a.balance + amount,\n    }\n{\n"),
+        "{formatted}"
+    );
+
+    // Previously mangled `requires\n{` / `ensures\n{` must be repaired cleanly.
+    let mangled = r#"type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+}
+
+fn deposit(a: Account, amount: Decimal) -> Account
+    requires
+{
+    amount > 0.0d,
+}
+    ensures
+{
+    result.id == a.id,
+    result.balance == a.balance + amount,
+}
+{
+    { ...a, balance: a.balance + amount }
+}
+"#;
+    let repaired = assert_roundtrip(mangled, "repair_split_contract_braces", true);
+    assert_eq!(
+        repaired, clean,
+        "mangled contract braces must repair to canonical form:\n{repaired}"
+    );
+
+    // Single-line and comment-separated contract clauses remain valid and properly indented.
+    let commented = r#"fn clamp(x: Int) -> Int
+    requires // must stay bounded
+    {
+        x >= -10,
+    }
+    ensures { x >= 0 }
+{
+    if x < 0 { 0 } else { x }
+}
+"#;
+    let fmt_commented = assert_roundtrip(commented, "commented_contract_braces", true);
+    assert!(
+        fmt_commented
+            .contains("    requires // must stay bounded\n    {\n        x >= -10,\n    }"),
+        "{fmt_commented}"
+    );
+    assert!(
+        fmt_commented.contains("    ensures { x >= 0 }\n{\n"),
+        "{fmt_commented}"
+    );
+}
+
+#[test]
+fn crlf_formats_identically_to_lf() {
+    let lf = r#"type Item = {
+    qty: Int,
+} invariant {
+    qty >= 0,
+}
+
+fn bump(item: Item) -> Item
+    requires {
+        item.qty < 100,
+    }
+    ensures {
+        result.qty == item.qty + 1,
+    }
+{
+    { ...item, qty: item.qty + 1 }
+}
+"#;
+    let crlf = lf.replace('\n', "\r\n");
+    let fmt_lf = format_source(lf).expect("LF format must succeed");
+    let fmt_crlf = format_source(&crlf).expect("CRLF format must succeed");
+    assert_eq!(fmt_lf, fmt_crlf, "CRLF input must format identically to LF");
+    assert!(
+        !fmt_crlf.contains('\r'),
+        "formatted output must use LF only"
+    );
+    assert_eq!(fmt_lf, lf, "input should already be canonically formatted");
+}

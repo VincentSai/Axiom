@@ -25,14 +25,13 @@ type Wallet = {
 
 // Safe signed 64-bit integer division returning Option<Int>.
 fn safe_div(a: Int, b: Int) -> Option<Int>
-    ensures
-{
-    (b == 0 || (a == (-9223372036854775807 - 1) && b == -1)) => (result is None),
-    (b != 0 && !(a == (-9223372036854775807 - 1) && b == -1)) => (result is Some && match result {
-        Some(q) => q == a / b,
-        None => false,
-    }),
-}
+    ensures {
+        (b == 0 || (a == (-9223372036854775807 - 1) && b == -1)) => (result is None),
+        (b != 0 && !(a == (-9223372036854775807 - 1) && b == -1)) => (result is Some && match result {
+            Some(q) => q == a / b,
+            None => false,
+        }),
+    }
 {
     if b == 0 {
         None
@@ -45,14 +44,13 @@ fn safe_div(a: Int, b: Int) -> Option<Int>
 
 // Exhaustive match helper for Option<Int>.
 fn unwrap_or_default(opt: Option<Int>, fallback: Int) -> Int
-    ensures
-{
-    (opt is None) => (result == fallback),
-    (opt is Some) => (match opt {
-        Some(v) => result == v,
-        None => false,
-    }),
-}
+    ensures {
+        (opt is None) => (result == fallback),
+        (opt is Some) => (match opt {
+            Some(v) => result == v,
+            None => false,
+        }),
+    }
 {
     match opt {
         Some(v) => v,
@@ -62,22 +60,20 @@ fn unwrap_or_default(opt: Option<Int>, fallback: Int) -> Int
 
 // Exact fixed-point Decimal withdrawal returning Result<Decimal, MathError>.
 fn withdraw(balance: Decimal, amount: Decimal) -> Result<Decimal, MathError>
-    requires
-{
-    balance >= 0.0d,
-    balance <= 1000000000.0d,
-    amount >= -1000000000.0d,
-    amount <= 1000000000.0d,
-}
-    ensures
-{
-    (amount <= 0.0d) => (result == Err(MathError.InvalidAmount)),
-    (amount > 0.0d && amount > balance) => (result == Err(MathError.InsufficientFunds)),
-    (amount > 0.0d && amount <= balance) => (result is Ok && match result {
-        Ok(next) => next == balance - amount,
-        Err(_) => false,
-    }),
-}
+    requires {
+        balance >= 0.0d,
+        balance <= 1000000000.0d,
+        amount >= -1000000000.0d,
+        amount <= 1000000000.0d,
+    }
+    ensures {
+        (amount <= 0.0d) => (result == Err(MathError.InvalidAmount)),
+        (amount > 0.0d && amount > balance) => (result == Err(MathError.InsufficientFunds)),
+        (amount > 0.0d && amount <= balance) => (result is Ok && match result {
+            Ok(next) => next == balance - amount,
+            Err(_) => false,
+        }),
+    }
 {
     if amount <= 0.0d {
         Err(MathError.InvalidAmount)
@@ -90,14 +86,13 @@ fn withdraw(balance: Decimal, amount: Decimal) -> Result<Decimal, MathError>
 
 // Smart constructor returning Option<Wallet> whose invariant is enforced by Z3.
 fn try_open_wallet(id: Int, initial_balance: Decimal) -> Option<Wallet>
-    ensures
-{
-    (id <= 0 || initial_balance < 0.0d || initial_balance > 1000000000.0d) => (result is None),
-    (id > 0 && initial_balance >= 0.0d && initial_balance <= 1000000000.0d) => (result is Some && match result {
-        Some(w) => w.id == id && w.balance == initial_balance,
-        None => false,
-    }),
-}
+    ensures {
+        (id <= 0 || initial_balance < 0.0d || initial_balance > 1000000000.0d) => (result is None),
+        (id > 0 && initial_balance >= 0.0d && initial_balance <= 1000000000.0d) => (result is Some && match result {
+            Some(w) => w.id == id && w.balance == initial_balance,
+            None => false,
+        }),
+    }
 {
     if id <= 0 {
         None
@@ -112,11 +107,10 @@ fn try_open_wallet(id: Int, initial_balance: Decimal) -> Option<Wallet>
 
 // Validation function returning Result<(), MathError> (Unit payload).
 fn validate_divisor(d: Int) -> Result<(), MathError>
-    ensures
-{
-    (d == 0) => (result == Err(MathError.DivisionByZero)),
-    (d != 0) => (result == Ok(())),
-}
+    ensures {
+        (d == 0) => (result == Err(MathError.DivisionByZero)),
+        (d != 0) => (result == Ok(())),
+    }
 {
     if d == 0 {
         Err(MathError.DivisionByZero)

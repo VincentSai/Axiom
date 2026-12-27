@@ -23,36 +23,33 @@ ghost fn metric(p: Point) -> Int {
 }
 
 fn compute(p: Point, b: Base.Basis) -> Int
-    requires
-{
-    p.x <= 1000,
-    p.y <= 1000,
-    p.z <= 1000,
-    b.scale <= 10,
-}
-    ensures
-{
-    result >= metric(p),
-}
+    requires {
+        p.x <= 1000,
+        p.y <= 1000,
+        p.z <= 1000,
+        b.scale <= 10,
+    }
+    ensures {
+        result >= metric(p),
+    }
 {
     Base.scale_value(b, p.x + p.y + p.z)
 }
 
 fn check_status(s: Status) -> Int
-    ensures
-{
-    result >= 0,
-    match s {
-        Ready => result == 0,
-        Err(code) => if code < 0 {
-            result == 2
-        } else if code >= 1000 {
-            result == 1000
-        } else {
-            result == code + 1
+    ensures {
+        result >= 0,
+        match s {
+            Ready => result == 0,
+            Err(code) => if code < 0 {
+                result == 2
+            } else if code >= 1000 {
+                result == 1000
+            } else {
+                result == code + 1
+            },
         },
-    },
-}
+    }
 {
     match s {
         Ready => 0,

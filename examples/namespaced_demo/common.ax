@@ -5,17 +5,15 @@ type Basis = {
 }
 
 fn scale_value(b: Basis, x: Int) -> Int
-    requires
-{
-    b.scale <= 1000,
-    x >= 0,
-    x <= 1000000,
-}
-    ensures
-{
-    result == b.scale * x,
-    result >= x,
-}
+    requires {
+        b.scale <= 1000,
+        x >= 0,
+        x <= 1000000,
+    }
+    ensures {
+        result == b.scale * x,
+        result >= x,
+    }
 {
     b.scale * x
 }

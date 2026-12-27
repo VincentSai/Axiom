@@ -19,28 +19,25 @@ type Account = {
 
 // Returns the first element when the list is provably non-empty.
 fn first_element(xs: List<Int>) -> Int
-    requires
-{
-    len(xs) > 0,
-}
-    ensures
-{
-    result == xs[0],
-}
+    requires {
+        len(xs) > 0,
+    }
+    ensures {
+        result == xs[0],
+    }
 {
     xs[0]
 }
 
 // Bounds-checked lookup returning Option<Int>.
 fn safe_get(xs: List<Int>, i: Int) -> Option<Int>
-    ensures
-{
-    (i < 0 || i >= xs.len()) => (result is None),
-    (i >= 0 && i < xs.len()) => (result is Some && match result {
-        Some(v) => v == xs[i],
-        None => false,
-    }),
-}
+    ensures {
+        (i < 0 || i >= xs.len()) => (result is None),
+        (i >= 0 && i < xs.len()) => (result is Some && match result {
+            Some(v) => v == xs[i],
+            None => false,
+        }),
+    }
 {
     if i >= 0 && i < xs.len() {
         Some(xs[i])
@@ -51,51 +48,45 @@ fn safe_get(xs: List<Int>, i: Int) -> Option<Int>
 
 // Appends a non-negative integer while preserving all prior elements and non-negativity.
 fn push_nonneg(xs: List<Int>, v: Int) -> List<Int>
-    requires
-{
-    len(xs) < 1000000,
-    forall i in 0..len(xs) { xs[i] >= 0 },
-    v >= 0,
-}
-    ensures
-{
-    len(result) == len(xs) + 1,
-    result[len(xs)] == v,
-    forall i in 0..len(xs) { result[i] == xs[i] },
-    forall i in 0..len(result) { result[i] >= 0 },
-}
+    requires {
+        len(xs) < 1000000,
+        forall i in 0..len(xs) { xs[i] >= 0 },
+        v >= 0,
+    }
+    ensures {
+        len(result) == len(xs) + 1,
+        result[len(xs)] == v,
+        forall i in 0..len(xs) { result[i] == xs[i] },
+        forall i in 0..len(result) { result[i] >= 0 },
+    }
 {
     push(xs, v)
 }
 
 // Concatenates two bounded lists, preserving both lengths and every element in order.
 fn join_lists(a: List<Int>, b: List<Int>) -> List<Int>
-    requires
-{
-    len(a) < 1000000,
-    len(b) < 1000000,
-}
-    ensures
-{
-    len(result) == len(a) + len(b),
-    forall i in 0..len(a) { result[i] == a[i] },
-    forall j in 0..len(b) { result[len(a) + j] == b[j] },
-}
+    requires {
+        len(a) < 1000000,
+        len(b) < 1000000,
+    }
+    ensures {
+        len(result) == len(a) + len(b),
+        forall i in 0..len(a) { result[i] == a[i] },
+        forall j in 0..len(b) { result[len(a) + j] == b[j] },
+    }
 {
     concat(a, b)
 }
 
 // Appending target establishes an existential witness inside the resulting list.
 fn append_and_contains(xs: List<Int>, target: Int) -> Bool
-    requires
-{
-    len(xs) < 1000000,
-}
-    ensures
-{
-    result == (exists i in 0..len(push(xs, target)) { push(xs, target)[i] == target }),
-    result == true,
-}
+    requires {
+        len(xs) < 1000000,
+    }
+    ensures {
+        result == (exists i in 0..len(push(xs, target)) { push(xs, target)[i] == target }),
+        result == true,
+    }
 {
     let ys = push(xs, target);
     exists i in 0..len(ys) { ys[i] == target }
@@ -103,27 +94,24 @@ fn append_and_contains(xs: List<Int>, target: Int) -> Bool
 
 // All accounts in a valid `List<Account>` satisfy the Record balance invariant.
 fn all_accounts_solvent(accounts: List<Account>) -> Bool
-    ensures
-{
-    result == (forall i in 0..len(accounts) { accounts[i].balance >= 0.0d }),
-    result == true,
-}
+    ensures {
+        result == (forall i in 0..len(accounts) { accounts[i].balance >= 0.0d }),
+        result == true,
+    }
 {
     forall i in 0..len(accounts) { accounts[i].balance >= 0.0d }
 }
 
 // Safe indexed read of a validated account balance.
 fn account_balance_at(accounts: List<Account>, i: Int) -> Decimal
-    requires
-{
-    i >= 0,
-    i < len(accounts),
-}
-    ensures
-{
-    result == accounts[i].balance,
-    result >= 0.0d,
-}
+    requires {
+        i >= 0,
+        i < len(accounts),
+    }
+    ensures {
+        result == accounts[i].balance,
+        result >= 0.0d,
+    }
 {
     accounts[i].balance
 }

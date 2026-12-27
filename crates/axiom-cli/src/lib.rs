@@ -1112,7 +1112,7 @@ fn fmt_sources(paths: &[PathBuf], check: bool, canonical_ast: bool) -> Result<()
             }
         };
 
-        if source != formatted {
+        if source.replace("\r\n", "\n") != formatted {
             if check {
                 eprintln!("would reformat `{}`", file.display());
                 unformatted.push(file.clone());
