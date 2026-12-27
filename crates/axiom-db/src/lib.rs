@@ -243,7 +243,8 @@ impl fmt::Display for ProofLevel {
 /// obligations/erasure, functional Record SMT encoding (`RecordUpdate`/`Match`/local
 /// `let` with parallel shadowing groups and cycle guard), non-recursive Enum datatype
 /// SMT encoding, cross-language micros ABI, and solver requirements.
-pub const CURRENT_VERIFICATION_PROFILE: &str = "axiom-smt-v14-bounded-list-seq-and-quantifiers";
+pub const CURRENT_VERIFICATION_PROFILE: &str =
+    "axiom-smt-v15-option-result-list-and-bidirectional-let";
 
 /// Current database schema version (Version 5 incorporates typed lexical IR & decimal scale guards).
 pub const CURRENT_SCHEMA_VERSION: u32 = 5;

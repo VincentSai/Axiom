@@ -1,15 +1,15 @@
-# Axiom VS Code Extension (`v1.2.0`)
+# Axiom VS Code Extension (`v1.3.0`)
 
 Built-in LSP client (diagnostics including live `AX003`, hover contracts, Go-to-Definition, Completion, Document Symbols, multi-file `import` support, and comment-preserving formatting), syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for Neovim, Helix, and Zed.
 
-> **Built-in zero-dependency LSP client**: Since `v1.0.0`, this extension automatically launches `axiom lsp` over stdio (`extension.js` + `lsp_client.js`, zero `node_modules` required) to provide real-time diagnostics, hover contracts, and lossless **comment-preserving** document formatting. As of `v1.2.0`, it also supports **live `AX003` effect-violation diagnostics**, **Go-to-Definition**, **Completion**, **Document Symbols**, and **multi-file `import` resolution**, while gracefully keeping highlighting/snippets active if `axiom` is not on `PATH`.
+> **Built-in zero-dependency LSP client**: Since `v1.0.0`, this extension automatically launches `axiom lsp` over stdio (`extension.js` + `lsp_client.js`, zero `node_modules` required) to provide real-time diagnostics, hover contracts, and lossless **comment-preserving** document formatting. As of `v1.3.0`, it also supports **live `AX003` effect-violation diagnostics**, **Go-to-Definition** and **Completion** (including alias-aware `import ... as ...` resolution, `List<T>`, `.len`, and quantifier keywords), **Document Symbols**, and **multi-file `import` resolution**, while gracefully keeping highlighting/snippets active if `axiom` is not on `PATH`.
 
 ## Features
 
 - **Zero-dependency built-in LSP client** ([extension.js](./extension.js), [lsp_client.js](./lsp_client.js)):
   - Automatically starts `axiom lsp` when an `.ax` file opens (`axiom.lsp.enabled`, `axiom.lsp.path`, `Axiom: Restart Language Server`)
   - Fast static diagnostics on open/change (parse, holes, duplicate declarations, type errors, and **live `AX003` effect violations**) and full effect + Z3 verification on save
-  - **Go-to-Definition** (`textDocument/definition`), **Completion** (`textDocument/completion`), and **Document Symbols** (`textDocument/documentSymbol`)
+  - **Go-to-Definition** (`textDocument/definition`), **Completion** (`textDocument/completion`, including alias-aware `import ... as ...`, `List<T>`, `.len`, and quantifier completions), and **Document Symbols** (`textDocument/documentSymbol`)
   - Hover contracts/invariants/effects and comment-preserving document formatting (`Format Document`)
   - **Multi-file `import` resolution** across diagnostics, hover, and navigation
   - Gracefully falls back to syntax highlighting and snippets if `axiom` is not on `PATH`
@@ -44,13 +44,13 @@ Built-in LSP client (diagnostics including live `AX003`, hover contracts, Go-to-
 **macOS / Linux:**
 
 ```bash
-cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.2.0
+cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.3.0
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.2.0"
+Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.3.0"
 ```
 
 Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
@@ -60,13 +60,13 @@ Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
 **macOS / Linux:**
 
 ```bash
-ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.2.0
+ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.3.0
 ```
 
 **Windows (PowerShell, Administrator or Developer Mode):**
 
 ```powershell
-New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.2.0" -Target "$PWD\editors\vscode-axiom"
+New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.3.0" -Target "$PWD\editors\vscode-axiom"
 ```
 
 ### Option 3: Package as a `.vsix` with `vsce`
@@ -74,17 +74,17 @@ New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom
 ```bash
 cd editors/vscode-axiom
 npx @vscode/vsce package --no-dependencies
-code --install-extension axiom-lang-1.2.0.vsix
+code --install-extension axiom-lang-1.3.0.vsix
 ```
 
 ## Built-in Language Server (`axiom lsp`)
 
-Axiom `v1.2.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
+Axiom `v1.3.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
 
 - **Fast static diagnostics** on `didOpen` / `didChange` (parse, unresolved holes, duplicate declarations, type errors, and live `AX003` effect violations)
 - **Full Z3 verification** on `didSave` (effect checks, contract violations, vacuity, arithmetic safety, and type invariants)
 - **Hover info** displaying function signatures, `requires`/`ensures` contracts, record `invariant` clauses, and declared `effect`s
-- **Go-to-Definition** (`textDocument/definition`), **Completion** (`textDocument/completion`), and **Document Symbols** (`textDocument/documentSymbol`)
+- **Go-to-Definition** (`textDocument/definition`), **Completion** (`textDocument/completion`, incl. alias-aware `import ... as ...`, `List<T>`, `.len`, and quantifier keywords), and **Document Symbols** (`textDocument/documentSymbol`)
 - **Multi-file `import` resolution** across workspace modules
 - **Comment-preserving formatting** (`textDocument/formatting`, backed by `axiom_vfs::format_source`, preserving 100% of `//` and `/* ... */` comments, declaration order, intentional blank lines, and idiomatic `if / else if / else`; pass `--canonical-ast` to `axiom fmt` on the CLI if comment-free canonical AST projection is explicitly desired)
 

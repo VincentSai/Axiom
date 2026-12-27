@@ -104,6 +104,9 @@ jobs:
             examples/transfer.ax \
             examples/multi_file_ledger/ledger.ax \
             examples/game_survivor/ax/survivor_core.ax \
+            examples/option_result_demo.ax \
+            examples/list_quantifier_demo.ax \
+            examples/namespaced_demo/main.ax \
             --strict --check-contract-strength --fail-on-weak --emit-cert "${CERT}"
           cargo run -p axiom-cli -- audit-cert "${CERT}" --require-strong
 
@@ -119,7 +122,10 @@ jobs:
             "examples/rate_limiter.ax",
             "examples/transfer.ax",
             "examples/multi_file_ledger/ledger.ax",
-            "examples/game_survivor/ax/survivor_core.ax"
+            "examples/game_survivor/ax/survivor_core.ax",
+            "examples/option_result_demo.ax",
+            "examples/list_quantifier_demo.ax",
+            "examples/namespaced_demo/main.ax"
           )
           try {
             cargo run -p axiom-cli -- verify @modules --strict --check-contract-strength --fail-on-weak --emit-cert $cert

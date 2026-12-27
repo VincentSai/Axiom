@@ -1331,7 +1331,7 @@ fn increment(s: State) -> State
     let config = format!(
         r#"{{
   "name": "{name}",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "target": "{target}",
   "main": "src/main.ax"
 }}
