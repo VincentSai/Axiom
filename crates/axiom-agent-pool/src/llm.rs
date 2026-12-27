@@ -52,9 +52,9 @@ Output ONLY the raw pure Axiom expression to fill the hole. Do NOT wrap with `fn
 
 Axiom Expression Syntax Cheat Sheet:
 - Conditionals: `if cond { a } else { b }` (braces `{ ... }` and `else` are ALWAYS required; NEVER write `if ... then ...` or `cond ? a : b`).
-- Pattern matching: `match x { Pat => expr, _ => fallback }` (dot syntax for enum variants: `Enum.Variant(v)`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`).
+- Pattern matching: `match x { Pat => expr, _ => fallback }` (dot syntax for enum variants: `Enum.Variant(v)`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`). `match` takes a SINGLE value (NO tuple matching `match (a, b)` — use nested `match a { ... => match b { ... } }`); do NOT destructure records in `match` (`match v { Type { a, b } => ... }` is invalid — access record fields with dot syntax `v.a`, `v.b`).
 - Decimal literals: require `d` suffix (`0.0d`, `100.0d`). NEVER mix `Decimal` with `Float`, and NEVER mix `Decimal` with `Int` in `+`, `-`, `%` (only `*` and `/` allow `Decimal`/`Int` scaling).
-- Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }`.
+- Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }` or `Type { ...base, field: val }`.
 - Blocks: `{ let a = e1; tail_expr }` (no loops, no mutation).
 - Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.";
 
@@ -1310,6 +1310,9 @@ mod tests {
         assert_eq!(LlmProvider::Gemini.default_model(), "gemini-3.5-flash-lite");
         assert!(SYSTEM_PROMPT.contains("if cond { a } else { b }"));
         assert!(SYSTEM_PROMPT.contains("NEVER write `if ... then ...`"));
+        assert!(SYSTEM_PROMPT.contains("NO tuple matching `match (a, b)`"));
+        assert!(SYSTEM_PROMPT.contains("do NOT destructure records in `match`"));
+        assert!(SYSTEM_PROMPT.contains("Type { ...base, field: val }"));
         assert!(SYSTEM_PROMPT.contains("0.0d"));
         assert!(SYSTEM_PROMPT.contains("Option.Some(v)"));
         assert!(SYSTEM_PROMPT.contains("forall i in start..end"));

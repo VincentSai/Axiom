@@ -348,3 +348,44 @@ fn parse_strict_expr_rejects_malformed_if_and_match_without_raw_fallback() {
     assert!(parse_strict_expr("match x { 0 => 1, _ => x }").is_ok());
     assert!(parse_strict_expr("{ let a = 1; a + 2 }").is_ok());
 }
+
+#[test]
+fn parses_type_prefixed_record_update_and_rejects_record_pattern_and_tuple() {
+    let unqualified = parse_strict_expr("Order { ...order, shipping: 0.0d }")
+        .expect("type-prefixed record update should parse");
+    assert_eq!(
+        unqualified,
+        Expr::RecordUpdate {
+            base: Box::new(Expr::Ident("order".into())),
+            updates: vec![("shipping".into(), Expr::Literal(Literal::Decimal(0)))],
+        }
+    );
+
+    let qualified = parse_strict_expr("Billing.Order { ...order, shipping: 0.0d }")
+        .expect("alias-qualified type-prefixed record update should parse");
+    assert_eq!(
+        qualified,
+        Expr::RecordUpdate {
+            base: Box::new(Expr::Ident("order".into())),
+            updates: vec![("shipping".into(), Expr::Literal(Literal::Decimal(0)))],
+        }
+    );
+
+    let rec_pat_err = parse_strict_expr("match v { Vault { id, liquid, staked } => id }")
+        .expect_err("record pattern destructuring must fail with actionable error");
+    assert!(
+        rec_pat_err.message.contains("record pattern destructuring"),
+        "unexpected error: {}",
+        rec_pat_err.message
+    );
+
+    let tuple_err = parse_strict_expr("match (a, b) { _ => 0 }")
+        .expect_err("tuple expression must fail with actionable error");
+    assert!(
+        tuple_err
+            .message
+            .contains("tuple expressions are not supported"),
+        "unexpected error: {}",
+        tuple_err.message
+    );
+}

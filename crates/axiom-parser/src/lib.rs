@@ -1835,10 +1835,7 @@ impl<'a> Parser<'a> {
                         Expr::Ident(name) => name,
                         _ => unreachable!(),
                     };
-                    expr = Expr::RecordInit {
-                        ty_name: Some(format!("{alias}.{field}")),
-                        fields: self.parse_record_fields()?,
-                    };
+                    expr = self.parse_record_init_or_update(format!("{alias}.{field}"))?;
                 } else {
                     expr = Expr::FieldAccess {
                         target: Box::new(expr),
@@ -1890,6 +1887,12 @@ impl<'a> Parser<'a> {
                 return Ok(Expr::Literal(Literal::Unit));
             }
             let expr = self.parse_expression()?;
+            self.skip_whitespace();
+            if self.peek_char() == Some(',') {
+                return Err(self.error(
+                    "tuple expressions are not supported in Axiom; for multi-value matching, use nested `match a { ... => match b { ... } }`",
+                ));
+            }
             self.expect_char(')')?;
             return Ok(expr);
         }
@@ -1907,10 +1910,9 @@ impl<'a> Parser<'a> {
             return match ident.as_str() {
                 "true" => Ok(Expr::Literal(Literal::Bool(true))),
                 "false" => Ok(Expr::Literal(Literal::Bool(false))),
-                _ if self.allow_record_init && self.consume_char('{') => Ok(Expr::RecordInit {
-                    ty_name: Some(ident),
-                    fields: self.parse_record_fields()?,
-                }),
+                _ if self.allow_record_init && self.consume_char('{') => {
+                    self.parse_record_init_or_update(ident)
+                }
                 _ => Ok(Expr::Ident(ident)),
             };
         }
@@ -2141,6 +2143,12 @@ impl<'a> Parser<'a> {
             }
             self.expect_char(')')?;
         }
+        self.skip_whitespace();
+        if self.peek_char() == Some('{') {
+            return Err(self.error(
+                "record pattern destructuring (`Type { field }`) is not supported in `match`; access record fields directly with dot syntax (e.g. `v.field`)",
+            ));
+        }
         Ok(Pattern::Variant {
             enum_name,
             variant_name,
@@ -2152,6 +2160,27 @@ impl<'a> Parser<'a> {
         match expr {
             Expr::Literal(literal) => Ok(Pattern::Literal(literal)),
             _ => Err(self.error("expected literal pattern")),
+        }
+    }
+
+    fn parse_record_init_or_update(&mut self, ty_name: String) -> Result<Expr, ParseError> {
+        if self.consume_text("...") {
+            let base = self.parse_expression()?;
+            let updates = if self.consume_char('}') {
+                Vec::new()
+            } else {
+                self.expect_char(',')?;
+                self.parse_record_fields()?
+            };
+            Ok(Expr::RecordUpdate {
+                base: Box::new(base),
+                updates,
+            })
+        } else {
+            Ok(Expr::RecordInit {
+                ty_name: Some(ty_name),
+                fields: self.parse_record_fields()?,
+            })
         }
     }
 

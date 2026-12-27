@@ -1946,4 +1946,64 @@ mod tests {
             other => panic!("expected PoolError::Parse, got: {other:?}"),
         }
     }
+
+    #[test]
+    fn submit_accepts_type_prefixed_record_update_and_rejects_record_pattern() {
+        let source = r#"
+            type Vault = {
+                id: Int,
+                liquid: Decimal,
+                staked: Decimal,
+            } invariant {
+                liquid >= 0.0d,
+                staked >= 0.0d,
+                liquid <= 1000000000.0d,
+                staked <= 1000000000.0d,
+            }
+
+            fn rebalance(v: Vault, amount: Decimal) -> Vault
+                requires {
+                    amount >= 0.0d,
+                    amount <= v.liquid,
+                    v.staked + amount <= 1000000000.0d,
+                }
+                ensures {
+                    result.liquid + result.staked == v.liquid + v.staked,
+                }
+            {
+                ?body
+            }
+        "#;
+        let mut pool = AgentTaskPool::from_source(source).expect("source parses");
+
+        let pat_err = pool
+            .submit_solution_with_outcome(
+                "body",
+                "match v { Vault { id, liquid, staked } => v }",
+                "test-agent",
+            )
+            .expect_err("record pattern destructuring must fail");
+        match pat_err {
+            PoolError::Parse(parse_err) => {
+                assert!(
+                    parse_err.message.contains("record pattern destructuring"),
+                    "expected actionable record-pattern diagnostic, got: {}",
+                    parse_err.message
+                );
+            }
+            other => panic!("expected PoolError::Parse, got: {other:?}"),
+        }
+
+        let outcome = pool
+            .submit_solution_with_outcome(
+                "body",
+                "Vault { ...v, liquid: v.liquid - amount, staked: v.staked + amount }",
+                "test-agent",
+            )
+            .expect("type-prefixed record update must parse and verify");
+        assert!(
+            outcome.to_dto("body").proved,
+            "expected type-prefixed record update to prove"
+        );
+    }
 }
