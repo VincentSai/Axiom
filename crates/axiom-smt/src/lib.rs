@@ -28,6 +28,7 @@ pub use process_supervisor::{
     ProcessSupervisor, TimeoutPolicy,
 };
 pub use smtlib2::{
+    generate_bounded_seq_precondition_witness_queries,
     generate_bounded_seq_precondition_witness_smtlib2, generate_precondition_check_smtlib2,
     generate_requires_well_formedness_smtlib2, generate_smtlib2, generate_smtlib2_and_obligations,
     generate_smtlib2_with_module, generate_smtlib2_with_module_and_obligations,
@@ -121,11 +122,11 @@ pub fn check_precondition_vacuity_fail_closed(
             ),
         }),
         Ok(Z3Result::Unknown(reason)) => {
-            // Witness-only bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
-            for max_len in [1usize, 2usize] {
-                if let Ok(Some(witness_query)) =
-                    generate_bounded_seq_precondition_witness_smtlib2(func, module, max_len)
-                {
+            // Witness-only ground bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
+            if let Ok(witness_queries) =
+                generate_bounded_seq_precondition_witness_queries(func, module, 2)
+            {
+                for witness_query in witness_queries {
                     if let Ok(Z3Result::Sat(_)) = run_z3_query(z3_path, &witness_query) {
                         return Ok(());
                     }

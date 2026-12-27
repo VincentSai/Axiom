@@ -1,7 +1,7 @@
 use axiom_parser::parse_module;
 use axiom_smt::z3_solver::{run_z3_query, Z3Result};
 use axiom_smt::{
-    check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_smtlib2,
+    check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_queries,
     generate_smtlib2_with_module, verify_function_in_module, verify_function_with_obligations,
     FalsificationStatus, ObligationKind, ObligationOutcome, SmtResult,
 };
@@ -826,25 +826,34 @@ fn bounded_seq_precondition_witness_proves_nested_list_and_mixed_lengths_sat() {
         }
     "#;
     let nested_mod = parse_module(nested_src).expect("parse nested_src");
-    let nested_q = generate_bounded_seq_precondition_witness_smtlib2(
+    let nested_queries = generate_bounded_seq_precondition_witness_queries(
         &nested_mod.functions[0],
         Some(&nested_mod),
-        1,
+        2,
     )
-    .expect("generate witness query for first_cell")
-    .expect("first_cell has Seq param");
+    .expect("generate witness queries for first_cell");
     assert!(
-        nested_q.contains("(seq.unit (seq.unit"),
-        "expected nested (seq.unit (seq.unit witness shape in:\n{nested_q}"
+        !nested_queries.is_empty(),
+        "first_cell should produce witness queries"
+    );
+    for q in &nested_queries {
+        assert!(
+            !q.contains("(forall "),
+            "witness query for first_cell must be quantifier-free, got:\n{q}"
+        );
+    }
+    let nested_sat_query = nested_queries
+        .iter()
+        .find(|q| matches!(run_z3_query(&z3, q), Ok(Z3Result::Sat(_))))
+        .expect("expected at least one ground witness query for first_cell to return Sat");
+    assert!(
+        !nested_sat_query.contains("seq.nth"),
+        "winning ground witness query for first_cell must fold seq.nth, got:\n{nested_sat_query}"
     );
     assert!(
-        !nested_q.contains("(forall "),
-        "witness query for first_cell must be quantifier-free, got:\n{nested_q}"
-    );
-    let nested_res = run_z3_query(&z3, &nested_q).expect("run Z3 on first_cell witness query");
-    assert!(
-        matches!(nested_res, Z3Result::Sat(_)),
-        "expected Sat for first_cell witness query, got {nested_res:?}"
+        nested_queries[0] == *nested_sat_query,
+        "richest non-empty witness query should succeed first, got:\n{}",
+        nested_queries[0]
     );
 
     let mixed_src = r#"
@@ -859,21 +868,25 @@ fn bounded_seq_precondition_witness_proves_nested_list_and_mixed_lengths_sat() {
         }
     "#;
     let mixed_mod = parse_module(mixed_src).expect("parse mixed_src");
-    let mixed_q = generate_bounded_seq_precondition_witness_smtlib2(
+    let mixed_queries = generate_bounded_seq_precondition_witness_queries(
         &mixed_mod.functions[0],
         Some(&mixed_mod),
         2,
     )
-    .expect("generate witness query for mixed_lens")
-    .expect("mixed_lens has Seq params");
+    .expect("generate witness queries for mixed_lens");
+    assert!(!mixed_queries.is_empty());
+    for q in &mixed_queries {
+        assert!(
+            !q.contains("(forall "),
+            "witness query for mixed_lens must be quantifier-free, got:\n{q}"
+        );
+    }
+    let mixed_sat = mixed_queries
+        .iter()
+        .any(|q| matches!(run_z3_query(&z3, q), Ok(Z3Result::Sat(_))));
     assert!(
-        !mixed_q.contains("(forall "),
-        "witness query for mixed_lens must be quantifier-free, got:\n{mixed_q}"
-    );
-    let mixed_res = run_z3_query(&z3, &mixed_q).expect("run Z3 on mixed_lens witness query");
-    assert!(
-        matches!(mixed_res, Z3Result::Sat(_)),
-        "expected Sat for mixed_lens witness query, got {mixed_res:?}"
+        mixed_sat,
+        "expected at least one ground witness query for mixed_lens to return Sat"
     );
 }
 
@@ -898,19 +911,21 @@ fn bounded_seq_precondition_witness_respects_record_element_invariants() {
         }
     "#;
     let module = parse_module(src).expect("parse bad_acc_req");
-    let q =
-        generate_bounded_seq_precondition_witness_smtlib2(&module.functions[0], Some(&module), 1)
-            .expect("generate witness query for bad_acc_req")
-            .expect("bad_acc_req has Seq param");
-    assert!(
-        !q.contains("(forall "),
-        "witness query for bad_acc_req must be quantifier-free, got:\n{q}"
-    );
-    let q_res = run_z3_query(&z3, &q).expect("run Z3 on bad_acc_req witness query");
-    assert!(
-        matches!(q_res, Z3Result::Unsat),
-        "expected Unsat for witness query violating Acc element invariant, got {q_res:?}"
-    );
+    let queries =
+        generate_bounded_seq_precondition_witness_queries(&module.functions[0], Some(&module), 2)
+            .expect("generate witness queries for bad_acc_req");
+    assert!(!queries.is_empty());
+    for q in &queries {
+        assert!(
+            !q.contains("(forall "),
+            "witness query for bad_acc_req must be quantifier-free, got:\n{q}"
+        );
+        let q_res = run_z3_query(&z3, q).expect("run Z3 on bad_acc_req witness query");
+        assert!(
+            matches!(q_res, Z3Result::Unsat),
+            "expected Unsat for witness query violating Acc element invariant, got {q_res:?}\n{q}"
+        );
+    }
 
     let (res, obs) = verify_function_with_obligations(&module.functions[0], &module);
     assert!(

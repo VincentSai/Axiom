@@ -1291,8 +1291,15 @@ mod tests {
             "expected timeout or error due to bounded deadline, got {res:?}"
         );
         let err_msg = res.err().unwrap();
+        // Under heavy Windows CI scheduling, `cmd.exe /C "start /b ... & exit 0"` may close
+        // the inherited stdin pipe (`os error 232` / BrokenPipe) before the 2MB buffer fills.
+        #[cfg(windows)]
+        let pipe_closed_early =
+            err_msg.contains("The pipe is being closed") || err_msg.contains("os error 232");
+        #[cfg(not(windows))]
+        let pipe_closed_early = false;
         assert!(
-            err_msg.contains("timed out") || err_msg.contains("deadline"),
+            err_msg.contains("timed out") || err_msg.contains("deadline") || pipe_closed_early,
             "expected deadline timeout message, got: {err_msg}"
         );
         assert!(

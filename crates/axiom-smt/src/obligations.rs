@@ -7,7 +7,7 @@ use crate::falsification::{check_contract_strength_with_solver, FalsificationRep
 use crate::internal_solver;
 use crate::smtlib2::{
     collect_param_invariants, collect_return_invariants,
-    generate_bounded_seq_precondition_witness_smtlib2, generate_precondition_check_smtlib2,
+    generate_bounded_seq_precondition_witness_queries, generate_precondition_check_smtlib2,
     generate_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
     is_uncontracted_ghost_helper, return_type_invariant_record_name,
 };
@@ -358,11 +358,11 @@ fn check_precondition_vacuity_with_runner(
             ),
         }),
         Ok(Z3Result::Unknown(reason)) => {
-            // Witness-only bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
-            for max_len in [1usize, 2usize] {
-                if let Ok(Some(witness_query)) =
-                    generate_bounded_seq_precondition_witness_smtlib2(func, Some(module), max_len)
-                {
+            // Witness-only ground bounded-Seq fallback: ONLY Sat(_) may prove non-vacuity.
+            if let Ok(witness_queries) =
+                generate_bounded_seq_precondition_witness_queries(func, Some(module), 2)
+            {
+                for witness_query in witness_queries {
                     if let Ok(Z3Result::Sat(_)) = run_query(&witness_query) {
                         return Ok(());
                     }

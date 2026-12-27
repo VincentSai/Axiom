@@ -5552,17 +5552,204 @@ fn build_ground_seq_witness_shapes(
     shapes
 }
 
-/// Generates a witness-only bounded-`Seq` restriction of `generate_precondition_check_smtlib2`
-/// with **quantifier-free** per-branch ground element bounds/invariants for finite `Seq` shapes.
+#[derive(Debug, Clone)]
+enum SExp {
+    Atom(String),
+    List(Vec<SExp>),
+}
+
+impl SExp {
+    fn to_smt(&self) -> String {
+        match self {
+            SExp::Atom(s) => s.clone(),
+            SExp::List(items) => {
+                let inner = items.iter().map(SExp::to_smt).collect::<Vec<_>>().join(" ");
+                format!("({inner})")
+            }
+        }
+    }
+
+    fn as_atom(&self) -> Option<&str> {
+        match self {
+            SExp::Atom(s) => Some(s.as_str()),
+            SExp::List(_) => None,
+        }
+    }
+}
+
+fn tokenize_sexp(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'(' || b == b')' {
+            tokens.push((b as char).to_string());
+            i += 1;
+        } else if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(input[start..i].to_owned());
+        } else if b == b'|' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'|' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            tokens.push(input[start..i].to_owned());
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'('
+                && bytes[i] != b')'
+            {
+                i += 1;
+            }
+            tokens.push(input[start..i].to_owned());
+        }
+    }
+    Some(tokens)
+}
+
+fn parse_sexp_tokens(tokens: &[String], pos: &mut usize) -> Option<SExp> {
+    let tok = tokens.get(*pos)?;
+    *pos += 1;
+    if tok == "(" {
+        let mut items = Vec::new();
+        while let Some(next) = tokens.get(*pos) {
+            if next == ")" {
+                *pos += 1;
+                return Some(SExp::List(items));
+            }
+            items.push(parse_sexp_tokens(tokens, pos)?);
+        }
+        None
+    } else if tok == ")" {
+        None
+    } else {
+        Some(SExp::Atom(tok.clone()))
+    }
+}
+
+fn sexp_ground_seq_elements(sexp: &SExp) -> Option<Vec<SExp>> {
+    let SExp::List(items) = sexp else {
+        return None;
+    };
+    if items.len() == 3
+        && items[0].as_atom() == Some("as")
+        && items[1].as_atom() == Some("seq.empty")
+    {
+        return Some(Vec::new());
+    }
+    if items.len() == 2 && items[0].as_atom() == Some("seq.unit") {
+        return Some(vec![items[1].clone()]);
+    }
+    if items.len() >= 2 && items[0].as_atom() == Some("seq.++") {
+        let mut elems = Vec::new();
+        for part in &items[1..] {
+            elems.extend(sexp_ground_seq_elements(part)?);
+        }
+        return Some(elems);
+    }
+    None
+}
+
+fn simplify_ground_seq_sexp(sexp: SExp, subs: &HashMap<String, SExp>) -> SExp {
+    match sexp {
+        SExp::Atom(a) => subs.get(&a).cloned().unwrap_or(SExp::Atom(a)),
+        SExp::List(items) => {
+            let simplified: Vec<SExp> = items
+                .into_iter()
+                .map(|it| simplify_ground_seq_sexp(it, subs))
+                .collect();
+            if simplified.len() == 2 && simplified[0].as_atom() == Some("seq.len") {
+                if let Some(elems) = sexp_ground_seq_elements(&simplified[1]) {
+                    return SExp::Atom(elems.len().to_string());
+                }
+            }
+            if simplified.len() == 3 && simplified[0].as_atom() == Some("seq.nth") {
+                if let (Some(elems), Some(idx_str)) = (
+                    sexp_ground_seq_elements(&simplified[1]),
+                    simplified[2].as_atom(),
+                ) {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if let Some(elem) = elems.get(idx) {
+                            return elem.clone();
+                        }
+                    }
+                }
+            }
+            SExp::List(simplified)
+        }
+    }
+}
+
+fn substitute_and_simplify_ground_seq(expr: &str, subs: &HashMap<String, SExp>) -> String {
+    let Some(tokens) = tokenize_sexp(expr) else {
+        return expr.to_owned();
+    };
+    let mut pos = 0usize;
+    let Some(sexp) = parse_sexp_tokens(&tokens, &mut pos) else {
+        return expr.to_owned();
+    };
+    if pos != tokens.len() {
+        return expr.to_owned();
+    }
+    simplify_ground_seq_sexp(sexp, subs).to_smt()
+}
+
+fn collect_shape_decls(
+    shape: &str,
+    all_decls: &HashMap<String, String>,
+    out_decls: &mut String,
+    emitted: &mut std::collections::HashSet<String>,
+) {
+    let Some(tokens) = tokenize_sexp(shape) else {
+        return;
+    };
+    for tok in tokens {
+        if let Some(decl_line) = all_decls.get(&tok) {
+            if emitted.insert(tok) {
+                out_decls.push_str(decl_line);
+                out_decls.push('\n');
+            }
+        }
+    }
+}
+
+/// Generates one concrete, **quantifier-free**, ground-simplified witness-only SMT-LIB2 query
+/// per bounded `Seq` parameter shape tuple (up to `max_len`, capped at 16 combinations).
 ///
-/// Soundness contract: ONLY `Z3Result::Sat(_)` from this query proves the preconditions are
-/// satisfiable (non-vacuous). `Unsat` or `Unknown` from a restricted witness query MUST NEVER
-/// be reported as `VacuousContract`.
-pub fn generate_bounded_seq_precondition_witness_smtlib2(
+/// Substituting each `(Seq ...)` parameter with its concrete shape term and folding
+/// `seq.len` / `seq.nth` avoids both `(forall ...)` and `(or ...)` disjunctions over nested
+/// `(Seq (Seq ...))` sorts, allowing even older Z3 releases (such as Ubuntu's Z3 4.8.12) to
+/// evaluate satisfiability directly in pure `QF_LIA` / ground theory.
+///
+/// Soundness contract: ONLY `Z3Result::Sat(_)` from any returned query proves the
+/// preconditions are satisfiable (non-vacuous). `Unsat` or `Unknown` from restricted witness
+/// queries MUST NEVER be reported as `VacuousContract`.
+pub fn generate_bounded_seq_precondition_witness_queries(
     func: &FunctionDecl,
     module: Option<&Module>,
     max_len: usize,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<String>, String> {
     let dummy_mod = Module {
         types: vec![],
         functions: vec![func.clone()],
@@ -5571,7 +5758,7 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
     let effective_module = module.unwrap_or(&dummy_mod);
     let param_invariants = collect_param_invariants(func, effective_module);
     if func.requires.is_empty() && param_invariants.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let mut ctx = SmtContext::from_module(effective_module);
@@ -5583,17 +5770,8 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
         collect_flattened_list_params(&p.name, &p.ty, &ctx, &mut list_params, 0);
     }
     if list_params.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-
-    let mut smt = String::new();
-    smt.push_str("; Axiom Witness-Only Bounded-Seq Precondition Satisfiability Query for: ");
-    smt.push_str(&func.name);
-    smt.push_str(&format!(
-        " (max_len={max_len})\n(reset)\n(set-logic ALL)\n\n"
-    ));
-
-    smt.push_str(&emit_enum_declarations(&ctx));
 
     let mut flat_params = Vec::new();
     for p in &func.params {
@@ -5606,75 +5784,160 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
             0,
         )?;
     }
-    for (name, smt_ty) in &flat_params {
-        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
-    }
-    smt.push('\n');
-
-    for (name, smt_ty) in &flat_params {
-        if smt_ty == "Int" {
-            smt.push_str(&format!(
-                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
-                name, name
-            ));
-        } else if ctx.enums.contains_key(smt_ty.as_str()) {
-            emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
-        }
-    }
-
-    let mut witness_decls = String::new();
-    let mut witness_asserts = String::new();
-    let mut counter = 0usize;
-    for (sym, list_ty) in &list_params {
-        let shapes = build_ground_seq_witness_shapes(
-            list_ty,
-            max_len,
-            0,
-            &ctx,
-            &mut witness_decls,
-            &mut counter,
-        );
-        let disjuncts: Vec<String> = shapes
-            .into_iter()
-            .map(|(shape, bounds)| {
-                if bounds.is_empty() {
-                    format!("(= {sym} {shape})")
-                } else {
-                    format!("(and (= {sym} {shape}) {})", bounds.join(" "))
-                }
-            })
-            .collect();
-        if disjuncts.len() == 1 {
-            witness_asserts.push_str(&format!("(assert {})\n", disjuncts[0]));
-        } else {
-            witness_asserts.push_str(&format!("(assert (or {}))\n", disjuncts.join(" ")));
-        }
-    }
-    smt.push_str("; Quantifier-free finite Seq witness shapes with per-branch element bounds\n");
-    smt.push_str(&witness_decls);
-    smt.push_str(&witness_asserts);
-    smt.push('\n');
+    let list_param_names: std::collections::HashSet<&str> =
+        list_params.iter().map(|(s, _)| s.as_str()).collect();
 
     let mut var_types: HashMap<String, String> = HashMap::new();
     for (name, smt_ty) in &flat_params {
         var_types.insert(name.clone(), smt_ty.clone());
     }
 
-    smt.push_str("; Assert all parameter invariants and preconditions\n");
+    // Pre-translate parameter invariants and preconditions once.
+    let mut base_invs = Vec::new();
     for (rec_name, inv) in &param_invariants {
         let inlined_inv = inline_calls(inv, &ctx, 0)?;
         let inv_expr = expr_to_smt(&inlined_inv, &var_types, &ctx)?;
-        smt.push_str(&format!("; Invariant for record `{rec_name}`\n"));
-        smt.push_str(&format!("(assert {})\n", inv_expr));
+        base_invs.push((rec_name.clone(), inv_expr));
     }
+    let mut base_reqs = Vec::new();
     for req in &func.requires {
         let inlined_req = inline_calls(req, &ctx, 0)?;
         let req_expr = expr_to_smt(&inlined_req, &var_types, &ctx)?;
-        smt.push_str(&format!("(assert {})\n", req_expr));
+        base_reqs.push(req_expr);
     }
-    smt.push_str("\n(check-sat)\n");
 
-    Ok(Some(smt))
+    // Build candidate ground shapes per flattened list parameter.
+    let mut per_param_shapes: Vec<Vec<(String, Vec<String>)>> = Vec::new();
+    let mut all_decls_raw = String::new();
+    let mut counter = 0usize;
+    for (_, list_ty) in &list_params {
+        let mut shapes = build_ground_seq_witness_shapes(
+            list_ty,
+            max_len,
+            0,
+            &ctx,
+            &mut all_decls_raw,
+            &mut counter,
+        );
+        // Prefer richer non-empty shapes first (helps nested `len(m) > 0 && len(m[0]) > 0`
+        // succeed on the very first Z3 query).
+        shapes.reverse();
+        per_param_shapes.push(shapes);
+    }
+
+    let mut decl_map: HashMap<String, String> = HashMap::new();
+    for line in all_decls_raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("(declare-const ") {
+            if let Some((sym, _)) = rest.split_once(' ') {
+                decl_map.insert(sym.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
+
+    // Compute capped Cartesian product (up to 16 concrete combinations).
+    const MAX_COMBOS: usize = 16;
+    let mut combos: Vec<Vec<(String, String, Vec<String>)>> = vec![Vec::new()];
+    for ((sym, _), shapes) in list_params.iter().zip(per_param_shapes.iter()) {
+        let mut next = Vec::new();
+        'outer: for combo in &combos {
+            for (shape, bounds) in shapes {
+                let mut c = combo.clone();
+                c.push((sym.clone(), shape.clone(), bounds.clone()));
+                next.push(c);
+                if next.len() >= MAX_COMBOS {
+                    break 'outer;
+                }
+            }
+        }
+        combos = next;
+    }
+
+    let enum_decls = emit_enum_declarations(&ctx);
+    let mut queries = Vec::with_capacity(combos.len());
+
+    for combo in combos {
+        let mut smt = String::new();
+        smt.push_str("; Axiom Concrete Ground Bounded-Seq Precondition Witness Query for: ");
+        smt.push_str(&func.name);
+        smt.push_str(&format!(
+            " (max_len={max_len})\n(reset)\n(set-logic ALL)\n\n"
+        ));
+        smt.push_str(&enum_decls);
+
+        for (name, smt_ty) in &flat_params {
+            if !list_param_names.contains(name.as_str()) {
+                smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+            }
+        }
+
+        let mut witness_decls = String::new();
+        let mut emitted_decls = std::collections::HashSet::new();
+        let mut subs: HashMap<String, SExp> = HashMap::new();
+        let mut branch_bounds = Vec::new();
+        for (sym, shape, bounds) in &combo {
+            collect_shape_decls(shape, &decl_map, &mut witness_decls, &mut emitted_decls);
+            if let Some(tokens) = tokenize_sexp(shape) {
+                let mut pos = 0usize;
+                if let Some(sexp) = parse_sexp_tokens(&tokens, &mut pos) {
+                    if pos == tokens.len() {
+                        subs.insert(sym.clone(), sexp);
+                    }
+                }
+            }
+            branch_bounds.extend(bounds.iter().cloned());
+        }
+        smt.push_str(&witness_decls);
+        smt.push('\n');
+
+        for (name, smt_ty) in &flat_params {
+            if list_param_names.contains(name.as_str()) {
+                continue;
+            }
+            if smt_ty == "Int" {
+                smt.push_str(&format!(
+                    "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
+                    name, name
+                ));
+            } else if ctx.enums.contains_key(smt_ty.as_str()) {
+                emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
+            }
+        }
+
+        for b in &branch_bounds {
+            smt.push_str(&format!("(assert {b})\n"));
+        }
+        smt.push('\n');
+
+        smt.push_str("; Assert ground-simplified parameter invariants and preconditions\n");
+        for (rec_name, inv_expr) in &base_invs {
+            let simplified = substitute_and_simplify_ground_seq(inv_expr, &subs);
+            smt.push_str(&format!("; Invariant for record `{rec_name}`\n"));
+            smt.push_str(&format!("(assert {simplified})\n"));
+        }
+        for req_expr in &base_reqs {
+            let simplified = substitute_and_simplify_ground_seq(req_expr, &subs);
+            smt.push_str(&format!("(assert {simplified})\n"));
+        }
+        smt.push_str("\n(check-sat)\n");
+        queries.push(smt);
+    }
+
+    Ok(queries)
+}
+
+/// Generates a single concrete ground witness-only bounded-`Seq` precondition query
+/// (first candidate from [`generate_bounded_seq_precondition_witness_queries`]).
+pub fn generate_bounded_seq_precondition_witness_smtlib2(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+    max_len: usize,
+) -> Result<Option<String>, String> {
+    Ok(
+        generate_bounded_seq_precondition_witness_queries(func, module, max_len)?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// Translates the safety obligations and call-site precondition obligations within `func.requires`
