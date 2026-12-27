@@ -1,0 +1,201 @@
+name: 'Axiom Formal Verification'
+author: 'Axiom Contributors'
+description: 'Fail-closed Z3 SMT verification, contract mutation falsification, ProofCertificate auditing, and SARIF 2.1.0 reporting for Axiom (.ax) modules.'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  paths:
+    description: 'One or more Axiom source files or directories to verify (whitespace- or newline-separated).'
+    required: true
+  version:
+    description: 'Axiom CLI release tag (e.g., `v1.2.0`), `latest`, `source` (build from this action repo), or `path` (use pre-installed `axiom` on PATH).'
+    required: false
+    default: 'latest'
+  axiom-bin:
+    description: 'Explicit path to a prebuilt `axiom` binary (overrides `version`).'
+    required: false
+    default: ''
+  repository:
+    description: 'GitHub repository slug hosting Axiom release binaries.'
+    required: false
+    default: 'VincentSai/Axiom'
+  github-token:
+    description: 'Optional GitHub token used when querying GitHub Releases API to avoid rate limits.'
+    required: false
+    default: ${{ github.token }}
+  install-z3:
+    description: 'Automatically install Microsoft Z3 if it is not already available on the runner.'
+    required: false
+    default: 'true'
+  strict:
+    description: 'Require formal Z3 proofs (reject Sampled/Skipped) for all contracted functions.'
+    required: false
+    default: 'true'
+  check-contract-strength:
+    description: 'Run mutation-based contract falsification to detect weak specifications.'
+    required: false
+    default: 'false'
+  fail-on-weak:
+    description: 'Fail the action if any contracted function has a weak specification (implies check-contract-strength).'
+    required: false
+    default: 'false'
+  max-mutants:
+    description: 'Optional maximum number of deterministic AST mutants evaluated per function.'
+    required: false
+    default: ''
+  format-check:
+    description: 'Run lossless `axiom fmt --check` on `paths` before verification.'
+    required: false
+    default: 'false'
+  emit-cert:
+    description: 'Optional output path for a sealed offline-auditable ProofCertificate JSON artifact.'
+    required: false
+    default: ''
+  audit-cert:
+    description: 'Run `axiom audit-cert` on the emitted ProofCertificate (with `--require-strong` when contract strength is checked).'
+    required: false
+    default: 'true'
+  sarif-file:
+    description: 'Optional path to write a SARIF 2.1.0 report (written even when verification fails).'
+    required: false
+    default: ''
+  upload-sarif:
+    description: 'Upload the generated SARIF 2.1.0 report to GitHub Code Scanning via `github/codeql-action/upload-sarif@v3`.'
+    required: false
+    default: 'false'
+  sarif-category:
+    description: 'Category label for uploaded SARIF Code Scanning results.'
+    required: false
+    default: 'axiom-verify'
+  pin-solver-sha256:
+    description: 'Optional 64-hex SHA-256 digest pinning the expected Z3 solver binary.'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Directory in which to execute Axiom verification commands.'
+    required: false
+    default: '.'
+
+outputs:
+  status:
+    description: 'Overall verification status (`passed` or `failed`).'
+    value: ${{ steps.verify-unix.outputs.status || steps.verify-win.outputs.status }}
+  axiom-bin:
+    description: 'Resolved path to the Axiom CLI binary used for verification.'
+    value: ${{ steps.verify-unix.outputs.axiom-bin || steps.verify-win.outputs.axiom-bin }}
+  solver-sha256:
+    description: 'SHA-256 digest of the sealed Z3 solver binary reported by `axiom doctor --json`.'
+    value: ${{ steps.verify-unix.outputs.solver-sha256 || steps.verify-win.outputs.solver-sha256 }}
+  verification-profile:
+    description: 'Active Axiom verification profile identifier.'
+    value: ${{ steps.verify-unix.outputs.verification-profile || steps.verify-win.outputs.verification-profile }}
+  cert-file:
+    description: 'Absolute path to the emitted ProofCertificate JSON file (if requested).'
+    value: ${{ steps.verify-unix.outputs.cert-file || steps.verify-win.outputs.cert-file }}
+  sarif-file:
+    description: 'Absolute path to the generated SARIF 2.1.0 report (if generated).'
+    value: ${{ steps.verify-unix.outputs.sarif-file || steps.verify-win.outputs.sarif-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Z3 SMT Solver (Linux / macOS)
+      if: inputs.install-z3 == 'true' && runner.os != 'Windows'
+      shell: bash
+      run: |
+        if command -v z3 >/dev/null 2>&1; then
+          echo "Z3 already installed: $(command -v z3)"
+          z3 --version
+          exit 0
+        fi
+        if [ "${RUNNER_OS}" = "Linux" ]; then
+          sudo apt-get update && sudo apt-get install -y z3
+        elif [ "${RUNNER_OS}" = "macOS" ]; then
+          brew install z3
+        fi
+        z3 --version
+
+    - name: Install Z3 SMT Solver (Windows)
+      if: inputs.install-z3 == 'true' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if ($env:AXIOM_Z3_PATH -and (Test-Path $env:AXIOM_Z3_PATH)) {
+          Write-Host "Z3 already configured via AXIOM_Z3_PATH: $env:AXIOM_Z3_PATH"
+          & $env:AXIOM_Z3_PATH --version
+          exit 0
+        }
+        $existing = Get-Command z3.exe -ErrorAction SilentlyContinue
+        if ($existing -and $existing.Source -notlike "*chocolatey*bin*") {
+          Write-Host "Z3 already installed: $($existing.Source)"
+          & $existing.Source --version
+          exit 0
+        }
+        choco install z3 --no-progress
+        $realZ3 = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib\z3" -Recurse -Filter "z3.exe" -File |
+          Sort-Object Length -Descending |
+          Select-Object -First 1
+        if (-not $realZ3) {
+          Write-Error "Failed to locate real z3.exe under C:\ProgramData\chocolatey\lib\z3"
+          exit 1
+        }
+        $realZ3.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "AXIOM_Z3_PATH=$($realZ3.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        & $realZ3.FullName --version
+
+    - name: Run Axiom Verification (Linux / macOS)
+      id: verify-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_AXIOM_BIN: ${{ inputs.axiom-bin }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_CHECK_CONTRACT_STRENGTH: ${{ inputs.check-contract-strength }}
+        INPUT_FAIL_ON_WEAK: ${{ inputs.fail-on-weak }}
+        INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
+        INPUT_FORMAT_CHECK: ${{ inputs.format-check }}
+        INPUT_EMIT_CERT: ${{ inputs.emit-cert }}
+        INPUT_AUDIT_CERT: ${{ inputs.audit-cert }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_PIN_SOLVER_SHA256: ${{ inputs.pin-solver-sha256 }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: python3 "${ACTION_PATH}/.github/actions/axiom-verify/run_action.py"
+
+    - name: Run Axiom Verification (Windows)
+      id: verify-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_AXIOM_BIN: ${{ inputs.axiom-bin }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_CHECK_CONTRACT_STRENGTH: ${{ inputs.check-contract-strength }}
+        INPUT_FAIL_ON_WEAK: ${{ inputs.fail-on-weak }}
+        INPUT_MAX_MUTANTS: ${{ inputs.max-mutants }}
+        INPUT_FORMAT_CHECK: ${{ inputs.format-check }}
+        INPUT_EMIT_CERT: ${{ inputs.emit-cert }}
+        INPUT_AUDIT_CERT: ${{ inputs.audit-cert }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+        INPUT_PIN_SOLVER_SHA256: ${{ inputs.pin-solver-sha256 }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: python "$env:ACTION_PATH/.github/actions/axiom-verify/run_action.py"
+
+    - name: Upload SARIF report to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && (steps.verify-unix.outputs.sarif-file != '' || steps.verify-win.outputs.sarif-file != '')
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.verify-unix.outputs.sarif-file || steps.verify-win.outputs.sarif-file }}
+        category: ${{ inputs.sarif-category }}

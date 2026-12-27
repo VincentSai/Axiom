@@ -116,6 +116,21 @@ cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
 cargo run -p axiom-cli -- fmt path/to/my_module.ax
 ```
 
+### GitHub Action (CI Gate)
+
+Drop the official composite action ([`action.yml`](action.yml), [guide](docs/GITHUB_ACTION.md)) into any workflow for fail-closed Z3 verification, mutation falsification, `ProofCertificate` auditing, and SARIF 2.1.0 Code Scanning uploads:
+
+```yaml
+- uses: VincentSai/Axiom@v1
+  with:
+    paths: |
+      src/core/ledger.ax
+    strict: 'true'
+    check-contract-strength: 'true'
+    fail-on-weak: 'true'
+    upload-sarif: 'true'
+```
+
 ### Plug In Any LLM (`axiom pool solve`)
 
 Axiom `v1.2.0` connects directly to cloud or local LLMs with **zero new Rust dependencies** (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`). Every model-generated expression is treated as **completely untrusted** and must pass the same Z3 formal proof + fail-closed CAS gate (`--strict`):

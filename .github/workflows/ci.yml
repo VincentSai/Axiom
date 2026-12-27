@@ -166,3 +166,57 @@ jobs:
           } finally {
             Remove-Item -Path $sarif -Force -ErrorAction SilentlyContinue
           }
+
+      - name: Build Axiom CLI for GitHub Action tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo build -p axiom-cli
+
+      - name: Test official GitHub Action driver (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          AXIOM_TEST_BIN: target/debug/axiom
+        run: python3 .github/actions/axiom-verify/test_run_action.py
+
+      - name: Test official GitHub Action driver (Windows)
+        if: matrix.os == 'windows-latest'
+        env:
+          AXIOM_TEST_BIN: target/debug/axiom.exe
+        run: python .github/actions/axiom-verify/test_run_action.py
+
+      - name: Dogfood official Axiom GitHub Action (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        uses: ./
+        with:
+          axiom-bin: target/debug/axiom
+          install-z3: 'false'
+          paths: |
+            examples/option_result_demo.ax
+            examples/list_quantifier_demo.ax
+            examples/namespaced_demo/main.ax
+          strict: 'true'
+          check-contract-strength: 'true'
+          fail-on-weak: 'true'
+          format-check: 'true'
+          emit-cert: ${{ runner.temp }}/action_dogfood.cert.json
+          audit-cert: 'true'
+          sarif-file: ${{ runner.temp }}/action_dogfood.sarif.json
+          upload-sarif: 'false'
+
+      - name: Dogfood official Axiom GitHub Action (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: ./
+        with:
+          axiom-bin: target/debug/axiom.exe
+          install-z3: 'false'
+          paths: |
+            examples/option_result_demo.ax
+            examples/list_quantifier_demo.ax
+            examples/namespaced_demo/main.ax
+          strict: 'true'
+          check-contract-strength: 'true'
+          fail-on-weak: 'true'
+          format-check: 'true'
+          emit-cert: ${{ runner.temp }}/action_dogfood.cert.json
+          audit-cert: 'true'
+          sarif-file: ${{ runner.temp }}/action_dogfood.sarif.json
+          upload-sarif: 'false'
