@@ -1,0 +1,408 @@
+{
+  "banner": null,
+  "is_real_llm": true,
+  "timestamp_utc": "2026-12-27T03:10:43.860993+00:00",
+  "suite_name": "axiom-v1.3.0-llm-self-healing-benchmark",
+  "axiom_bin": "D:\\Workspace\\Axiom\\target\\release\\axiom.exe",
+  "engine": "openai-compat",
+  "model": "deepseek-chat",
+  "base_url": "https://api.chatanywhere.tech/v1/chat/completions",
+  "max_steps": 3,
+  "timeout_secs": 60,
+  "strict": true,
+  "metrics": {
+    "total_tasks": 15,
+    "pass_at_1_count": 15,
+    "pass_at_1_rate": 1.0,
+    "healed_pass_at_k_count": 15,
+    "healed_pass_at_k_rate": 1.0,
+    "healing_lift_count": 0,
+    "healing_lift_rate": 0.0,
+    "avg_steps": 1.0,
+    "avg_latency_ms": 4059.9,
+    "total_latency_ms": 60898.43,
+    "per_tier": {
+      "tier_1": {
+        "total_tasks": 5,
+        "pass_at_1_count": 5,
+        "pass_at_1_rate": 1.0,
+        "healed_pass_at_k_count": 5,
+        "healed_pass_at_k_rate": 1.0,
+        "healing_lift_count": 0,
+        "healing_lift_rate": 0.0,
+        "avg_steps": 1.0,
+        "avg_latency_ms": 3831.57
+      },
+      "tier_2": {
+        "total_tasks": 5,
+        "pass_at_1_count": 5,
+        "pass_at_1_rate": 1.0,
+        "healed_pass_at_k_count": 5,
+        "healed_pass_at_k_rate": 1.0,
+        "healing_lift_count": 0,
+        "healing_lift_rate": 0.0,
+        "avg_steps": 1.0,
+        "avg_latency_ms": 4084.41
+      },
+      "tier_3": {
+        "total_tasks": 5,
+        "pass_at_1_count": 5,
+        "pass_at_1_rate": 1.0,
+        "healed_pass_at_k_count": 5,
+        "healed_pass_at_k_rate": 1.0,
+        "healing_lift_count": 0,
+        "healing_lift_rate": 0.0,
+        "avg_steps": 1.0,
+        "avg_latency_ms": 4263.71
+      }
+    },
+    "failure_breakdown": {}
+  },
+  "results": [
+    {
+      "id": "01_abs_i64",
+      "tier": 1,
+      "category": "scalar_branching",
+      "hole_id": "abs_i64_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 4639.58,
+      "final_solution": "if x < 0 { -x } else { x }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if x < 0 { -x } else { x }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "02_clamp_range",
+      "tier": 1,
+      "category": "scalar_branching",
+      "hole_id": "clamp_range_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3566.74,
+      "final_solution": "if x < lo { lo } else { if x > hi { hi } else { x } }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if x < lo { lo } else { if x > hi { hi } else { x } }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "03_safe_divide",
+      "tier": 1,
+      "category": "scalar_branching",
+      "hole_id": "safe_divide_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3982.96,
+      "final_solution": "if denominator == 0 { fallback } else { numerator / denominator }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if denominator == 0 { fallback } else { numerator / denominator }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "04_max3",
+      "tier": 1,
+      "category": "scalar_branching",
+      "hole_id": "max3_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3500.76,
+      "final_solution": "if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "05_saturating_sub_nonneg",
+      "tier": 1,
+      "category": "scalar_branching",
+      "hole_id": "saturating_sub_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3467.83,
+      "final_solution": "if value >= delta { value - delta } else { 0 }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if value >= delta { value - delta } else { 0 }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "06_decimal_discount",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "hole_id": "decimal_discount_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 4192.51,
+      "final_solution": "price - price * discount_bps / 10000",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "price - price * discount_bps / 10000",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "07_account_deposit",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "hole_id": "account_deposit_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3782.81,
+      "final_solution": "{ ...acc, balance: acc.balance + amount }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "{ ...acc, balance: acc.balance + amount }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "08_account_transfer_fee",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "hole_id": "account_transfer_fee_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3989.19,
+      "final_solution": "TransferResult { sender: { ...sender, balance: sender.balance - amount - fee }, receiver: { ...receiver, balance: receiver.balance + amount }, fee: fee }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "TransferResult { sender: { ...sender, balance: sender.balance - amount - fee }, receiver: { ...receiver, balance: receiver.balance + amount }, fee: fee }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "09_nested_order_invariant",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "hole_id": "nested_order_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 4674.7,
+      "final_solution": "{ ...order, shipping: if order.item.unit_price * order.item.qty >= threshold { 0.0d } else { order.shipping } }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "{ ...order, shipping: if order.item.unit_price * order.item.qty >= threshold { 0.0d } else { order.shipping } }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "10_ghost_spec_balance",
+      "tier": 2,
+      "category": "decimal_records_invariants",
+      "hole_id": "ghost_rebalance_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3782.82,
+      "final_solution": "Vault { ...v, liquid: v.liquid - amount, staked: v.staked + amount }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "Vault { ...v, liquid: v.liquid - amount, staked: v.staked + amount }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "11_enum_state_transition",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "hole_id": "enum_transition_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3997.48,
+      "final_solution": "match status {\n  OrderStatus.Draft => match event {\n    OrderEvent.Submit => OrderStatus.Submitted,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Draft\n  },\n  OrderStatus.Submitted => match event {\n    OrderEvent.Pay => OrderStatus.Paid,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Submitted\n  },\n  OrderStatus.Paid => match event {\n    OrderEvent.Ship => OrderStatus.Shipped,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Paid\n  },\n  OrderStatus.Shipped => OrderStatus.Shipped,\n  OrderStatus.Cancelled => OrderStatus.Cancelled\n}",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "match status {\n  OrderStatus.Draft => match event {\n    OrderEvent.Submit => OrderStatus.Submitted,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Draft\n  },\n  OrderStatus.Submitted => match event {\n    OrderEvent.Pay => OrderStatus.Paid,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Submitted\n  },\n  OrderStatus.Paid => match event {\n    OrderEvent.Ship => OrderStatus.Shipped,\n    OrderEvent.Cancel => OrderStatus.Cancelled,\n    _ => OrderStatus.Paid\n  },\n  OrderStatus.Shipped => OrderStatus.Shipped,\n  OrderStatus.Cancelled => OrderStatus.Cancelled\n}",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "12_enum_payload_refund",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "hole_id": "enum_refund_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3842.76,
+      "final_solution": "match payment { Payment.Cash(amount) => amount, Payment.Card(amount, fee) => amount - fee, Payment.Waived => 0.0d }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "match payment { Payment.Cash(amount) => amount, Payment.Card(amount, fee) => amount - fee, Payment.Waived => 0.0d }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "13_effectful_ledger_guard",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "hole_id": "ledger_guard_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 5479.73,
+      "final_solution": "if acc.frozen { GuardDecision.RejectFrozen } else { if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if acc.frozen { GuardDecision.RejectFrozen } else { if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "14_overflow_safe_midpoint",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "hole_id": "overflow_midpoint_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 4716.97,
+      "final_solution": "lo + (hi - lo) / 2",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "lo + (hi - lo) / 2",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    },
+    {
+      "id": "15_piecewise_tax_bracket",
+      "tier": 3,
+      "category": "enums_effects_overflow",
+      "hole_id": "tax_bracket_impl",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 3281.59,
+      "final_solution": "if income <= 10000.0d {\n  0.0d\n} else {\n  if income <= 50000.0d {\n    (income - 10000.0d) / 10\n  } else {\n    4000.0d + (income - 50000.0d) / 5\n  }\n}",
+      "failure_category": null,
+      "error": null,
+      "history": [
+        {
+          "step": 0,
+          "candidate_solution": "if income <= 10000.0d {\n  0.0d\n} else {\n  if income <= 50000.0d {\n    (income - 10000.0d) / 10\n  } else {\n    4000.0d + (income - 50000.0d) / 5\n  }\n}",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
+        }
+      ]
+    }
+  ]
+}

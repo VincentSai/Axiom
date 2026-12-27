@@ -1,7 +1,7 @@
 {
   "banner": null,
   "is_real_llm": true,
-  "timestamp_utc": "2026-12-27T02:22:51.341960+00:00",
+  "timestamp_utc": "2026-12-27T03:13:23.748532+00:00",
   "suite_name": "axiom-v1.3.0-llm-self-healing-benchmark",
   "axiom_bin": "D:\\Workspace\\Axiom\\target\\release\\axiom.exe",
   "engine": "openai-compat",
@@ -12,15 +12,15 @@
   "strict": true,
   "metrics": {
     "total_tasks": 15,
-    "pass_at_1_count": 12,
-    "pass_at_1_rate": 0.8,
+    "pass_at_1_count": 13,
+    "pass_at_1_rate": 0.8667,
     "healed_pass_at_k_count": 14,
     "healed_pass_at_k_rate": 0.9333,
-    "healing_lift_count": 2,
-    "healing_lift_rate": 0.1333,
+    "healing_lift_count": 1,
+    "healing_lift_rate": 0.0667,
     "avg_steps": 1.267,
-    "avg_latency_ms": 3629.78,
-    "total_latency_ms": 54446.76,
+    "avg_latency_ms": 3630.56,
+    "total_latency_ms": 54458.33,
     "per_tier": {
       "tier_1": {
         "total_tasks": 5,
@@ -31,9 +31,20 @@
         "healing_lift_count": 0,
         "healing_lift_rate": 0.0,
         "avg_steps": 1.0,
-        "avg_latency_ms": 2873.78
+        "avg_latency_ms": 3019.5
       },
       "tier_2": {
+        "total_tasks": 5,
+        "pass_at_1_count": 4,
+        "pass_at_1_rate": 0.8,
+        "healed_pass_at_k_count": 5,
+        "healed_pass_at_k_rate": 1.0,
+        "healing_lift_count": 1,
+        "healing_lift_rate": 0.2,
+        "avg_steps": 1.4,
+        "avg_latency_ms": 4017.69
+      },
+      "tier_3": {
         "total_tasks": 5,
         "pass_at_1_count": 4,
         "pass_at_1_rate": 0.8,
@@ -42,18 +53,7 @@
         "healing_lift_count": 0,
         "healing_lift_rate": 0.0,
         "avg_steps": 1.4,
-        "avg_latency_ms": 3691.04
-      },
-      "tier_3": {
-        "total_tasks": 5,
-        "pass_at_1_count": 3,
-        "pass_at_1_rate": 0.6,
-        "healed_pass_at_k_count": 5,
-        "healed_pass_at_k_rate": 1.0,
-        "healing_lift_count": 2,
-        "healing_lift_rate": 0.4,
-        "avg_steps": 1.4,
-        "avg_latency_ms": 4324.54
+        "avg_latency_ms": 3854.48
       }
     },
     "failure_breakdown": {
@@ -69,7 +69,7 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3159.7,
+      "latency_ms": 2632.17,
       "final_solution": "if x < 0 { -x } else { x }",
       "failure_category": null,
       "error": null,
@@ -92,7 +92,7 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3124.59,
+      "latency_ms": 3194.81,
       "final_solution": "if x < lo { lo } else { if x > hi { hi } else { x } }",
       "failure_category": null,
       "error": null,
@@ -115,7 +115,7 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3011.18,
+      "latency_ms": 2911.57,
       "final_solution": "if denominator == 0 { fallback } else { numerator / denominator }",
       "failure_category": null,
       "error": null,
@@ -138,14 +138,14 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 2288.83,
-      "final_solution": "if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }",
+      "latency_ms": 3101.74,
+      "final_solution": "{ if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } } }",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } }",
+          "candidate_solution": "{ if a >= b { if a >= c { a } else { c } } else { if b >= c { b } else { c } } }",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -161,7 +161,7 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 2784.59,
+      "latency_ms": 3257.21,
       "final_solution": "if value >= delta { value - delta } else { 0 }",
       "failure_category": null,
       "error": null,
@@ -184,7 +184,7 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3128.05,
+      "latency_ms": 3227.29,
       "final_solution": "if price < 0.0d { 0.0d } else if price > 1000000.0d { 0.0d } else if discount_bps < 0 { 0.0d } else if discount_bps > 5000 { 0.0d } else { price - price * discount_bps / 10000 }",
       "failure_category": null,
       "error": null,
@@ -204,17 +204,33 @@
       "tier": 2,
       "category": "decimal_records_invariants",
       "hole_id": "account_deposit_impl",
-      "pass_at_1": true,
+      "pass_at_1": false,
       "healed_pass_at_k": true,
-      "total_steps": 1,
-      "latency_ms": 3247.9,
-      "final_solution": "{ Account { id: acc.id, balance: acc.balance + amount } }",
+      "total_steps": 3,
+      "latency_ms": 6660.92,
+      "final_solution": "match amount { \n  _ => if amount > 0.000000d && amount <= 1000000000.000000d { \n    Account { id: acc.id, balance: acc.balance + amount } \n  } else { \n    acc \n  } \n}",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "{ Account { id: acc.id, balance: acc.balance + amount } }",
+          "candidate_solution": "match amount { \n  amount if amount > 0.000000d && amount <= 1000000000.000000d => \n    Account { id: acc.id, balance: acc.balance + amount } \n  _ => acc \n}",
+          "status": "REJECTED",
+          "counter_example": "Syntax parse error: expected `=>` at line 2, column 10",
+          "reason": "Expression syntax parse error",
+          "proved": false
+        },
+        {
+          "step": 1,
+          "candidate_solution": "match amount { \n  _ if amount > 0.000000d && amount <= 1000000000.000000d => \n    Account { id: acc.id, balance: acc.balance + amount } \n  _ => acc \n}",
+          "status": "REJECTED",
+          "counter_example": "Syntax parse error: expected `=>` at line 2, column 5",
+          "reason": "Expression syntax parse error",
+          "proved": false
+        },
+        {
+          "step": 2,
+          "candidate_solution": "match amount { \n  _ => if amount > 0.000000d && amount <= 1000000000.000000d { \n    Account { id: acc.id, balance: acc.balance + amount } \n  } else { \n    acc \n  } \n}",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -230,14 +246,14 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3896.18,
-      "final_solution": "{ let new_sender = Account { id: sender.id, balance: sender.balance - amount - fee }; let new_receiver = Account { id: receiver.id, balance: receiver.balance + amount }; TransferResult { sender: new_sender, receiver: new_receiver, fee: fee } }",
+      "latency_ms": 4003.27,
+      "final_solution": "{ let updated_sender = Account { id: sender.id, balance: sender.balance - amount - fee }; let updated_receiver = Account { id: receiver.id, balance: receiver.balance + amount }; TransferResult { sender: updated_sender, receiver: updated_receiver, fee: fee } }",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "{ let new_sender = Account { id: sender.id, balance: sender.balance - amount - fee }; let new_receiver = Account { id: receiver.id, balance: receiver.balance + amount }; TransferResult { sender: new_sender, receiver: new_receiver, fee: fee } }",
+          "candidate_solution": "{ let updated_sender = Account { id: sender.id, balance: sender.balance - amount - fee }; let updated_receiver = Account { id: receiver.id, balance: receiver.balance + amount }; TransferResult { sender: updated_sender, receiver: updated_receiver, fee: fee } }",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -253,14 +269,14 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3107.86,
-      "final_solution": "{ let total_price = order.item.unit_price * order.item.qty; if total_price >= threshold { Order { id: order.id, item: order.item, shipping: 0.0d } } else { Order { id: order.id, item: order.item, shipping: order.shipping } } }",
+      "latency_ms": 3304.81,
+      "final_solution": "match order.item.qty * order.item.unit_price >= threshold { \n    true => Order { id: order.id, item: order.item, shipping: 0.0d }, \n    false => Order { id: order.id, item: order.item, shipping: order.shipping } \n}",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "{ let total_price = order.item.unit_price * order.item.qty; if total_price >= threshold { Order { id: order.id, item: order.item, shipping: 0.0d } } else { Order { id: order.id, item: order.item, shipping: order.shipping } } }",
+          "candidate_solution": "match order.item.qty * order.item.unit_price >= threshold { \n    true => Order { id: order.id, item: order.item, shipping: 0.0d }, \n    false => Order { id: order.id, item: order.item, shipping: order.shipping } \n}",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -273,37 +289,21 @@
       "tier": 2,
       "category": "decimal_records_invariants",
       "hole_id": "ghost_rebalance_impl",
-      "pass_at_1": false,
-      "healed_pass_at_k": false,
-      "total_steps": 3,
-      "latency_ms": 5075.19,
-      "final_solution": null,
-      "failure_category": "heal_exhausted:REJECTED",
-      "error": "error: hole verification rejected: failed to find verified solution within 3 steps",
+      "pass_at_1": true,
+      "healed_pass_at_k": true,
+      "total_steps": 1,
+      "latency_ms": 2892.14,
+      "final_solution": "{ Vault { id: v.id, liquid: v.liquid - amount, staked: v.staked + amount } }",
+      "failure_category": null,
+      "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "match v { Vault { id, liquid, staked } => Vault { id: id, liquid: liquid - amount, staked: staked + amount } }",
-          "status": "REJECTED",
-          "counter_example": "Syntax parse error: expected `=>` at line 1, column 17",
-          "reason": "Expression syntax parse error",
-          "proved": false
-        },
-        {
-          "step": 1,
-          "candidate_solution": "match v { Vault { id, liquid, staked } => if liquid >= amount && staked + amount <= 1000000000.000000d { Vault { id: id, liquid: liquid - amount, staked: staked + amount } } else { v } }",
-          "status": "REJECTED",
-          "counter_example": "Syntax parse error: expected `=>` at line 1, column 17",
-          "reason": "Expression syntax parse error",
-          "proved": false
-        },
-        {
-          "step": 2,
-          "candidate_solution": "match v { Vault { id, liquid, staked } => if liquid >= amount && staked + amount <= 1000000000.000000d { Vault { id: id, liquid: liquid - amount, staked: staked + amount } } else { Vault { id: id, liquid: liquid, staked: staked } } }",
-          "status": "REJECTED",
-          "counter_example": "Syntax parse error: expected `=>` at line 1, column 17",
-          "reason": "Expression syntax parse error",
-          "proved": false
+          "candidate_solution": "{ Vault { id: v.id, liquid: v.liquid - amount, staked: v.staked + amount } }",
+          "status": "ACCEPTED",
+          "counter_example": null,
+          "reason": null,
+          "proved": true
         }
       ]
     },
@@ -312,24 +312,16 @@
       "tier": 3,
       "category": "enums_effects_overflow",
       "hole_id": "enum_transition_impl",
-      "pass_at_1": false,
+      "pass_at_1": true,
       "healed_pass_at_k": true,
-      "total_steps": 2,
-      "latency_ms": 6529.35,
+      "total_steps": 1,
+      "latency_ms": 3413.43,
       "final_solution": "match status { \n    OrderStatus.Draft => match event { \n        OrderEvent.Submit => OrderStatus.Submitted, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Draft \n    }, \n    OrderStatus.Submitted => match event { \n        OrderEvent.Pay => OrderStatus.Paid, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Submitted \n    }, \n    OrderStatus.Paid => match event { \n        OrderEvent.Ship => OrderStatus.Shipped, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Paid \n    }, \n    OrderStatus.Shipped => OrderStatus.Shipped, \n    OrderStatus.Cancelled => OrderStatus.Cancelled \n}",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "match (status, event) { \n    (OrderStatus.Draft, OrderEvent.Submit) => OrderStatus.Submitted, \n    (OrderStatus.Draft, OrderEvent.Cancel) => OrderStatus.Cancelled, \n    (OrderStatus.Draft, _) => OrderStatus.Draft, \n    (OrderStatus.Submitted, OrderEvent.Pay) => OrderStatus.Paid, \n    (OrderStatus.Submitted, OrderEvent.Cancel) => OrderStatus.Cancelled, \n    (OrderStatus.Submitted, _) => OrderStatus.Submitted, \n    (OrderStatus.Paid, OrderEvent.Ship) => OrderStatus.Shipped, \n    (OrderStatus.Paid, OrderEvent.Cancel) => OrderStatus.Cancelled, \n    (OrderStatus.Paid, _) => OrderStatus.Paid, \n    (OrderStatus.Shipped, _) => OrderStatus.Shipped, \n    (OrderStatus.Cancelled, _) => OrderStatus.Cancelled \n}",
-          "status": "REJECTED",
-          "counter_example": "Syntax parse error: expected `)` at line 1, column 14",
-          "reason": "Expression syntax parse error",
-          "proved": false
-        },
-        {
-          "step": 1,
           "candidate_solution": "match status { \n    OrderStatus.Draft => match event { \n        OrderEvent.Submit => OrderStatus.Submitted, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Draft \n    }, \n    OrderStatus.Submitted => match event { \n        OrderEvent.Pay => OrderStatus.Paid, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Submitted \n    }, \n    OrderStatus.Paid => match event { \n        OrderEvent.Ship => OrderStatus.Shipped, \n        OrderEvent.Cancel => OrderStatus.Cancelled, \n        _ => OrderStatus.Paid \n    }, \n    OrderStatus.Shipped => OrderStatus.Shipped, \n    OrderStatus.Cancelled => OrderStatus.Cancelled \n}",
           "status": "ACCEPTED",
           "counter_example": null,
@@ -346,14 +338,14 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 2869.15,
-      "final_solution": "match payment { \n    Payment.Cash(amount) => amount, \n    Payment.Card(amount, fee) => amount - fee, \n    Payment.Waived => 0.0d \n}",
+      "latency_ms": 3289.73,
+      "final_solution": "match payment { Payment.Cash(amount) => amount, Payment.Card(amount, fee) => amount - fee, Payment.Waived => 0.0d }",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "match payment { \n    Payment.Cash(amount) => amount, \n    Payment.Card(amount, fee) => amount - fee, \n    Payment.Waived => 0.0d \n}",
+          "candidate_solution": "match payment { Payment.Cash(amount) => amount, Payment.Card(amount, fee) => amount - fee, Payment.Waived => 0.0d }",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -369,14 +361,14 @@
       "pass_at_1": true,
       "healed_pass_at_k": true,
       "total_steps": 1,
-      "latency_ms": 3033.67,
-      "final_solution": "if acc.frozen { GuardDecision.RejectFrozen } else { if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
+      "latency_ms": 3186.63,
+      "final_solution": "match acc.frozen { true => GuardDecision.RejectFrozen, false => if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "if acc.frozen { GuardDecision.RejectFrozen } else { if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
+          "candidate_solution": "match acc.frozen { true => GuardDecision.RejectFrozen, false => if amount > acc.balance || amount > acc.daily_limit { GuardDecision.RejectLimit } else { GuardDecision.Approve } }",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -389,42 +381,17 @@
       "tier": 3,
       "category": "enums_effects_overflow",
       "hole_id": "overflow_midpoint_impl",
-      "pass_at_1": false,
+      "pass_at_1": true,
       "healed_pass_at_k": true,
-      "total_steps": 2,
-      "latency_ms": 6162.08,
-      "final_solution": "{ let midpoint = lo + (hi - lo) / 2; if midpoint < lo { lo } else if midpoint > hi { hi } else { midpoint } }",
+      "total_steps": 1,
+      "latency_ms": 2848.74,
+      "final_solution": "if lo == hi { lo } else { lo + (hi - lo) / 2 }",
       "failure_category": null,
       "error": null,
       "history": [
         {
           "step": 0,
-          "candidate_solution": "if (hi - lo) % 2 == 0 { lo + (hi - lo) / 2 } else { lo + (hi - lo) / 2 + 1 }",
-          "status": "REJECTED",
-          "counter_example": "{\"lo\": 9.223372036854776e18, \"hi\": 9.223372036854776e18}",
-          "reason": "SMT counterexample found violating contract",
-          "proved": false,
-          "failed_obligations": [
-            {
-              "id": "safe_midpoint::ensures_2",
-              "kind": {
-                "EnsuresClause": 2
-              },
-              "description": "ensures clause #2",
-              "outcome": {
-                "Failed": {
-                  "counter_example": {
-                    "hi": 1.0,
-                    "lo": 0.0
-                  }
-                }
-              }
-            }
-          ]
-        },
-        {
-          "step": 1,
-          "candidate_solution": "{ let midpoint = lo + (hi - lo) / 2; if midpoint < lo { lo } else if midpoint > hi { hi } else { midpoint } }",
+          "candidate_solution": "if lo == hi { lo } else { lo + (hi - lo) / 2 }",
           "status": "ACCEPTED",
           "counter_example": null,
           "reason": null,
@@ -437,21 +404,37 @@
       "tier": 3,
       "category": "enums_effects_overflow",
       "hole_id": "tax_bracket_impl",
-      "pass_at_1": true,
-      "healed_pass_at_k": true,
-      "total_steps": 1,
-      "latency_ms": 3028.44,
-      "final_solution": "if income <= 10000.0d { 0.0d } else { if income <= 50000.0d { (income - 10000.0d) / 10.0d } else { 4000.0d + (income - 50000.0d) / 5.0d } }",
-      "failure_category": null,
-      "error": null,
+      "pass_at_1": false,
+      "healed_pass_at_k": false,
+      "total_steps": 3,
+      "latency_ms": 6533.87,
+      "final_solution": null,
+      "failure_category": "heal_exhausted:REJECTED",
+      "error": "error: hole verification rejected: failed to find verified solution within 3 steps",
       "history": [
         {
           "step": 0,
-          "candidate_solution": "if income <= 10000.0d { 0.0d } else { if income <= 50000.0d { (income - 10000.0d) / 10.0d } else { 4000.0d + (income - 50000.0d) / 5.0d } }",
-          "status": "ACCEPTED",
-          "counter_example": null,
-          "reason": null,
-          "proved": true
+          "candidate_solution": "match income { \n    v if v <= 10000.0d => 0.0d, \n    v if v > 10000.0d && v <= 50000.0d => (v - 10000.0d) / 10.0d, \n    _ => 4000.0d + (income - 50000.0d) / 5.0d \n}",
+          "status": "REJECTED",
+          "counter_example": "Syntax parse error: expected `=>` at line 2, column 7",
+          "reason": "Expression syntax parse error",
+          "proved": false
+        },
+        {
+          "step": 1,
+          "candidate_solution": "match income { \n    v if v <= 10000.0d => 0.0d, \n    v if v > 10000.0d && v <= 50000.0d => (v - 10000.0d) / 10.0d, \n    _ => 4000.0d + (v - 50000.0d) / 5.0d \n}",
+          "status": "REJECTED",
+          "counter_example": "Syntax parse error: expected `=>` at line 2, column 7",
+          "reason": "Expression syntax parse error",
+          "proved": false
+        },
+        {
+          "step": 2,
+          "candidate_solution": "match income { \n    v if v <= 10000.0d => 0.0d, \n    v if v > 10000.0d && v <= 50000.0d => (v - 10000.0d) / 10.0d, \n    _ => 4000.0d + (income - 50000.0d) / 5.0d \n}",
+          "status": "REJECTED",
+          "counter_example": "Syntax parse error: expected `=>` at line 2, column 7",
+          "reason": "Expression syntax parse error",
+          "proved": false
         }
       ]
     }
