@@ -9,11 +9,69 @@
 - `rust_arm/<id>/` — unimplemented `todo!()` Rust templates (+ matching submodules for tasks 05 & 08) and representative nominal local tests (`local_tests.rs`).
 - `axiom_arm/<id>/` — unimplemented `?hole` Axiom templates (+ matching imported modules for tasks 05 & 08).
 - `hidden_acceptance/<id>.rs` — independent Rust acceptance test harness compiling cleanly against BOTH the Rust arm output AND `axiom emit-rust` output (with `-C debug-assertions=yes`). Never exposed to evaluated agents or repair loops.
-- `reference_solutions/` — reference Rust files and Axiom hole expressions used **only** by `validate_pack.py`.
+- `reference_solutions/` — reference Rust files and Axiom hole expressions used **only** by `validate_pack.py` and `run_ab.py --dry-run-plumbing`.
 - `validate_pack.py` — stdlib-only validator checking fail-closed templates, strict + contract-strength Axiom verification, Rust transpilation, and hidden acceptance pass rates.
+- `run_ab.py` — stdlib-only fair budget-matched A/B evaluation runner comparing Rust + local tests vs. Axiom + SMT under identical model, temperature, spec, retry steps, and hard cumulative total-token budgets.
+- `test_run_ab.py` — unit and integration test suite for `run_ab.py` (provider token parsing, secret redaction, budget cutoff, false-positive detection, multi-file grading, and SMT obligation feedback).
 
 ## Validation
 
 ```powershell
 python examples/benchmark_ab_v13/validate_pack.py
 ```
+
+## Running the Harness Tests
+
+```powershell
+python examples/benchmark_ab_v13/test_run_ab.py
+```
+
+## Running Fair Budget-Matched A/B Evaluations (`run_ab.py`)
+
+`run_ab.py` refuses mock/fake providers by default and reads API keys strictly from environment variables (never printed, logged, or written to outputs).
+
+### Offline Plumbing Check (Not Real LLM Scores)
+
+```powershell
+python examples/benchmark_ab_v13/run_ab.py --dry-run-plumbing --axiom-bin d:\Workspace\Axiom\target\release\axiom.exe --task 01_batch_settlement
+```
+
+### Real Evaluation — Gemini
+
+```powershell
+$env:GEMINI_API_KEY = "<your-key>" # or GOOGLE_API_KEY
+python examples/benchmark_ab_v13/run_ab.py `
+  --provider gemini `
+  --model gemini-2.5-flash `
+  --temperature 0.0 `
+  --max-steps 3 `
+  --max-total-tokens 12000 `
+  --price-in-per-1m 0.15 `
+  --price-out-per-1m 0.60 `
+  --out-json ab_results_gemini.json `
+  --out-md ab_report_gemini.md
+```
+
+### Real Evaluation — OpenAI / OpenAI-Compatible
+
+```powershell
+$env:OPENAI_API_KEY = "<your-key>"
+python examples/benchmark_ab_v13/run_ab.py `
+  --provider openai `
+  --model gpt-4o-mini `
+  --temperature 0.0 `
+  --max-steps 3 `
+  --max-total-tokens 12000 `
+  --out-json ab_results_openai.json `
+  --out-md ab_report_openai.md
+```
+
+For custom OpenAI-compatible servers, pass `--provider openai-compat --base-url <url>` (and optional `--api-key-env <ENV_VAR>`).
+
+### Key Flags & Outputs
+
+- `--max-steps <n>` (default `3`): shared retry cap per task per arm.
+- `--max-total-tokens <n>` (default `12000`): hard cumulative total-token budget per task per arm; stops deterministically before issuing another request once reached or exceeded.
+- `--price-in-per-1m` / `--price-out-per-1m`: optional USD per 1M token prices for clearly labeled estimated cost (`N/A` if unset).
+- `--task <id>`: repeatable filter to evaluate specific task ID(s).
+- `--out-json <path>` / `--out-md <path>`: emit structured JSON records (including per-step token/latency/feedback logs) and a side-by-side Markdown report highlighting local pass rate, hidden business acceptance rate, and **false positives** (`local_pass == true && hidden_pass == false`).
