@@ -47,6 +47,50 @@ jobs:
             exit 1
           fi
 
+      - name: Verify action.yml default version matches release tag
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+
+          expected = os.environ["GITHUB_REF_NAME"]
+          text = pathlib.Path("action.yml").read_text(encoding="utf-8")
+
+          in_inputs = False
+          in_version = False
+          default_val = None
+
+          for raw_line in text.splitlines():
+              stripped = raw_line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              indent = len(raw_line) - len(raw_line.lstrip(" "))
+              if indent == 0:
+                  in_inputs = stripped == "inputs:"
+                  in_version = False
+                  continue
+              if in_inputs and indent == 2:
+                  in_version = stripped == "version:"
+                  continue
+              if in_inputs and in_version and indent == 4 and stripped.startswith("default:"):
+                  m = re.match(r"""^default:\s*(?:'([^']*)'|"([^"]*)"|([^#\s]+))(?:\s+#.*)?$""", stripped)
+                  if not m:
+                      print(f"Could not parse inputs.version.default line: {stripped!r}", file=sys.stderr)
+                      sys.exit(1)
+                  if default_val is not None:
+                      print("Duplicate inputs.version.default in action.yml", file=sys.stderr)
+                      sys.exit(1)
+                  default_val = next(g for g in m.groups() if g is not None)
+
+          print(f"Expected action.yml inputs.version.default: {expected}")
+          print(f"Actual   action.yml inputs.version.default: {default_val}")
+          if default_val != expected:
+              print(
+                  f"Action version mismatch: tag {expected} expects action.yml inputs.version.default='{expected}', got {default_val!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
       - name: Verify release gate modules and emit certificate
         run: cargo run -p axiom-cli -- verify crates/axiom-diagnostics/ax/gate_policy.ax examples/escrow_ledger.ax examples/rbac_policy.ax examples/rate_limiter.ax examples/transfer.ax examples/multi_file_ledger/ledger.ax examples/game_survivor/ax/survivor_core.ax examples/option_result_demo.ax examples/list_quantifier_demo.ax examples/namespaced_demo/main.ax --strict --check-contract-strength --fail-on-weak --emit-cert release_gate.cert.json
 

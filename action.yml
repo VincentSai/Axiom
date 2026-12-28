@@ -11,9 +11,9 @@ inputs:
     description: 'One or more Axiom source files or directories to verify (whitespace- or newline-separated).'
     required: true
   version:
-    description: 'Axiom CLI release tag (e.g., `v1.3.0`), `latest`, `source` (build from this action repo), or `path` (use pre-installed `axiom` on PATH).'
+    description: 'Pinned Axiom CLI release tag (recommended for reproducible verification, e.g., `v1.3.0`). Also accepts `latest` (explicit opt-in; emits a drift warning), `source` (build from this action repo), or `path` (use pre-installed `axiom` on PATH).'
     required: false
-    default: 'latest'
+    default: 'v1.3.0'
   axiom-bin:
     description: 'Explicit path to a prebuilt `axiom` binary (overrides `version`).'
     required: false

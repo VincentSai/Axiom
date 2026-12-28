@@ -120,10 +120,11 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 将官方复合 Action（[`action.yml`](action.yml)，[文档](docs/GITHUB_ACTION.md)）接入任意工作流，即可获得 Fail-Closed Z3 验证、变异检验、`ProofCertificate` 审计与 SARIF 2.1.0 Code Scanning 上传：
 
 ```yaml
-- uses: VincentSai/Axiom@v1 # 或固定为 @v1.3.0
+- uses: VincentSai/Axiom@v1.3.0
   with:
     paths: |
       src/core/ledger.ax
+    version: 'v1.3.0'
     strict: 'true'
     check-contract-strength: 'true'
     fail-on-weak: 'true'

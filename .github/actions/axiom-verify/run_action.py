@@ -29,6 +29,12 @@ from typing import Any, Dict, List, Optional, Tuple
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_TAG_RE = re.compile(r"^v?[0-9A-Za-z][0-9A-Za-z._-]*$")
 DEFAULT_REPO = "VincentSai/Axiom"
+DEFAULT_VERSION = "v1.3.0"
+LATEST_DRIFT_WARNING = (
+    "Using `version: 'latest'` floats on the newest Axiom CLI release. "
+    "Verification results may drift across CLI releases; pin an explicit release tag "
+    f"(e.g., `version: '{DEFAULT_VERSION}'`) for reproducible CI."
+)
 
 
 class ActionError(RuntimeError):
@@ -307,7 +313,7 @@ def resolve_axiom_bin(env: Dict[str, str], working_dir: pathlib.Path) -> pathlib
             raise ActionError(f"`axiom-bin` does not exist or is not a file: {explicit_bin}")
         return resolved
 
-    version = (env.get("INPUT_VERSION") or "latest").strip()
+    version = (env.get("INPUT_VERSION") or "").strip() or DEFAULT_VERSION
     if version.lower() == "path":
         found = shutil.which("axiom")
         if not found:
@@ -470,6 +476,11 @@ def main(environ: Optional[Dict[str, str]] = None) -> int:
         if upload_sarif and not sarif_file_raw:
             runner_temp = pathlib.Path(env.get("RUNNER_TEMP") or tempfile.gettempdir())
             sarif_file_raw = str(runner_temp / "axiom.sarif.json")
+
+        requested_version = (env.get("INPUT_VERSION") or "").strip()
+        if requested_version.lower() == "latest":
+            print(f"::warning::{LATEST_DRIFT_WARNING}")
+            notes.append(f"Warning: {LATEST_DRIFT_WARNING}")
 
         axiom_bin = resolve_axiom_bin(env, working_dir)
         axiom_bin_out = str(axiom_bin)

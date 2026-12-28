@@ -121,10 +121,11 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 Drop the official composite action ([`action.yml`](action.yml), [guide](docs/GITHUB_ACTION.md)) into any workflow for fail-closed Z3 verification, mutation falsification, `ProofCertificate` auditing, and SARIF 2.1.0 Code Scanning uploads:
 
 ```yaml
-- uses: VincentSai/Axiom@v1 # or pin @v1.3.0
+- uses: VincentSai/Axiom@v1.3.0
   with:
     paths: |
       src/core/ledger.ax
+    version: 'v1.3.0'
     strict: 'true'
     check-contract-strength: 'true'
     fail-on-weak: 'true'

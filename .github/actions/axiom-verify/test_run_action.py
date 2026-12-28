@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ACTION_DIR = pathlib.Path(__file__).resolve().parent
@@ -37,6 +40,44 @@ def find_test_axiom_bin() -> pathlib.Path:
         if candidate.is_file():
             return candidate.resolve()
     raise RuntimeError("Could not find axiom binary; build `cargo build -p axiom-cli` or set AXIOM_TEST_BIN.")
+
+
+def parse_cargo_workspace_version(cargo_toml: pathlib.Path) -> str:
+    in_workspace_pkg = False
+    for raw_line in cargo_toml.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_workspace_pkg = stripped == "[workspace.package]"
+            continue
+        if in_workspace_pkg:
+            m = re.match(r"""^version\s*=\s*"([^"]+)"\s*$""", stripped)
+            if m:
+                return m.group(1)
+    raise RuntimeError(f"Could not find [workspace.package].version in {cargo_toml}")
+
+
+def parse_action_default_version(action_yml: pathlib.Path) -> str:
+    in_inputs = False
+    in_version = False
+    for raw_line in action_yml.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_inputs = stripped == "inputs:"
+            in_version = False
+            continue
+        if in_inputs and indent == 2:
+            in_version = stripped == "version:"
+            continue
+        if in_inputs and in_version and indent == 4 and stripped.startswith("default:"):
+            m = re.match(r"""^default:\s*(?:'([^']*)'|"([^"]*)"|([^#\s]+))(?:\s+#.*)?$""", stripped)
+            if m:
+                return next(g for g in m.groups() if g is not None)
+    raise RuntimeError(f"Could not find inputs.version.default in {action_yml}")
 
 
 def parse_github_outputs(path: pathlib.Path) -> dict[str, str]:
@@ -138,6 +179,30 @@ class TestRunActionUnit(unittest.TestCase):
             with self.assertRaises(run_action.ActionError):
                 run_action.safe_extract_tar(sym_tar, tmp / "out2")
 
+    def test_action_yml_default_version_matches_cargo_workspace_version(self) -> None:
+        cargo_version = parse_cargo_workspace_version(REPO_ROOT / "Cargo.toml")
+        expected_tag = f"v{cargo_version}"
+        action_default = parse_action_default_version(REPO_ROOT / "action.yml")
+        self.assertEqual(action_default, expected_tag)
+        self.assertEqual(run_action.DEFAULT_VERSION, expected_tag)
+
+    def test_resolve_axiom_bin_defaults_to_pinned_version(self) -> None:
+        expected_tag = f"v{parse_cargo_workspace_version(REPO_ROOT / 'Cargo.toml')}"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_bin = pathlib.Path(tmpdir) / "axiom"
+            fake_bin.write_bytes(b"")
+            for raw_version in (None, "", "   "):
+                env = {"RUNNER_TEMP": tmpdir}
+                if raw_version is not None:
+                    env["INPUT_VERSION"] = raw_version
+                with mock.patch.object(
+                    run_action, "download_release_binary", return_value=fake_bin
+                ) as dl_mock:
+                    resolved = run_action.resolve_axiom_bin(env, pathlib.Path(tmpdir))
+                    self.assertEqual(resolved, fake_bin)
+                    dl_mock.assert_called_once()
+                    self.assertEqual(dl_mock.call_args.args[1], expected_tag)
+
 
 class TestRunActionLiveE2E(unittest.TestCase):
     def setUp(self) -> None:
@@ -152,6 +217,7 @@ class TestRunActionLiveE2E(unittest.TestCase):
             sarif_path = tmp / "ci.sarif.json"
 
             env = dict(os.environ)
+            env.pop("INPUT_VERSION", None)
             env.update(
                 {
                     "INPUT_AXIOM_BIN": str(self.axiom_bin),
@@ -195,6 +261,47 @@ class TestRunActionLiveE2E(unittest.TestCase):
             summary = gh_sum.read_text(encoding="utf-8")
             self.assertIn("Axiom Verification: PASSED", summary)
             self.assertIn("audited PASS", summary)
+            self.assertNotIn("version: 'latest'", summary)
+
+    def test_explicit_latest_emits_drift_warning_and_summary_note(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="axiom-action-latest-") as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            gh_out = tmp / "github_output.txt"
+            gh_sum = tmp / "github_summary.md"
+
+            env = dict(os.environ)
+            env.update(
+                {
+                    "INPUT_AXIOM_BIN": str(self.axiom_bin),
+                    "INPUT_VERSION": "latest",
+                    "INPUT_WORKING_DIRECTORY": str(REPO_ROOT),
+                    "INPUT_PATHS": "examples/option_result_demo.ax",
+                    "INPUT_STRICT": "true",
+                    "INPUT_CHECK_CONTRACT_STRENGTH": "false",
+                    "INPUT_FAIL_ON_WEAK": "false",
+                    "INPUT_FORMAT_CHECK": "false",
+                    "INPUT_EMIT_CERT": "",
+                    "INPUT_AUDIT_CERT": "false",
+                    "INPUT_SARIF_FILE": "",
+                    "INPUT_UPLOAD_SARIF": "false",
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GITHUB_STEP_SUMMARY": str(gh_sum),
+                }
+            )
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = run_action.main(env)
+            self.assertEqual(rc, 0, f"expected pass, summary={gh_sum.read_text(encoding='utf-8') if gh_sum.exists() else ''}")
+
+            stdout_text = stdout_buf.getvalue()
+            self.assertIn("::warning::", stdout_text)
+            self.assertIn("version: 'latest'", stdout_text)
+            self.assertIn("drift", stdout_text.lower())
+
+            summary = gh_sum.read_text(encoding="utf-8")
+            self.assertIn("Axiom Verification: PASSED", summary)
+            self.assertIn("version: 'latest'", summary)
+            self.assertIn("drift", summary.lower())
 
     def test_fail_closed_writes_sarif_with_ax004(self) -> None:
         with tempfile.TemporaryDirectory(prefix="axiom-action-fail-") as tmpdir:
@@ -204,6 +311,7 @@ class TestRunActionLiveE2E(unittest.TestCase):
             sarif_path = tmp / "fail.sarif.json"
 
             env = dict(os.environ)
+            env.pop("INPUT_VERSION", None)
             env.update(
                 {
                     "INPUT_AXIOM_BIN": str(self.axiom_bin),
