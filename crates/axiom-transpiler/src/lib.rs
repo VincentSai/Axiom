@@ -602,6 +602,83 @@ fn expr_mentions_ident(expr: &Expr, target_name: &str) -> bool {
     found
 }
 
+fn pattern_binds_ident(pattern: &Pattern, target_name: &str) -> bool {
+    match pattern {
+        Pattern::Ident(name) => name == target_name,
+        Pattern::Variant { fields, .. } => {
+            fields.iter().any(|f| pattern_binds_ident(f, target_name))
+        }
+        Pattern::Wildcard | Pattern::Literal(_) => false,
+    }
+}
+
+fn expr_mentions_free_var(expr: &Expr, target_name: &str) -> bool {
+    match expr {
+        Expr::Ident(name) => name == target_name,
+        Expr::Literal(_) | Expr::Hole(_) => false,
+        Expr::Raw(raw) => raw.contains(target_name),
+        Expr::BinaryOp { left, right, .. } => {
+            expr_mentions_free_var(left, target_name) || expr_mentions_free_var(right, target_name)
+        }
+        Expr::UnaryOp { operand, .. } => expr_mentions_free_var(operand, target_name),
+        Expr::Let { value, .. } => expr_mentions_free_var(value, target_name),
+        Expr::Block { statements, tail } => {
+            for stmt in statements {
+                if expr_mentions_free_var(stmt, target_name) {
+                    return true;
+                }
+                if matches!(stmt, Expr::Let { name, .. } if name == target_name) {
+                    return false;
+                }
+            }
+            tail.as_deref()
+                .is_some_and(|t| expr_mentions_free_var(t, target_name))
+        }
+        Expr::Call { callee, args } => {
+            expr_mentions_free_var(callee, target_name)
+                || args.iter().any(|a| expr_mentions_free_var(a, target_name))
+        }
+        Expr::FieldAccess { target, .. } => expr_mentions_free_var(target, target_name),
+        Expr::RecordInit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_mentions_free_var(v, target_name)),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_mentions_free_var(base, target_name)
+                || updates
+                    .iter()
+                    .any(|(_, v)| expr_mentions_free_var(v, target_name))
+        }
+        Expr::Match { target, arms } => {
+            expr_mentions_free_var(target, target_name)
+                || arms.iter().any(|arm| {
+                    !pattern_binds_ident(&arm.pattern, target_name)
+                        && expr_mentions_free_var(&arm.body, target_name)
+                })
+        }
+        Expr::ListLit(elems) => elems.iter().any(|e| expr_mentions_free_var(e, target_name)),
+        Expr::Index { target, index } => {
+            expr_mentions_free_var(target, target_name)
+                || expr_mentions_free_var(index, target_name)
+        }
+        Expr::Forall {
+            var,
+            start,
+            end,
+            body,
+        }
+        | Expr::Exists {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            expr_mentions_free_var(start, target_name)
+                || expr_mentions_free_var(end, target_name)
+                || (var != target_name && expr_mentions_free_var(body, target_name))
+        }
+    }
+}
+
 fn format_assert_message(msg: &str) -> String {
     if msg.contains('{') || msg.contains('}') {
         format!("\"{{}}\", {msg:?}")
@@ -1282,8 +1359,13 @@ fn transpile_expr_with_prec(
             child_ctx.type_env.push_scope();
             child_ctx.type_env.insert(var.clone(), Type::Int);
             let body_str = transpile_expr(body, &child_ctx)?;
+            let binder = if expr_mentions_free_var(body, var) {
+                var.as_str()
+            } else {
+                "_"
+            };
             Ok(format!(
-                "(({start_str})..({end_str})).all(|{var}| {body_str})"
+                "(core::ops::Range::<i64> {{ start: {start_str}, end: {end_str} }}).all(|{binder}| {body_str})"
             ))
         }
         Expr::Exists {
@@ -1298,8 +1380,13 @@ fn transpile_expr_with_prec(
             child_ctx.type_env.push_scope();
             child_ctx.type_env.insert(var.clone(), Type::Int);
             let body_str = transpile_expr(body, &child_ctx)?;
+            let binder = if expr_mentions_free_var(body, var) {
+                var.as_str()
+            } else {
+                "_"
+            };
             Ok(format!(
-                "(({start_str})..({end_str})).any(|{var}| {body_str})"
+                "(core::ops::Range::<i64> {{ start: {start_str}, end: {end_str} }}).any(|{binder}| {body_str})"
             ))
         }
     }
