@@ -15,5 +15,7 @@ axiom-ast = { path = "../axiom-ast" }
 axiom-parser = { path = "../axiom-parser" }
 
 [dev-dependencies]
+axiom-diagnostics = { path = "../axiom-diagnostics" }
 axiom-smt = { path = "../axiom-smt" }
+axiom-vfs = { path = "../axiom-vfs" }
 

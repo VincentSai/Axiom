@@ -255,6 +255,118 @@ fn camel_to_snake(s: &str) -> String {
     result
 }
 
+/// Returns `true` if `root` (or any transitively called module function) invokes a callee that
+/// is neither a module function, enum/builtin constructor, list builtin, nor a declared operation
+/// of an effect listed in the calling function's `with [...]` clause.
+fn function_has_non_effect_unknown_callees(root: &FunctionDecl, module: &Module) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    visited.insert(root.name.as_str());
+
+    while let Some(cur) = stack.pop() {
+        let mut unknown = false;
+        let mut check_expr = |expr: &Expr| {
+            axiom_ast::visit_expr(expr, &mut |e| {
+                let Expr::Call { callee, args } = e else {
+                    return;
+                };
+                match callee.as_ref() {
+                    Expr::Ident(name) => {
+                        if let Some(target_fn) = module.functions.iter().find(|f| &f.name == name) {
+                            if visited.insert(target_fn.name.as_str()) {
+                                stack.push(target_fn);
+                            }
+                            return;
+                        }
+                        let shadowed = cur.params.iter().any(|p| p.name == *name);
+                        let is_builtin_ctor = !shadowed
+                            && matches!(name.as_str(), "Some" | "Ok" | "Err")
+                            && args.len() == 1;
+                        let is_builtin_list = !shadowed
+                            && ((name == "len" && args.len() == 1)
+                                || (matches!(name.as_str(), "push" | "concat") && args.len() == 2));
+                        if !is_builtin_ctor && !is_builtin_list {
+                            unknown = true;
+                        }
+                    }
+                    Expr::FieldAccess { target, field } => {
+                        let Expr::Ident(target_name) = target.as_ref() else {
+                            if !(field == "len" && args.is_empty()) {
+                                unknown = true;
+                            }
+                            return;
+                        };
+                        let shadowed = cur.params.iter().any(|p| p.name == *target_name);
+                        let is_declared_effect_op = !shadowed
+                            && cur.effects.iter().any(|e| e == target_name)
+                            && module.effects.iter().any(|eff| {
+                                &eff.name == target_name
+                                    && eff.operations.iter().any(|op| {
+                                        &op.name == field && op.params.len() == args.len()
+                                    })
+                            });
+                        let is_user_enum_ctor = !shadowed
+                            && module.types.iter().any(|td| match td {
+                                TypeDef::Enum { name, variants } if name == target_name => variants
+                                    .iter()
+                                    .any(|v| &v.name == field && v.fields.len() == args.len()),
+                                _ => false,
+                            });
+                        let is_builtin_qualified = !shadowed
+                            && !module
+                                .types
+                                .iter()
+                                .any(|td| matches!(td, TypeDef::Enum { name, .. } if name == target_name))
+                            && ((target_name == "Option" && field == "Some" && args.len() == 1)
+                                || (target_name == "Result"
+                                    && matches!(field.as_str(), "Ok" | "Err")
+                                    && args.len() == 1));
+                        let target_is_effect_or_enum = !shadowed
+                            && (module.effects.iter().any(|eff| &eff.name == target_name)
+                                || module.types.iter().any(
+                                    |td| matches!(td, TypeDef::Enum { name, .. } if name == target_name),
+                                ));
+                        let is_list_len =
+                            field == "len" && args.is_empty() && !target_is_effect_or_enum;
+                        if !is_declared_effect_op
+                            && !is_user_enum_ctor
+                            && !is_builtin_qualified
+                            && !is_list_len
+                        {
+                            unknown = true;
+                        }
+                    }
+                    _ => unknown = true,
+                }
+            });
+        };
+
+        check_expr(&cur.body);
+        for req in &cur.requires {
+            check_expr(req);
+        }
+        for ens in &cur.ensures {
+            check_expr(ens);
+        }
+        for param in &cur.params {
+            for (_, inv) in module
+                .expand_record_invariants_for_expr(&Expr::Ident(param.name.clone()), &param.ty)
+            {
+                check_expr(&inv);
+            }
+        }
+        for (_, inv) in module
+            .expand_record_invariants_for_expr(&Expr::Ident("result".into()), &cur.return_type)
+        {
+            check_expr(&inv);
+        }
+        if unknown {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone)]
 struct TranspileContext<'a> {
     module: &'a Module,
@@ -316,10 +428,15 @@ fn transpile_function(
 
     if let Some(summary) = ctx.capabilities.get(&function.name) {
         if enforces_contracts && summary.transitive_has_unknown_external_callees {
-            return Err(TranspileError::UnsupportedExpression(format!(
-                "Contracted function `{}` transitively invokes unknown external callees, which violates formal verification safety boundaries",
-                function.name
-            )));
+            let only_declared_effects = (!summary.declared_effects.is_empty()
+                || !summary.transitive_effects.is_empty())
+                && !function_has_non_effect_unknown_callees(function, module);
+            if !only_declared_effects {
+                return Err(TranspileError::UnsupportedExpression(format!(
+                    "Contracted function `{}` transitively invokes unknown external callees, which violates formal verification safety boundaries",
+                    function.name
+                )));
+            }
         }
     }
 

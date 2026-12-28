@@ -4175,7 +4175,19 @@ fn expr_to_smt_with_expected(
                 return Ok(dt_field_smt);
             }
             if let Expr::FieldAccess { target, field } = expr {
-                if !matches!(target.as_ref(), Expr::Ident(_)) {
+                // `resolve_dt_record_field_access` above already handles DT-sorted record roots.
+                // Skip flattened scalar field paths (e.g. `b.primary.balance` when `ledger__Account`
+                // is only in `record_dts` because another field is `List<ledger__Account>`) as well
+                // as `RecordInit`/`RecordUpdate`/`Block` expressions handled by
+                // `record_expr_to_field_smts` below.
+                if !matches!(
+                    target.as_ref(),
+                    Expr::Ident(_)
+                        | Expr::RecordInit { .. }
+                        | Expr::RecordUpdate { .. }
+                        | Expr::Block { .. }
+                ) && expr_to_field_path(target).is_none()
+                {
                     if let Some(Type::Custom(rec_name)) = ctx.infer_type(target) {
                         if ctx.record_dts.contains(&rec_name) {
                             let target_smt = expr_to_smt(target, var_types, ctx)?;
