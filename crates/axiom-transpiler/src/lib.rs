@@ -5,8 +5,8 @@ use std::fmt;
 
 use axiom_ast::capability::ModuleCapabilityMap;
 use axiom_ast::{
-    BinaryOperator, EffectDecl, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef,
-    UnaryOperator,
+    BinaryOperator, EffectDecl, Expr, FunctionDecl, Literal, MatchArm, Module, Pattern, Type,
+    TypeDef, UnaryOperator,
 };
 use axiom_parser::{parse_module, ParseError};
 
@@ -651,6 +651,120 @@ fn collect_runtime_type_invariants(
                         args: vec![target_expr.clone()],
                     }),
                     body: Box::new(inv_expr),
+                },
+            ));
+        }
+        return;
+    }
+    if let Some(inner_ty) = ty.as_option_inner() {
+        let val_name = format!("__axiom_inv_opt_{depth}");
+        let mut inner = Vec::new();
+        collect_runtime_type_invariants(
+            module,
+            &Expr::Ident(val_name.clone()),
+            &inner_ty,
+            visiting,
+            depth + 1,
+            &mut inner,
+        );
+        for (rec_name, inv_expr) in inner {
+            out.push((
+                rec_name,
+                Expr::Match {
+                    target: Box::new(target_expr.clone()),
+                    arms: vec![
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Option".into()),
+                                variant_name: "Some".into(),
+                                fields: vec![Pattern::Ident(val_name.clone())],
+                            },
+                            body: inv_expr,
+                        },
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Option".into()),
+                                variant_name: "None".into(),
+                                fields: vec![],
+                            },
+                            body: Expr::Literal(Literal::Bool(true)),
+                        },
+                    ],
+                },
+            ));
+        }
+        return;
+    }
+    if let Some((ok_ty, err_ty)) = ty.as_result_parts() {
+        let ok_name = format!("__axiom_inv_ok_{depth}");
+        let mut ok_inner = Vec::new();
+        collect_runtime_type_invariants(
+            module,
+            &Expr::Ident(ok_name.clone()),
+            &ok_ty,
+            visiting,
+            depth + 1,
+            &mut ok_inner,
+        );
+        for (rec_name, inv_expr) in ok_inner {
+            out.push((
+                rec_name,
+                Expr::Match {
+                    target: Box::new(target_expr.clone()),
+                    arms: vec![
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Result".into()),
+                                variant_name: "Ok".into(),
+                                fields: vec![Pattern::Ident(ok_name.clone())],
+                            },
+                            body: inv_expr,
+                        },
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Result".into()),
+                                variant_name: "Err".into(),
+                                fields: vec![Pattern::Wildcard],
+                            },
+                            body: Expr::Literal(Literal::Bool(true)),
+                        },
+                    ],
+                },
+            ));
+        }
+        let err_name = format!("__axiom_inv_err_{depth}");
+        let mut err_inner = Vec::new();
+        collect_runtime_type_invariants(
+            module,
+            &Expr::Ident(err_name.clone()),
+            &err_ty,
+            visiting,
+            depth + 1,
+            &mut err_inner,
+        );
+        for (rec_name, inv_expr) in err_inner {
+            out.push((
+                rec_name,
+                Expr::Match {
+                    target: Box::new(target_expr.clone()),
+                    arms: vec![
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Result".into()),
+                                variant_name: "Ok".into(),
+                                fields: vec![Pattern::Wildcard],
+                            },
+                            body: Expr::Literal(Literal::Bool(true)),
+                        },
+                        MatchArm {
+                            pattern: Pattern::Variant {
+                                enum_name: Some("Result".into()),
+                                variant_name: "Err".into(),
+                                fields: vec![Pattern::Ident(err_name.clone())],
+                            },
+                            body: inv_expr,
+                        },
+                    ],
                 },
             ));
         }
@@ -1431,7 +1545,8 @@ fn transpile_expr_with_prec(
                     &mut arm_ctx.type_env,
                     ctx.module,
                 );
-                let pat_str = transpile_pattern(&arm.pattern);
+                let pat_str =
+                    transpile_pattern_with_type(&arm.pattern, target_ty.as_ref(), ctx.module);
                 let body_str = transpile_expr(&arm.body, &arm_ctx)?;
                 arms_rendered.push(format!("        {pat_str} => {body_str},"));
             }
@@ -1902,26 +2017,118 @@ fn find_type_in_block(expr: &Expr, target_var: &str) -> Option<String> {
     }
 }
 
-fn transpile_pattern(pattern: &Pattern) -> String {
+fn resolve_variant_field_types(
+    resolved_enum: Option<&str>,
+    variant_name: &str,
+    arity: usize,
+    target_ty: Option<&Type>,
+    module: &Module,
+) -> Vec<Option<Type>> {
+    if let Some(en) = resolved_enum {
+        for ty_def in &module.types {
+            if let TypeDef::Enum { name, variants } = ty_def {
+                if name == en {
+                    if let Some(variant) = variants
+                        .iter()
+                        .find(|v| v.name == variant_name && v.fields.len() == arity)
+                    {
+                        return variant.fields.iter().map(|f| Some(f.ty.clone())).collect();
+                    }
+                }
+            }
+        }
+    }
+    if arity == 1 {
+        if let Some(ty) = target_ty {
+            if variant_name == "Some" {
+                if let Some(inner) = ty.as_option_inner() {
+                    return vec![Some(inner)];
+                }
+            }
+            if let Some((ok_ty, err_ty)) = ty.as_result_parts() {
+                match variant_name {
+                    "Ok" => return vec![Some(ok_ty)],
+                    "Err" => return vec![Some(err_ty)],
+                    _ => {}
+                }
+            }
+        }
+    }
+    vec![None; arity]
+}
+
+fn transpile_pattern_with_type(
+    pattern: &Pattern,
+    target_ty: Option<&Type>,
+    module: &Module,
+) -> String {
     match pattern {
         Pattern::Wildcard => "_".into(),
         Pattern::Literal(lit) => transpile_literal(lit),
-        Pattern::Ident(name) => name.clone(),
+        Pattern::Ident(name) => {
+            if let Some(Type::Custom(ty_str)) = target_ty {
+                let ty_str = ty_str.trim();
+                for ty_def in &module.types {
+                    if let TypeDef::Enum {
+                        name: enum_name,
+                        variants,
+                    } = ty_def
+                    {
+                        if enum_name == ty_str
+                            && variants
+                                .iter()
+                                .any(|v| v.name == *name && v.fields.is_empty())
+                        {
+                            return format!("{enum_name}::{name}");
+                        }
+                    }
+                }
+            }
+            name.clone()
+        }
         Pattern::Variant {
             enum_name,
             variant_name,
             fields,
         } => {
-            let prefix = match enum_name {
+            let resolved_enum = enum_name.as_deref().or_else(|| {
+                let Some(Type::Custom(ty_str)) = target_ty else {
+                    return None;
+                };
+                let ty_str = ty_str.trim();
+                module.types.iter().find_map(|ty_def| match ty_def {
+                    TypeDef::Enum { name, variants }
+                        if name == ty_str
+                            && variants.iter().any(|v| {
+                                v.name == *variant_name && v.fields.len() == fields.len()
+                            }) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+            });
+            let prefix = match resolved_enum {
                 Some(e) => format!("{e}::{variant_name}"),
                 None => variant_name.clone(),
             };
             if fields.is_empty() {
                 prefix
             } else {
+                let field_tys = resolve_variant_field_types(
+                    resolved_enum,
+                    variant_name,
+                    fields.len(),
+                    target_ty,
+                    module,
+                );
                 let fields_str = fields
                     .iter()
-                    .map(transpile_pattern)
+                    .enumerate()
+                    .map(|(i, sub)| {
+                        let sub_ty = field_tys.get(i).and_then(|t| t.as_ref());
+                        transpile_pattern_with_type(sub, sub_ty, module)
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{prefix}({fields_str})")

@@ -818,8 +818,9 @@ fn emit_list_param_bounds(prefix: &str, ty: &Type, ctx: &SmtContext, out: &mut S
 }
 
 /// Emits a sound SMT-LIB2 `Seq` theory indexing lemma for `result = push(xs, v)` or
-/// `result = concat(a, b)` so Z3 can discharge quantified element-preservation and
-/// element-bound/invariant postconditions without incomplete quantifier loops.
+/// `result = concat(a, b)` (including `Option.Some(...)` / `Result.Ok(...)` / `Result.Err(...)`
+/// wrappers and simple `match` arms returning them) so Z3 can discharge quantified
+/// element-preservation and element-bound/invariant postconditions without incomplete quantifier loops.
 fn emit_result_seq_indexing_lemma(
     result_smt: &str,
     body: &Expr,
@@ -828,50 +829,204 @@ fn emit_result_seq_indexing_lemma(
     ctx: &SmtContext,
     out: &mut String,
 ) {
-    let Some(elem_ty) = return_ty.as_list_inner() else {
-        return;
+    emit_seq_indexing_lemma_with_guard(result_smt, body, return_ty, None, var_types, ctx, out);
+}
+
+fn emit_seq_indexing_lemma_with_guard(
+    result_smt: &str,
+    body: &Expr,
+    return_ty: &Type,
+    guard: Option<&str>,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+    out: &mut String,
+) {
+    let emit_assert = |clause: String, out: &mut String| match guard {
+        Some(g) => out.push_str(&format!("(assert (=> {g} {clause}))\n")),
+        None => out.push_str(&format!("(assert {clause})\n")),
     };
-    let Expr::Call { callee, args } = body else {
+
+    if let Some(elem_ty) = return_ty.as_list_inner() {
+        let Expr::Call { callee, args } = body else {
+            return;
+        };
+        let Some(list_op) = as_builtin_list_op(callee, args, ctx) else {
+            return;
+        };
+        let k_var = format!("__ax_k_{}", ctx.next_call_id());
+        match list_op {
+            BuiltinListOp::Push(xs, val) => {
+                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                let val_res = match &elem_ty {
+                    Type::Decimal => expr_to_smt_with_decimal_hint(val, var_types, ctx),
+                    Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
+                        record_expr_to_dt_smt(val, rec_name, var_types, ctx)
+                    }
+                    _ => expr_to_smt_with_expected(val, var_types, ctx, Some(&elem_ty)),
+                };
+                let Ok(val_smt) = val_res else {
+                    return;
+                };
+                emit_assert(
+                    format!("(= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt})"),
+                    out,
+                );
+                emit_assert(
+                    format!(
+                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) {val_smt}))))"
+                    ),
+                    out,
+                );
+            }
+            BuiltinListOp::Concat(xs, ys) => {
+                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                let Ok(ys_smt) = expr_to_smt_with_expected(ys, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                emit_assert(
+                    format!(
+                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) (seq.nth {ys_smt} (- {k_var} (seq.len {xs_smt})))))))"
+                    ),
+                    out,
+                );
+            }
+            BuiltinListOp::Len(_) => {}
+        }
         return;
-    };
-    let Some(list_op) = as_builtin_list_op(callee, args, ctx) else {
-        return;
-    };
-    let k_var = format!("__ax_k_{}", ctx.next_call_id());
-    match list_op {
-        BuiltinListOp::Push(xs, val) => {
-            let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty)) else {
-                return;
+    }
+
+    // Handle `match target { Variant(x) => ..., ... }` by recursing per arm with a constructor guard.
+    if let Expr::Match { target, arms } = body {
+        let Some(target_ty) = ctx.infer_type(target) else {
+            return;
+        };
+        let Some(target_enum_key) = ctx.smt_enum_key_for_type(&target_ty) else {
+            return;
+        };
+        let Some(variants) = ctx.enums.get(&target_enum_key) else {
+            return;
+        };
+        let Ok(target_smt) = expr_to_smt_with_expected(target, var_types, ctx, Some(&target_ty))
+        else {
+            return;
+        };
+        for arm in arms {
+            let Pattern::Variant {
+                enum_name,
+                variant_name,
+                fields,
+            } = &arm.pattern
+            else {
+                continue;
             };
-            let val_res = match &elem_ty {
-                Type::Decimal => expr_to_smt_with_decimal_hint(val, var_types, ctx),
-                Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
-                    record_expr_to_dt_smt(val, rec_name, var_types, ctx)
+            if let Some(en) = enum_name {
+                if en != "Option" && en != "Result" && en != &target_enum_key {
+                    continue;
                 }
-                _ => expr_to_smt_with_expected(val, var_types, ctx, Some(&elem_ty)),
+            }
+            let Some(variant) = variants
+                .iter()
+                .find(|v| v.name == *variant_name && v.fields.len() == fields.len())
+            else {
+                continue;
             };
-            let Ok(val_smt) = val_res else {
-                return;
+            let mut arm_ctx = ctx.clone();
+            let mut ok_bind = true;
+            for (idx, (sub_pat, field_def)) in fields.iter().zip(variant.fields.iter()).enumerate()
+            {
+                match sub_pat {
+                    Pattern::Wildcard => {}
+                    Pattern::Ident(var_name) => {
+                        let acc_smt = format!(
+                            "({} {target_smt})",
+                            enum_accessor_name(&target_enum_key, variant_name, idx)
+                        );
+                        arm_ctx.local_smt_bindings.insert(var_name.clone(), acc_smt);
+                        if let Some(ref mut env) = arm_ctx.type_env {
+                            env.push_scope();
+                            env.insert(var_name.clone(), field_def.ty.clone());
+                        }
+                    }
+                    _ => {
+                        ok_bind = false;
+                        break;
+                    }
+                }
+            }
+            if !ok_bind {
+                continue;
+            }
+            let arm_ctor = enum_ctor_name(&target_enum_key, variant_name);
+            let arm_test = format!("((_ is {arm_ctor}) {target_smt})");
+            let arm_guard = match guard {
+                Some(g) => format!("(and {g} {arm_test})"),
+                None => arm_test,
             };
-            out.push_str(&format!(
-                "(assert (= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt}))\n"
-            ));
-            out.push_str(&format!(
-                "(assert (forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) {val_smt})))))\n"
-            ));
+            emit_seq_indexing_lemma_with_guard(
+                result_smt,
+                &arm.body,
+                return_ty,
+                Some(&arm_guard),
+                var_types,
+                &arm_ctx,
+                out,
+            );
         }
-        BuiltinListOp::Concat(xs, ys) => {
-            let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty)) else {
-                return;
-            };
-            let Ok(ys_smt) = expr_to_smt_with_expected(ys, var_types, ctx, Some(return_ty)) else {
-                return;
-            };
-            out.push_str(&format!(
-                "(assert (forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) (seq.nth {ys_smt} (- {k_var} (seq.len {xs_smt}))))))))\n"
-            ));
+        return;
+    }
+
+    // Handle `Option.Some(list_expr)` / `Result.Ok(list_expr)` / `Result.Err(list_expr)`.
+    if let Expr::Call { callee, args } = body {
+        if args.len() != 1 {
+            return;
         }
-        BuiltinListOp::Len(_) => {}
+        let Some(ret_enum_key) = ctx.smt_enum_key_for_type(return_ty) else {
+            return;
+        };
+        let Expr::FieldAccess { target, field } = callee.as_ref() else {
+            return;
+        };
+        let Expr::Ident(enum_ident) = target.as_ref() else {
+            return;
+        };
+        let inner_ty = match (enum_ident.as_str(), field.as_str()) {
+            ("Option", "Some") => return_ty.as_option_inner(),
+            ("Result", "Ok") => return_ty.as_result_parts().map(|(ok, _)| ok),
+            ("Result", "Err") => return_ty.as_result_parts().map(|(_, err)| err),
+            _ => None,
+        };
+        let Some(inner_ty) = inner_ty else {
+            return;
+        };
+        if inner_ty.as_list_inner().is_none() {
+            return;
+        }
+        let ctor = enum_ctor_name(&ret_enum_key, field);
+        let acc = format!(
+            "({} {result_smt})",
+            enum_accessor_name(&ret_enum_key, field, 0)
+        );
+        let test = format!("((_ is {ctor}) {result_smt})");
+        let combined_guard = match guard {
+            Some(g) => format!("(and {g} {test})"),
+            None => test,
+        };
+        emit_seq_indexing_lemma_with_guard(
+            &acc,
+            &args[0],
+            &inner_ty,
+            Some(&combined_guard),
+            var_types,
+            ctx,
+            out,
+        );
     }
 }
 

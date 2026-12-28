@@ -270,11 +270,14 @@ pub fn run_z3_query_with_timeout(
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
     let poll_interval = std::time::Duration::from_millis(5);
 
+    // Give Z3 a small margin to emit `unknown` cleanly before the strict wall-clock deadline fires,
+    // so callers can run per-obligation isolation instead of treating a solver timeout as an I/O error.
+    let z3_timeout_ms = timeout_ms.saturating_sub(500).max(timeout_ms / 2);
     let mut cmd = Command::new(z3_path);
     cmd.arg("-in")
         .arg("-smt2")
         .arg("-model")
-        .arg(format!("-t:{}", timeout_ms));
+        .arg(format!("-t:{}", z3_timeout_ms));
 
     // 移除脚本中手写的 `(get-model)`。
     // 在 SMT-LIB2 标准中，若证明不可满足 (unsat)，显式执行 (get-model) 会触发
@@ -973,7 +976,8 @@ impl Z3PersistentWorker {
             self.timeout_ms = timeout_ms;
         }
         if self.active.is_none() {
-            self.active = Some(ActiveZ3Process::spawn(&self.sealed_path, timeout_ms)?);
+            let z3_timeout_ms = timeout_ms.saturating_sub(500).max(timeout_ms / 2);
+            self.active = Some(ActiveZ3Process::spawn(&self.sealed_path, z3_timeout_ms)?);
         }
 
         let deadline =
