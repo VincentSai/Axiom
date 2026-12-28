@@ -1,0 +1,23 @@
+// Buyer escrow book module
+
+type Account = {
+    id: Int,
+    available: Decimal,
+    reserved: Decimal,
+    frozen: Bool,
+} invariant {
+    id > 0,
+    available >= 0.0d,
+    available <= 1000000000.0d,
+    reserved >= 0.0d,
+    reserved <= 1000000000.0d,
+}
+
+type Error =
+    | Frozen
+    | InsufficientReserved
+    | ReserveCapExceeded
+
+ghost fn total_funds(a: Account) -> Decimal {
+    a.available + a.reserved
+}

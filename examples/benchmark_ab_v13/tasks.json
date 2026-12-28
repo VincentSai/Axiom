@@ -1,0 +1,203 @@
+{
+  "suite_name": "axiom-v1.3.0-ab-eval-pack",
+  "version": "1.0.0",
+  "description": "8 complex realistic business tasks exercising Axiom v1.3.0 features (bounded List<T>, nested Option/Result, bounded forall/exists, Record invariants, ghost conservation laws, Decimal overflow safety, and multi-file aliased namespaces/record updates) with identical natural-language specs and independent hidden business acceptance tests.",
+  "tasks": [
+    {
+      "id": "01_batch_settlement",
+      "category": "list_quantifier_decimal",
+      "is_multifile": false,
+      "spec_file": "specs/01_batch_settlement.md",
+      "rust_template": "rust_arm/01_batch_settlement/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/01_batch_settlement/local_tests.rs",
+      "axiom_entry": "axiom_arm/01_batch_settlement/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "batch_settlement_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/01_batch_settlement.rs",
+      "reference_rust": "reference_solutions/01_batch_settlement.rs",
+      "reference_axiom_expr": "reference_solutions/01_batch_settlement.ax_expr",
+      "exported_fn": "check_batch_settlement",
+      "exported_signature_rust": "pub fn check_batch_settlement(accounts: Vec<Account>, min_reserve: Decimal) -> SettlementDecision",
+      "exported_signature_axiom": "fn check_batch_settlement(accounts: List<Account>, min_reserve: Decimal) -> SettlementDecision"
+    },
+    {
+      "id": "02_safe_slice_append",
+      "category": "nested_option_result_list",
+      "is_multifile": false,
+      "spec_file": "specs/02_safe_slice_append.md",
+      "rust_template": "rust_arm/02_safe_slice_append/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/02_safe_slice_append/local_tests.rs",
+      "axiom_entry": "axiom_arm/02_safe_slice_append/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "safe_slice_append_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/02_safe_slice_append.rs",
+      "reference_rust": "reference_solutions/02_safe_slice_append.rs",
+      "reference_axiom_expr": "reference_solutions/02_safe_slice_append.ax_expr",
+      "exported_fn": "safe_lookup_and_append",
+      "exported_signature_rust": "pub fn safe_lookup_and_append(xs: Vec<i64>, idx: i64, max_len: i64) -> Result<Vec<i64>, ListErr>",
+      "exported_signature_axiom": "fn safe_lookup_and_append(xs: List<Int>, idx: Int, max_len: Int) -> Result<List<Int>, ListErr>"
+    },
+    {
+      "id": "03_tiered_transfer",
+      "category": "record_invariant_decimal_result",
+      "is_multifile": false,
+      "spec_file": "specs/03_tiered_transfer.md",
+      "rust_template": "rust_arm/03_tiered_transfer/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/03_tiered_transfer/local_tests.rs",
+      "axiom_entry": "axiom_arm/03_tiered_transfer/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "tiered_transfer_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/03_tiered_transfer.rs",
+      "reference_rust": "reference_solutions/03_tiered_transfer.rs",
+      "reference_axiom_expr": "reference_solutions/03_tiered_transfer.ax_expr",
+      "exported_fn": "apply_tiered_debit",
+      "exported_signature_rust": "pub fn apply_tiered_debit(acc: Account, amount: Decimal) -> Result<Account, TransferErr>",
+      "exported_signature_axiom": "fn apply_tiered_debit(acc: Account, amount: Decimal) -> Result<Account, TransferErr>"
+    },
+    {
+      "id": "04_threshold_search",
+      "category": "bounded_quantifiers",
+      "is_multifile": false,
+      "spec_file": "specs/04_threshold_search.md",
+      "rust_template": "rust_arm/04_threshold_search/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/04_threshold_search/local_tests.rs",
+      "axiom_entry": "axiom_arm/04_threshold_search/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "threshold_search_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/04_threshold_search.rs",
+      "reference_rust": "reference_solutions/04_threshold_search.rs",
+      "reference_axiom_expr": "reference_solutions/04_threshold_search.ax_expr",
+      "exported_fn": "classify_window",
+      "exported_signature_rust": "pub fn classify_window(readings: Vec<i64>, start: i64, end: i64, warn_threshold: i64, crit_threshold: i64) -> AlertLevel",
+      "exported_signature_axiom": "fn classify_window(readings: List<Int>, start: Int, end: Int, warn_threshold: Int, crit_threshold: Int) -> AlertLevel"
+    },
+    {
+      "id": "05_cross_module_pricing",
+      "category": "multifile_aliased_composition",
+      "is_multifile": true,
+      "spec_file": "specs/05_cross_module_pricing.md",
+      "rust_template": "rust_arm/05_cross_module_pricing/lib.rs",
+      "rust_support_files": [
+        "rust_arm/05_cross_module_pricing/retail.rs",
+        "rust_arm/05_cross_module_pricing/wholesale.rs"
+      ],
+      "rust_local_tests": "rust_arm/05_cross_module_pricing/local_tests.rs",
+      "axiom_entry": "axiom_arm/05_cross_module_pricing/main.ax",
+      "axiom_support_files": [
+        "axiom_arm/05_cross_module_pricing/retail.ax",
+        "axiom_arm/05_cross_module_pricing/wholesale.ax"
+      ],
+      "axiom_hole_id": "cross_module_pricing_impl",
+      "axiom_module_shims": [
+        {
+          "mod": "retail",
+          "exports": [
+            "pub use super::retail__Policy as Policy;",
+            "pub use super::retail__PriceErr as PriceErr;",
+            "pub use super::retail__apply_policy as apply_policy;"
+          ]
+        },
+        {
+          "mod": "wholesale",
+          "exports": [
+            "pub use super::wholesale__Policy as Policy;",
+            "pub use super::wholesale__PriceErr as PriceErr;",
+            "pub use super::wholesale__apply_policy as apply_policy;"
+          ]
+        }
+      ],
+      "hidden_acceptance_rs": "hidden_acceptance/05_cross_module_pricing.rs",
+      "reference_rust": "reference_solutions/05_cross_module_pricing.rs",
+      "reference_axiom_expr": "reference_solutions/05_cross_module_pricing.ax_expr",
+      "exported_fn": "select_best_quote",
+      "exported_signature_rust": "pub fn select_best_quote(rp: retail::Policy, wp: wholesale::Policy, subtotal: Decimal, qty: i64) -> BestQuote",
+      "exported_signature_axiom": "fn select_best_quote(rp: Retail.Policy, wp: Wholesale.Policy, subtotal: Decimal, qty: Int) -> BestQuote"
+    },
+    {
+      "id": "06_nested_lookup_update",
+      "category": "nested_option_result",
+      "is_multifile": false,
+      "spec_file": "specs/06_nested_lookup_update.md",
+      "rust_template": "rust_arm/06_nested_lookup_update/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/06_nested_lookup_update/local_tests.rs",
+      "axiom_entry": "axiom_arm/06_nested_lookup_update/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "nested_lookup_update_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/06_nested_lookup_update.rs",
+      "reference_rust": "reference_solutions/06_nested_lookup_update.rs",
+      "reference_axiom_expr": "reference_solutions/06_nested_lookup_update.ax_expr",
+      "exported_fn": "resolve_and_credit",
+      "exported_signature_rust": "pub fn resolve_and_credit(slot: Option<Option<i64>>, wallet: Option<Wallet>, unit_price: Decimal) -> Result<Option<Wallet>, LookupErr>",
+      "exported_signature_axiom": "fn resolve_and_credit(slot: Option<Option<Int>>, wallet: Option<Wallet>, unit_price: Decimal) -> Result<Option<Wallet>, LookupErr>"
+    },
+    {
+      "id": "07_portfolio_conservation",
+      "category": "list_record_ghost_conservation",
+      "is_multifile": false,
+      "spec_file": "specs/07_portfolio_conservation.md",
+      "rust_template": "rust_arm/07_portfolio_conservation/lib.rs",
+      "rust_support_files": [],
+      "rust_local_tests": "rust_arm/07_portfolio_conservation/local_tests.rs",
+      "axiom_entry": "axiom_arm/07_portfolio_conservation/main.ax",
+      "axiom_support_files": [],
+      "axiom_hole_id": "portfolio_conservation_impl",
+      "axiom_module_shims": [],
+      "hidden_acceptance_rs": "hidden_acceptance/07_portfolio_conservation.rs",
+      "reference_rust": "reference_solutions/07_portfolio_conservation.rs",
+      "reference_axiom_expr": "reference_solutions/07_portfolio_conservation.ax_expr",
+      "exported_fn": "split_lot",
+      "exported_signature_rust": "pub fn split_lot(lot: Holding, split_qty: i64) -> Vec<Holding>",
+      "exported_signature_axiom": "fn split_lot(lot: Holding, split_qty: Int) -> List<Holding>"
+    },
+    {
+      "id": "08_cross_module_escrow",
+      "category": "multifile_record_update_escrow",
+      "is_multifile": true,
+      "spec_file": "specs/08_cross_module_escrow.md",
+      "rust_template": "rust_arm/08_cross_module_escrow/lib.rs",
+      "rust_support_files": [
+        "rust_arm/08_cross_module_escrow/buyer_book.rs",
+        "rust_arm/08_cross_module_escrow/seller_book.rs"
+      ],
+      "rust_local_tests": "rust_arm/08_cross_module_escrow/local_tests.rs",
+      "axiom_entry": "axiom_arm/08_cross_module_escrow/main.ax",
+      "axiom_support_files": [
+        "axiom_arm/08_cross_module_escrow/buyer_book.ax",
+        "axiom_arm/08_cross_module_escrow/seller_book.ax"
+      ],
+      "axiom_hole_id": "cross_module_escrow_impl",
+      "axiom_module_shims": [
+        {
+          "mod": "buyer_book",
+          "exports": [
+            "pub use super::buyer_book__Account as Account;",
+            "pub use super::buyer_book__Error as Error;"
+          ]
+        },
+        {
+          "mod": "seller_book",
+          "exports": [
+            "pub use super::seller_book__Account as Account;",
+            "pub use super::seller_book__Error as Error;"
+          ]
+        }
+      ],
+      "hidden_acceptance_rs": "hidden_acceptance/08_cross_module_escrow.rs",
+      "reference_rust": "reference_solutions/08_cross_module_escrow.rs",
+      "reference_axiom_expr": "reference_solutions/08_cross_module_escrow.ax_expr",
+      "exported_fn": "settle_escrow",
+      "exported_signature_rust": "pub fn settle_escrow(b: buyer_book::Account, s: seller_book::Account, amount: Decimal, fee: Decimal) -> Result<Settlement, EscrowErr>",
+      "exported_signature_axiom": "fn settle_escrow(b: Buyer.Account, s: Seller.Account, amount: Decimal, fee: Decimal) -> Result<Settlement, EscrowErr>"
+    }
+  ]
+}

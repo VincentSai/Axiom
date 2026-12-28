@@ -1,0 +1,23 @@
+// Seller escrow book module
+
+type Account = {
+    id: Int,
+    settled: Decimal,
+    fee_paid: Decimal,
+    active: Bool,
+} invariant {
+    id > 0,
+    settled >= 0.0d,
+    settled <= 1000000000.0d,
+    fee_paid >= 0.0d,
+    fee_paid <= 1000000000.0d,
+}
+
+type Error =
+    | Inactive
+    | SettledCapExceeded
+    | FeeCapExceeded
+
+ghost fn total_funds(a: Account) -> Decimal {
+    a.settled + a.fee_paid
+}

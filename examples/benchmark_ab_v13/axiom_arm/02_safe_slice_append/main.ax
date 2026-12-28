@@ -1,0 +1,21 @@
+// Task 02: Safe Lookup and Append Pipeline
+
+type ListErr =
+    | EmptyInput
+    | IndexOutOfBounds
+    | CapacityExceeded
+
+fn safe_lookup_and_append(xs: List<Int>, idx: Int, max_len: Int) -> Result<List<Int>, ListErr>
+    requires {
+        max_len >= 0,
+        max_len <= 1000000,
+    }
+    ensures {
+        (len(xs) == 0) => (result == Err(ListErr.EmptyInput)),
+        (len(xs) > 0 && (idx < 0 || idx >= len(xs))) => (result == Err(ListErr.IndexOutOfBounds)),
+        (len(xs) > 0 && idx >= 0 && idx < len(xs) && (max_len < 1 || len(xs) > max_len - 1)) => (result == Err(ListErr.CapacityExceeded)),
+        (len(xs) > 0 && idx >= 0 && idx < len(xs) && max_len >= 1 && len(xs) <= max_len - 1) => (result == Ok(push(xs, xs[idx]))),
+    }
+{
+    ?safe_slice_append_impl
+}

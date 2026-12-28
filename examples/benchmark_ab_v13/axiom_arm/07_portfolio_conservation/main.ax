@@ -1,0 +1,70 @@
+// Task 07: Portfolio Lot Split with Ghost Conservation
+
+type Holding = {
+    asset_id: Int,
+    qty: Int,
+    unit_value: Decimal,
+} invariant {
+    asset_id > 0,
+    qty >= 0,
+    qty <= 1000000,
+    unit_value >= 0.0d,
+    unit_value <= 1000.0d,
+}
+
+ghost fn holding_value(h: Holding) -> Decimal {
+    h.unit_value * h.qty
+}
+
+fn concat_books(base: List<Holding>, incoming: List<Holding>) -> List<Holding>
+    requires {
+        len(base) <= 10000,
+        len(incoming) <= 10000,
+    }
+    ensures {
+        len(result) == len(base) + len(incoming),
+        forall i in 0..len(base) { result[i] == base[i] },
+        forall j in 0..len(incoming) { result[len(base) + j] == incoming[j] },
+    }
+{
+    concat(base, incoming)
+}
+
+fn append_lot(book: List<Holding>, lot: Holding) -> List<Holding>
+    requires {
+        len(book) <= 10000,
+    }
+    ensures {
+        len(result) == len(book) + 1,
+        result[len(book)] == lot,
+        forall i in 0..len(book) { result[i] == book[i] },
+    }
+{
+    push(book, lot)
+}
+
+fn split_lot(lot: Holding, split_qty: Int) -> List<Holding>
+    requires {
+        lot.qty > 0,
+        lot.unit_value > 0.0d,
+    }
+    ensures {
+        (split_qty <= 0 || split_qty >= lot.qty) => (
+            len(result) == 1 &&
+            result[0] == lot &&
+            holding_value(result[0]) == holding_value(lot)
+        ),
+        (split_qty > 0 && split_qty < lot.qty) => (
+            len(result) == 2 &&
+            result[0].asset_id == lot.asset_id &&
+            result[1].asset_id == lot.asset_id &&
+            result[0].qty == split_qty &&
+            result[1].qty == lot.qty - split_qty &&
+            result[0].unit_value == lot.unit_value &&
+            result[1].unit_value == lot.unit_value &&
+            holding_value(result[0]) + holding_value(result[1]) == holding_value(lot)
+        ),
+    }
+{
+    ?portfolio_conservation_impl
+}

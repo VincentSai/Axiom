@@ -1,0 +1,1 @@
+if start == end { AlertLevel.NoSamples } else if exists i in start..end { readings[i] >= crit_threshold } { AlertLevel.CriticalBreach } else if exists i in start..end { readings[i] >= warn_threshold } { AlertLevel.WarningDetected } else { AlertLevel.AllNormal }

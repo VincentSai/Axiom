@@ -1,0 +1,48 @@
+// Task 08: Cross-Module Escrow Settlement
+
+import "buyer_book.ax" as Buyer;
+import "seller_book.ax" as Seller;
+
+type EscrowErr =
+    | SameAccount
+    | InvalidAmount
+    | InvalidFee
+    | BuyerError(err: Buyer.Error)
+    | SellerError(err: Seller.Error)
+
+type Settlement = {
+    buyer: Buyer.Account,
+    seller: Seller.Account,
+    amount: Decimal,
+    fee: Decimal,
+}
+
+fn settle_escrow(b: Buyer.Account, s: Seller.Account, amount: Decimal, fee: Decimal) -> Result<Settlement, EscrowErr>
+    ensures {
+        (b.id == s.id) => (result == Err(EscrowErr.SameAccount)),
+        (b.id != s.id && (amount <= 0.0d || amount > 1000000000.0d)) => (result == Err(EscrowErr.InvalidAmount)),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && (fee < 0.0d || fee > 1000000.0d || fee > amount)) => (result == Err(EscrowErr.InvalidFee)),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && b.frozen) => (result == Err(EscrowErr.BuyerError(Buyer.Error.Frozen))),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && !b.frozen && !s.active) => (result == Err(EscrowErr.SellerError(Seller.Error.Inactive))),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && !b.frozen && s.active && b.reserved < amount) => (result == Err(EscrowErr.BuyerError(Buyer.Error.InsufficientReserved))),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && !b.frozen && s.active && b.reserved >= amount && amount - fee > 1000000000.0d - s.settled) => (result == Err(EscrowErr.SellerError(Seller.Error.SettledCapExceeded))),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && !b.frozen && s.active && b.reserved >= amount && amount - fee <= 1000000000.0d - s.settled && fee > 1000000000.0d - s.fee_paid) => (result == Err(EscrowErr.SellerError(Seller.Error.FeeCapExceeded))),
+        (b.id != s.id && amount > 0.0d && amount <= 1000000000.0d && fee >= 0.0d && fee <= 1000000.0d && fee <= amount && !b.frozen && s.active && b.reserved >= amount && amount - fee <= 1000000000.0d - s.settled && fee <= 1000000000.0d - s.fee_paid) => (result is Ok && match result {
+            Err(_) => false,
+            Ok(st) =>
+                st.amount == amount &&
+                st.fee == fee &&
+                st.buyer.id == b.id &&
+                st.buyer.available == b.available &&
+                st.buyer.reserved == b.reserved - amount &&
+                st.buyer.frozen == b.frozen &&
+                st.seller.id == s.id &&
+                st.seller.settled == s.settled + (amount - fee) &&
+                st.seller.fee_paid == s.fee_paid + fee &&
+                st.seller.active == s.active &&
+                Buyer.total_funds(st.buyer) + Seller.total_funds(st.seller) == Buyer.total_funds(b) + Seller.total_funds(s),
+        }),
+    }
+{
+    ?cross_module_escrow_impl
+}

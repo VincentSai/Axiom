@@ -1,0 +1,50 @@
+// Wholesale pricing policy module
+
+type Policy = {
+    contract_id: Int,
+    volume_bps: Int,
+    rebate_flat: Decimal,
+    min_qty: Int,
+} invariant {
+    contract_id > 0,
+    volume_bps >= 0,
+    volume_bps <= 4000,
+    rebate_flat >= 0.0d,
+    rebate_flat <= 5000.0d,
+    min_qty >= 1,
+}
+
+type PriceErr =
+    | BelowMinQty
+    | InvalidSubtotal
+    | DiscountConflict
+
+ghost fn cap_bps() -> Int {
+    4000
+}
+
+fn apply_policy(p: Policy, subtotal: Decimal, qty: Int) -> Decimal
+    requires {
+        subtotal > 0.0d,
+        subtotal <= 1000000000.0d,
+        qty >= 1,
+    }
+    ensures {
+        result >= 0.0d,
+        result <= subtotal,
+        (qty < p.min_qty) => (result == subtotal),
+        (qty >= p.min_qty && (subtotal * p.volume_bps) / 10000 + p.rebate_flat >= subtotal) => (result == 0.0d),
+        (qty >= p.min_qty && (subtotal * p.volume_bps) / 10000 + p.rebate_flat < subtotal) => (result == subtotal - (subtotal * p.volume_bps) / 10000 - p.rebate_flat),
+    }
+{
+    if qty < p.min_qty {
+        subtotal
+    } else {
+        let pct = (subtotal * p.volume_bps) / 10000;
+        if pct + p.rebate_flat >= subtotal {
+            0.0d
+        } else {
+            subtotal - pct - p.rebate_flat
+        }
+    }
+}

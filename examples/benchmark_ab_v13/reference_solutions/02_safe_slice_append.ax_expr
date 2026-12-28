@@ -1,0 +1,1 @@
+if len(xs) == 0 { Err(ListErr.EmptyInput) } else if idx < 0 || idx >= len(xs) { Err(ListErr.IndexOutOfBounds) } else if max_len < 1 || len(xs) > max_len - 1 { Err(ListErr.CapacityExceeded) } else { Ok(push(xs, xs[idx])) }

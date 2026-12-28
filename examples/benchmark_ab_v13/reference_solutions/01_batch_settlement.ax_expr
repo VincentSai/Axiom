@@ -1,0 +1,1 @@
+if len(accounts) == 0 { SettlementDecision.EmptyBatch } else if exists i in 0..len(accounts) { accounts[i].pending_debit > accounts[i].balance } { SettlementDecision.InsufficientBalance } else if exists i in 0..len(accounts) { accounts[i].balance - accounts[i].pending_debit < min_reserve } { SettlementDecision.ReserveBreached } else { SettlementDecision.Approved }

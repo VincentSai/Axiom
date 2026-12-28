@@ -1,0 +1,1 @@
+if split_qty <= 0 || split_qty >= lot.qty { [lot] } else { [Holding { asset_id: lot.asset_id, qty: split_qty, unit_value: lot.unit_value }, Holding { asset_id: lot.asset_id, qty: lot.qty - split_qty, unit_value: lot.unit_value }] }

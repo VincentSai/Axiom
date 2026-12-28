@@ -1,0 +1,28 @@
+// Task 05: Cross-Module Pricing Policy Composition
+
+import "retail.ax" as Retail;
+import "wholesale.ax" as Wholesale;
+
+type BestQuote =
+    | RetailSelected(price: Decimal)
+    | WholesaleSelected(price: Decimal)
+    | TieRetail(price: Decimal)
+    | Rejected(reason: Wholesale.PriceErr)
+
+fn select_best_quote(rp: Retail.Policy, wp: Wholesale.Policy, subtotal: Decimal, qty: Int) -> BestQuote
+    requires {
+        subtotal >= -1000000000.0d,
+        subtotal <= 1000000000.0d,
+        qty >= -100000,
+        qty <= 100000,
+    }
+    ensures {
+        (subtotal <= 0.0d) => (result == BestQuote.Rejected(Wholesale.PriceErr.InvalidSubtotal)),
+        (subtotal > 0.0d && qty < wp.min_qty) => (result == BestQuote.RetailSelected(Retail.apply_policy(rp, subtotal))),
+        (subtotal > 0.0d && qty >= wp.min_qty && Retail.apply_policy(rp, subtotal) == Wholesale.apply_policy(wp, subtotal, qty)) => (result == BestQuote.TieRetail(Retail.apply_policy(rp, subtotal))),
+        (subtotal > 0.0d && qty >= wp.min_qty && Retail.apply_policy(rp, subtotal) < Wholesale.apply_policy(wp, subtotal, qty)) => (result == BestQuote.RetailSelected(Retail.apply_policy(rp, subtotal))),
+        (subtotal > 0.0d && qty >= wp.min_qty && Retail.apply_policy(rp, subtotal) > Wholesale.apply_policy(wp, subtotal, qty)) => (result == BestQuote.WholesaleSelected(Wholesale.apply_policy(wp, subtotal, qty))),
+    }
+{
+    ?cross_module_pricing_impl
+}

@@ -1,0 +1,25 @@
+// Task 04: Threshold Detection Over Bounded Window
+
+type AlertLevel =
+    | NoSamples
+    | AllNormal
+    | WarningDetected
+    | CriticalBreach
+
+fn classify_window(readings: List<Int>, start: Int, end: Int, warn_threshold: Int, crit_threshold: Int) -> AlertLevel
+    requires {
+        start >= 0,
+        start <= end,
+        end <= len(readings),
+        len(readings) <= 100000,
+        warn_threshold <= crit_threshold,
+    }
+    ensures {
+        (start == end) => (result == AlertLevel.NoSamples),
+        (start < end && (exists i in start..end { readings[i] >= crit_threshold })) => (result == AlertLevel.CriticalBreach),
+        (start < end && (forall i in start..end { readings[i] < crit_threshold }) && (exists i in start..end { readings[i] >= warn_threshold })) => (result == AlertLevel.WarningDetected),
+        (start < end && (forall i in start..end { readings[i] < warn_threshold })) => (result == AlertLevel.AllNormal),
+    }
+{
+    ?threshold_search_impl
+}

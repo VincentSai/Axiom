@@ -1,0 +1,48 @@
+// Retail pricing policy module
+
+type Policy = {
+    tier_id: Int,
+    member_bps: Int,
+    promo_flat: Decimal,
+    min_subtotal: Decimal,
+} invariant {
+    tier_id > 0,
+    member_bps >= 0,
+    member_bps <= 3000,
+    promo_flat >= 0.0d,
+    promo_flat <= 1000.0d,
+    min_subtotal >= 0.0d,
+    min_subtotal <= 100000.0d,
+}
+
+type PriceErr =
+    | InvalidSubtotal
+    | PromoBelowMinimum
+    | CapExceeded
+
+ghost fn cap_bps() -> Int {
+    3000
+}
+
+fn apply_policy(p: Policy, subtotal: Decimal) -> Decimal
+    requires {
+        subtotal > 0.0d,
+        subtotal <= 1000000000.0d,
+    }
+    ensures {
+        result >= 0.0d,
+        result <= subtotal,
+        (subtotal >= p.min_subtotal && (subtotal * p.member_bps) / 10000 + p.promo_flat >= subtotal) => (result == 0.0d),
+        (subtotal >= p.min_subtotal && (subtotal * p.member_bps) / 10000 + p.promo_flat < subtotal) => (result == subtotal - (subtotal * p.member_bps) / 10000 - p.promo_flat),
+        (subtotal < p.min_subtotal && (subtotal * p.member_bps) / 10000 >= subtotal) => (result == 0.0d),
+        (subtotal < p.min_subtotal && (subtotal * p.member_bps) / 10000 < subtotal) => (result == subtotal - (subtotal * p.member_bps) / 10000),
+    }
+{
+    let pct = (subtotal * p.member_bps) / 10000;
+    let flat = if subtotal >= p.min_subtotal { p.promo_flat } else { 0.0d };
+    if pct + flat >= subtotal {
+        0.0d
+    } else {
+        subtotal - pct - flat
+    }
+}

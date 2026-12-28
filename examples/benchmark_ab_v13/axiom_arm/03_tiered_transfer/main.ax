@@ -1,0 +1,67 @@
+// Task 03: Tiered Debit Transfer with Record Invariants
+
+type TransferErr =
+    | FrozenAccount
+    | NonPositiveAmount
+    | DailyLimitExceeded
+    | BalanceCapExceeded
+    | InsufficientFunds
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+    daily_used: Decimal,
+    daily_limit: Decimal,
+    frozen: Bool,
+    is_vip: Bool,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+    daily_used >= 0.0d,
+    daily_used <= 1000000000.0d,
+    daily_limit >= 0.0d,
+    daily_limit <= 1000000000.0d,
+}
+
+fn compute_fee(is_vip: Bool, amount: Decimal) -> Decimal
+    ensures {
+        is_vip => (result == 0.0d),
+        (!is_vip && amount >= 10000.0d) => (result == 25.0d),
+        (!is_vip && amount >= 1000.0d && amount < 10000.0d) => (result == 10.0d),
+        (!is_vip && amount < 1000.0d) => (result == 2.0d),
+    }
+{
+    if is_vip {
+        0.0d
+    } else if amount >= 10000.0d {
+        25.0d
+    } else if amount >= 1000.0d {
+        10.0d
+    } else {
+        2.0d
+    }
+}
+
+fn apply_tiered_debit(acc: Account, amount: Decimal) -> Result<Account, TransferErr>
+    ensures {
+        acc.frozen => (result == Err(TransferErr.FrozenAccount)),
+        (!acc.frozen && amount <= 0.0d) => (result == Err(TransferErr.NonPositiveAmount)),
+        (!acc.frozen && amount > 0.0d && amount > 1000000000.0d) => (result == Err(TransferErr.DailyLimitExceeded)),
+        (!acc.frozen && amount > 0.0d && amount <= 1000000000.0d && (acc.daily_used > acc.daily_limit || amount > acc.daily_limit - acc.daily_used)) => (result == Err(TransferErr.DailyLimitExceeded)),
+        (!acc.frozen && amount > 0.0d && amount <= 1000000000.0d && acc.daily_used <= acc.daily_limit && amount <= acc.daily_limit - acc.daily_used && amount > 1000000000.0d - acc.daily_used) => (result == Err(TransferErr.BalanceCapExceeded)),
+        (!acc.frozen && amount > 0.0d && amount <= 1000000000.0d && acc.daily_used <= acc.daily_limit && amount <= acc.daily_limit - acc.daily_used && amount <= 1000000000.0d - acc.daily_used && amount + compute_fee(acc.is_vip, amount) > acc.balance) => (result == Err(TransferErr.InsufficientFunds)),
+        (!acc.frozen && amount > 0.0d && amount <= 1000000000.0d && acc.daily_used <= acc.daily_limit && amount <= acc.daily_limit - acc.daily_used && amount <= 1000000000.0d - acc.daily_used && amount + compute_fee(acc.is_vip, amount) <= acc.balance) => (result is Ok && match result {
+            Err(_) => false,
+            Ok(next) =>
+                next.id == acc.id &&
+                next.balance == acc.balance - (amount + compute_fee(acc.is_vip, amount)) &&
+                next.daily_used == acc.daily_used + amount &&
+                next.daily_limit == acc.daily_limit &&
+                next.frozen == acc.frozen &&
+                next.is_vip == acc.is_vip,
+        }),
+    }
+{
+    ?tiered_transfer_impl
+}

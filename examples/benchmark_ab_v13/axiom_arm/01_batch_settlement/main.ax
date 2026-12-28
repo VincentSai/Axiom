@@ -1,0 +1,35 @@
+// Task 01: Batch Settlement Solvency Check
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+    pending_debit: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+    pending_debit >= 0.0d,
+    pending_debit <= 1000000000.0d,
+}
+
+type SettlementDecision =
+    | EmptyBatch
+    | InsufficientBalance
+    | ReserveBreached
+    | Approved
+
+fn check_batch_settlement(accounts: List<Account>, min_reserve: Decimal) -> SettlementDecision
+    requires {
+        min_reserve >= 0.0d,
+        min_reserve <= 1000000000.0d,
+        len(accounts) <= 10000,
+    }
+    ensures {
+        (len(accounts) == 0) => (result == SettlementDecision.EmptyBatch),
+        (len(accounts) > 0 && (exists i in 0..len(accounts) { accounts[i].pending_debit > accounts[i].balance })) => (result == SettlementDecision.InsufficientBalance),
+        (len(accounts) > 0 && (forall i in 0..len(accounts) { accounts[i].pending_debit <= accounts[i].balance }) && (exists i in 0..len(accounts) { accounts[i].balance - accounts[i].pending_debit < min_reserve })) => (result == SettlementDecision.ReserveBreached),
+        (len(accounts) > 0 && (forall i in 0..len(accounts) { accounts[i].pending_debit <= accounts[i].balance && accounts[i].balance - accounts[i].pending_debit >= min_reserve })) => (result == SettlementDecision.Approved),
+    }
+{
+    ?batch_settlement_impl
+}
