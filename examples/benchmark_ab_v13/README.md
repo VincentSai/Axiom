@@ -75,3 +75,14 @@ For custom OpenAI-compatible servers, pass `--provider openai-compat --base-url 
 - `--price-in-per-1m` / `--price-out-per-1m`: optional USD per 1M token prices for clearly labeled estimated cost (`N/A` if unset).
 - `--task <id>`: repeatable filter to evaluate specific task ID(s).
 - `--out-json <path>` / `--out-md <path>`: emit structured JSON records (including per-step token/latency/feedback logs) and a side-by-side Markdown report highlighting local pass rate, hidden business acceptance rate, and **false positives** (`local_pass == true && hidden_pass == false`).
+
+## Live Evaluation Results (`v1.3.0`)
+
+Full side-by-side analysis, case studies, and methodological limitations: [`REPORT.md`](REPORT.md).
+
+| Model | Provider | Arm | Local Pass | Hidden Acceptance | False Positives | Total Tokens (In / Out) | Total Latency | Raw Artifacts |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| `gemini-3.5-flash-lite` | `gemini` | Rust + tests | 8/8 (100.0%) | 8/8 (100.0%) | 0 (0.0%) | 18,077 (12,916 / 5,161) | 26,555.3 ms | [JSON](results_ab_gemini_3_5_flash_lite.json) / [MD](results_ab_gemini_3_5_flash_lite.md) |
+| `gemini-3.5-flash-lite` | `gemini` | Axiom + SMT | 8/8 (100.0%) | 8/8 (100.0%) | 0 (0.0%) | 19,440 (17,905 / 1,535) | 22,763.5 ms | [JSON](results_ab_gemini_3_5_flash_lite.json) / [MD](results_ab_gemini_3_5_flash_lite.md) |
+| `gpt-4o-mini` | `openai-compat` | Rust + tests | 7/8 (87.5%) | 3/8 (37.5%) | 4 (50.0%) | 20,180 (16,935 / 3,245) | 49,231.0 ms | [JSON](results_ab_gpt_4o_mini_chatanywhere.json) / [MD](results_ab_gpt_4o_mini_chatanywhere.md) |
+| `gpt-4o-mini` | `openai-compat` | Axiom + SMT | 7/8 (87.5%) | 7/8 (87.5%) | 0 (0.0%) | 28,631 (26,559 / 2,072) | 44,174.9 ms | [JSON](results_ab_gpt_4o_mini_chatanywhere.json) / [MD](results_ab_gpt_4o_mini_chatanywhere.md) |
