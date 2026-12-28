@@ -295,9 +295,16 @@ fn transpile_function(
         capabilities,
     };
 
-    let has_return_invariants = !module
-        .expand_record_invariants_for_var("result", &function.return_type)
-        .is_empty();
+    let mut all_return_invariants = Vec::new();
+    collect_runtime_type_invariants(
+        module,
+        &Expr::Ident("result".into()),
+        &function.return_type,
+        &mut HashSet::new(),
+        0,
+        &mut all_return_invariants,
+    );
+    let has_return_invariants = !all_return_invariants.is_empty();
     let enforces_contracts = function.has_contracts() || has_return_invariants;
 
     if enforces_contracts && function.contains_raw() {
@@ -336,25 +343,31 @@ fn transpile_function(
     //    (erase clauses that reference ghost functions)
     let mut has_entry_checks = false;
     for param in &function.params {
-        if let Type::Custom(ref rec_name) = param.ty {
-            for inv in module
-                .expand_record_invariants_for_var(&param.name, &param.ty)
-                .into_iter()
-                .filter(|inv| !expr_calls_ghost(inv, module))
-            {
-                let inv_str = transpile_expr(&inv, &ctx)?;
-                let msg = format_assert_message(&format!(
-                    "type invariant failed for `{rec_name}` on parameter `{}`: {inv_str}",
-                    param.name
-                ));
-                let bindings: Vec<String> = non_copy_params
-                    .iter()
-                    .filter(|p_name| expr_mentions_ident(&inv, p_name))
-                    .map(|p_name| format!("let {p_name} = {p_name}.clone();"))
-                    .collect();
-                body_code.push_str(&format_debug_assert(&inv_str, &msg, &bindings, false));
-                has_entry_checks = true;
-            }
+        let mut param_invs = Vec::new();
+        collect_runtime_type_invariants(
+            module,
+            &Expr::Ident(param.name.clone()),
+            &param.ty,
+            &mut HashSet::new(),
+            0,
+            &mut param_invs,
+        );
+        for (rec_name, inv) in param_invs
+            .into_iter()
+            .filter(|(_, inv)| !expr_calls_ghost(inv, module))
+        {
+            let inv_str = transpile_expr(&inv, &ctx)?;
+            let msg = format_assert_message(&format!(
+                "type invariant failed for `{rec_name}` on parameter `{}`: {inv_str}",
+                param.name
+            ));
+            let bindings: Vec<String> = non_copy_params
+                .iter()
+                .filter(|p_name| expr_mentions_ident(&inv, p_name))
+                .map(|p_name| format!("let {p_name} = {p_name}.clone();"))
+                .collect();
+            body_code.push_str(&format_debug_assert(&inv_str, &msg, &bindings, false));
+            has_entry_checks = true;
         }
     }
 
@@ -382,17 +395,10 @@ fn transpile_function(
         .iter()
         .filter(|ens| !expr_calls_ghost(ens, module))
         .collect();
-    let runtime_return_invariants: Vec<(&str, Expr)> =
-        if let Type::Custom(ref rec_name) = function.return_type {
-            module
-                .expand_record_invariants_for_var("result", &function.return_type)
-                .into_iter()
-                .filter(|inv| !expr_calls_ghost(inv, module))
-                .map(|inv| (rec_name.as_str(), inv))
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let runtime_return_invariants: Vec<(String, Expr)> = all_return_invariants
+        .into_iter()
+        .filter(|(_, inv)| !expr_calls_ghost(inv, module))
+        .collect();
 
     // Snapshot non-Copy parameters referenced by postconditions/return invariants before body runs.
     let pre_snapshot_params: Vec<&str> = non_copy_params
@@ -489,6 +495,83 @@ fn transpile_function(
         function.name,
         rust_type(&function.return_type)
     ))
+}
+
+fn collect_runtime_type_invariants(
+    module: &Module,
+    target_expr: &Expr,
+    ty: &Type,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+    out: &mut Vec<(String, Expr)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    if let Some(elem_ty) = ty.as_list_inner() {
+        let idx_name = format!("__axiom_inv_i_{depth}");
+        let elem_expr = Expr::Index {
+            target: Box::new(target_expr.clone()),
+            index: Box::new(Expr::Ident(idx_name.clone())),
+        };
+        let mut inner = Vec::new();
+        collect_runtime_type_invariants(
+            module,
+            &elem_expr,
+            &elem_ty,
+            visiting,
+            depth + 1,
+            &mut inner,
+        );
+        for (rec_name, inv_expr) in inner {
+            out.push((
+                rec_name,
+                Expr::Forall {
+                    var: idx_name.clone(),
+                    start: Box::new(Expr::Literal(Literal::Int(0))),
+                    end: Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident("len".into())),
+                        args: vec![target_expr.clone()],
+                    }),
+                    body: Box::new(inv_expr),
+                },
+            ));
+        }
+        return;
+    }
+    let Type::Custom(rec_name) = ty else {
+        return;
+    };
+    if !visiting.insert(rec_name.clone()) {
+        return;
+    }
+    let Some((fields, invariants)) = module.types.iter().find_map(|def| match def {
+        TypeDef::Record {
+            name,
+            fields,
+            invariants,
+        } if name == rec_name => Some((fields, invariants)),
+        _ => None,
+    }) else {
+        visiting.remove(rec_name);
+        return;
+    };
+    if !invariants.is_empty() {
+        let expanded = module.expand_record_invariants_for_expr(target_expr, ty);
+        for (r, e) in expanded {
+            if r == *rec_name {
+                out.push((r, e));
+            }
+        }
+    }
+    for field in fields {
+        let field_expr = Expr::FieldAccess {
+            target: Box::new(target_expr.clone()),
+            field: field.name.clone(),
+        };
+        collect_runtime_type_invariants(module, &field_expr, &field.ty, visiting, depth, out);
+    }
+    visiting.remove(rec_name);
 }
 
 fn format_debug_assert(cond_str: &str, msg: &str, bindings: &[String], cfg_gate: bool) -> String {
@@ -1019,16 +1102,30 @@ fn transpile_expr_with_prec(
                         ("push", [xs, v]) => {
                             let xs_str = transpile_expr(xs, ctx)?;
                             let v_str = transpile_expr(v, ctx)?;
-                            return Ok(format!(
-                                "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.push({v_str}); __axiom_list }}"
+                            return Ok(wrap_if_needed(
+                                format!(
+                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.push({v_str}); __axiom_list }}"
+                                ),
+                                PREC_TOP,
+                                min_prec,
                             ));
                         }
                         ("concat", [xs, ys]) => {
                             let xs_str = transpile_expr(xs, ctx)?;
                             let ys_str = transpile_expr(ys, ctx)?;
-                            return Ok(format!(
-                                "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.extend(({ys_str}).clone()); __axiom_list }}"
-                            ));
+                            let rendered = if matches!(ys, Expr::ListLit(elems) if elems.is_empty())
+                            {
+                                // Use `append(&mut Vec::new())` so `[]` avoids E0283 ambiguity
+                                // between `Extend<T>` and `Extend<&T>`.
+                                format!(
+                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.append(&mut Vec::new()); __axiom_list }}"
+                                )
+                            } else {
+                                format!(
+                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.extend(({ys_str}).clone()); __axiom_list }}"
+                                )
+                            };
+                            return Ok(wrap_if_needed(rendered, PREC_TOP, min_prec));
                         }
                         _ => {}
                     }
