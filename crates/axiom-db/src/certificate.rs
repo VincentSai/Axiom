@@ -1006,7 +1006,7 @@ fn inc_twice(x: Int) -> Int
 
         ProofCertificate {
             schema_version: String::new(),
-            axiom_version: "1.3.0".to_owned(),
+            axiom_version: "1.3.1".to_owned(),
             verification_profile: CURRENT_VERIFICATION_PROFILE.to_owned(),
             verification_profile_hash: current_verification_profile_hash().as_str().to_owned(),
             solver: CertSolverInfo {

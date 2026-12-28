@@ -404,7 +404,7 @@ fn lsp_formatting_preserves_comments_over_stdio_and_reports_v1_1_0() {
     let init_resp = lsp_recv(&mut stdout);
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "axiom-lsp");
-    assert_eq!(init_resp["result"]["serverInfo"]["version"], "1.3.0");
+    assert_eq!(init_resp["result"]["serverInfo"]["version"], "1.3.1");
 
     lsp_send(
         &mut stdin,

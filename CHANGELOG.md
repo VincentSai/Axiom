@@ -2,9 +2,28 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.0` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.1` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
+
+## [1.3.1] - 2026-12-29
+
+### Added
+- **Independent SMT-vs-Rust Differential Soundness Suites (17 tests)**: Added reusable differential harness (`crates/axiom-transpiler/tests/common/mod.rs`) and 4 suites covering bounded `List<T>` (`differential_list_seq_test.rs`), bounded quantifiers (`differential_quantifier_test.rs`), cross-module `import ... as ...` namespaces & `Type { ...base }` updates (`differential_namespace_test.rs`), and nested `Option<T>`/`Result<T, E>` (`differential_option_result_test.rs`).
+- **Fair Budget-Matched A/B Evaluation Suite (`examples/benchmark_ab_v13/`)**: Added 8 multi-constraint `v1.3` tasks with an independent hidden business acceptance suite, `validate_pack.py`, `run_ab.py`, `test_run_ab.py`, and live dual-model results in [`examples/benchmark_ab_v13/REPORT.md`](examples/benchmark_ab_v13/REPORT.md) (`gemini-3.5-flash-lite`: Rust 8/8 hidden vs. Axiom 8/8 hidden, 0 FP, −70.3% completion tokens; `gpt-4o-mini`: Rust 3/8 hidden with 4 false positives vs. Axiom 7/8 hidden with 0 false positives, +50.0 pp lift).
+- **GitHub Action Release-Tag Drift Gate**: Added `Verify action.yml default version matches release tag` in `.github/workflows/release.yml` and pinned-version / `latest` drift-warning tests in `.github/actions/axiom-verify/test_run_action.py`.
+
+### Changed
+- **Pinned Official GitHub Action Default CLI Version**: Changed `action.yml` `inputs.version.default` and `.github/actions/axiom-verify/run_action.py` `DEFAULT_VERSION` from floating `'latest'` to pinned `'v1.3.1'`; explicit `version: 'latest'` now emits a `::warning::` annotation and Job Summary drift warning.
+- Bumped workspace crate version and VS Code extension version to `1.3.1` (retaining `CURRENT_VERIFICATION_PROFILE` `axiom-smt-v15-option-result-list-and-bidirectional-let`).
+
+### Fixed
+- **11 Soundness, Transpiler, and SMT Fixes Caught by Differential Testing**:
+  - Emitted runtime `debug_assert!` element invariant checks for `List<Record>` and recursive payload invariant checks for `Option<Record>` / `Result<Record, E>` in `axiom-transpiler`.
+  - Parenthesized `push`/`concat` block expressions used as operands and fixed `concat(xs, [])` Rust `E0283` inference via `.append(&mut Vec::new())`.
+  - Emitted explicit `core::ops::Range::<i64>` for bounded quantifier ranges (preventing silent `i32` overflow) and `|_|` for unused/shadowed binders under `-D warnings`.
+  - Qualified user-defined enum `Ok`/`Err` patterns against Rust prelude shadowing and stopped falsely blocking declared `with [...]` effect operations as unknown external callees in `axiom-transpiler`.
+  - Guarded `smtlib2.rs` `FieldAccess` datatype shortcut when flattened scalar paths coexist with `List<Record>`, added guarded `Seq` indexing lemmas for `Option`/`Result`-wrapped `push`/`concat`, and reserved a 500ms internal Z3 `-t:` timeout margin before the OS deadline in `z3_solver.rs`.
 
 ## [1.3.0] - 2026-12-27
 

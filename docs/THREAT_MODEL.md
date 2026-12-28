@@ -101,6 +101,10 @@ Any bug in the components below can compromise soundness or integrity even when 
 - **Uncontracted Effect Shells**: Effectful shell functions without contracts (`requires`/`ensures`) that invoke contracted pure helpers are skipped by SMT unless contracts are attached directly to the shell; only the pure helpers (and any explicit contracts) sit inside the SMT proof boundary.
 - **Official GitHub Action Supply-Chain Controls (`action.yml`)**: Action inputs flow strictly through `env:` (no shell interpolation, no `shell=True`), release archives are verified against published `.sha256` digests, and archive extraction rejects path traversal and escaping symlinks.
 
+#### 2.11 `v1.3.1` Differential Soundness & Action Pinning Summary
+- **Independent SMT-vs-Rust Differential Soundness Suites**: Added 4 differential test suites (`crates/axiom-transpiler/tests/differential_*_test.rs`, 17 tests) and fixed 11 transpiler/SMT parity bugs: runtime `debug_assert!` element/payload invariants for `List<Record>`, `Option<Record>`, and `Result<Record, E>`; parenthesized `push`/`concat` block operands and `concat(xs, [])` inference; explicit `core::ops::Range::<i64>` quantifier bounds and `|_|` unused binders; qualified user-enum `Ok`/`Err` patterns; declared `with [...]` effect-op transpilation; guarded `FieldAccess` datatype shortcuts in `smtlib2.rs`; guarded `Seq` indexing lemmas for `Option`/`Result`-wrapped `push`/`concat`; and a 500ms internal Z3 `-t:` timeout margin before the OS deadline.
+- **Pinned GitHub Action Default CLI Version & Drift Gate**: Changed `action.yml` `inputs.version.default` and `.github/actions/axiom-verify/run_action.py` `DEFAULT_VERSION` from `'latest'` to pinned release tags (`'v1.3.1'`), enforced against release tags by `.github/workflows/release.yml`, with explicit `::warning::` and Job Summary drift warnings when users opt into `version: 'latest'`.
+
 ---
 
 ## 3. What IS Covered by Axiom Proofs
