@@ -717,6 +717,23 @@ fn as_builtin_list_op<'a>(
     }
 }
 
+fn as_builtin_mul_div_floor<'a>(
+    callee: &'a Expr,
+    args: &'a [Expr],
+    ctx: &SmtContext,
+) -> Option<(&'a Expr, &'a Expr, &'a Expr)> {
+    let Expr::Ident(name) = callee else {
+        return None;
+    };
+    if name != "mul_div_floor" || ctx.functions.contains_key(name) || is_bound_var(name, ctx) {
+        return None;
+    }
+    match args {
+        [a, b, c] => Some((a, b, c)),
+        _ => None,
+    }
+}
+
 fn axiom_type_to_smt_sort(ty: &Type) -> String {
     if let Some(elem_ty) = ty.as_list_inner() {
         return format!("(Seq {})", axiom_type_to_smt_sort(&elem_ty));
@@ -1797,9 +1814,18 @@ impl<'a> SmtContext<'a> {
         if let Some((enum_name, _)) = resolve_enum_unit_variant(expr, self) {
             return Some(Type::Custom(enum_name));
         }
-        if let Expr::Call { callee, .. } = expr {
+        if let Expr::Call { callee, args } = expr {
             if let Some((enum_name, _)) = is_enum_variant_callee(callee, self) {
                 return Some(Type::Custom(enum_name));
+            }
+            if let Some((a, b, c)) = as_builtin_mul_div_floor(callee, args, self) {
+                let a_ty = self.infer_type(a)?;
+                let b_ok = matches!(self.infer_type(b), None | Some(Type::Int));
+                let c_ok = matches!(self.infer_type(c), None | Some(Type::Int));
+                if matches!(a_ty, Type::Int | Type::Decimal) && b_ok && c_ok {
+                    return Some(a_ty);
+                }
+                return None;
             }
         }
         if let Expr::FieldAccess { target, field } = expr {
@@ -1872,10 +1898,13 @@ impl<'a> SmtContext<'a> {
                 op: UnaryOperator::Negate,
                 operand,
             } => self.is_decimal(operand),
-            Expr::Call { callee, .. } => {
+            Expr::Call { callee, args } => {
                 if let Expr::Ident(ref name) = **callee {
                     if let Some(target) = self.functions.get(name) {
                         return target.return_type == Type::Decimal;
+                    }
+                    if let Some((a, _, _)) = as_builtin_mul_div_floor(callee, args, self) {
+                        return self.is_decimal(a);
                     }
                 }
                 false
@@ -4682,6 +4711,16 @@ fn expr_to_smt_with_expected(
                     }
                 }
             }
+            if let Some((a, b, c)) = as_builtin_mul_div_floor(callee, args, ctx) {
+                let a_ty = ctx.infer_type(a);
+                let a_smt = match a_ty {
+                    Some(Type::Decimal) => expr_to_smt_with_decimal_hint(a, var_types, ctx)?,
+                    _ => expr_to_smt_with_expected(a, var_types, ctx, a_ty.as_ref())?,
+                };
+                let b_smt = expr_to_smt_with_expected(b, var_types, ctx, Some(&Type::Int))?;
+                let c_smt = expr_to_smt_with_expected(c, var_types, ctx, Some(&Type::Int))?;
+                return Ok(format!("(div (* {a_smt} {b_smt}) {c_smt})"));
+            }
             let callee_str = expr_to_smt(callee, var_types, ctx)?;
             let mut s = format!("({}", callee_str);
             for arg in args {
@@ -5289,6 +5328,13 @@ fn collect_ident_constraints_in_expr(
                         collect_ident_constraints_in_expr(name, ys, ys_exp.as_ref(), ctx, out);
                     }
                 }
+                return;
+            }
+            if let Some((a, b, c)) = as_builtin_mul_div_floor(callee, args, ctx) {
+                let a_exp = expected_ty.filter(|t| matches!(t, Type::Int | Type::Decimal));
+                collect_ident_constraints_in_expr(name, a, a_exp, ctx, out);
+                collect_ident_constraints_in_expr(name, b, Some(&Type::Int), ctx, out);
+                collect_ident_constraints_in_expr(name, c, Some(&Type::Int), ctx, out);
                 return;
             }
             if let Some((_, variant_def)) = is_enum_variant_callee(callee, ctx) {
@@ -7346,6 +7392,69 @@ fn collect_safety_obligations_recursive(
                         );
                     }
                 }
+                return Ok(());
+            }
+            if let Some((a, b, c)) = as_builtin_mul_div_floor(callee, args, ctx) {
+                collect_safety_obligations_recursive(
+                    a,
+                    var_types,
+                    subs,
+                    path_conditions,
+                    obligations,
+                    ctx,
+                    depth,
+                )?;
+                collect_safety_obligations_recursive(
+                    b,
+                    var_types,
+                    subs,
+                    path_conditions,
+                    obligations,
+                    ctx,
+                    depth,
+                )?;
+                collect_safety_obligations_recursive(
+                    c,
+                    var_types,
+                    subs,
+                    path_conditions,
+                    obligations,
+                    ctx,
+                    depth,
+                )?;
+                let a_expanded = inline_calls(&substitute_expr_with_subs(a, subs), ctx, depth)?;
+                let b_expanded = inline_calls(&substitute_expr_with_subs(b, subs), ctx, depth)?;
+                let c_expanded = inline_calls(&substitute_expr_with_subs(c, subs), ctx, depth)?;
+                let a_ty = ctx.infer_type(a);
+                let a_smt = match a_ty {
+                    Some(Type::Decimal) => {
+                        expr_to_smt_with_decimal_hint(&a_expanded, var_types, ctx)?
+                    }
+                    _ => expr_to_smt_with_expected(&a_expanded, var_types, ctx, a_ty.as_ref())?,
+                };
+                let b_smt =
+                    expr_to_smt_with_expected(&b_expanded, var_types, ctx, Some(&Type::Int))?;
+                let c_smt =
+                    expr_to_smt_with_expected(&c_expanded, var_types, ctx, Some(&Type::Int))?;
+                emit_safety_obligation(
+                    format!("(> {c_smt} 0)"),
+                    ObligationKind::DivByZero,
+                    "mul_div_floor divisor must be strictly positive",
+                    path_conditions,
+                    obligations,
+                );
+                let mut q_path = path_conditions.to_vec();
+                q_path.push(format!("(> {c_smt} 0)"));
+                let q_smt = format!("(div (* {a_smt} {b_smt}) {c_smt})");
+                emit_safety_obligation(
+                    format!(
+                        "(and (>= {q_smt} (- 9223372036854775808)) (<= {q_smt} 9223372036854775807))"
+                    ),
+                    ObligationKind::Overflow,
+                    "mul_div_floor result fits in signed 64-bit integer range",
+                    &q_path,
+                    obligations,
+                );
                 return Ok(());
             }
             collect_safety_obligations_recursive(

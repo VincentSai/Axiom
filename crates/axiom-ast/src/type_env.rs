@@ -335,6 +335,17 @@ impl<'a> TypeEnv<'a> {
                                     }
                                     return crate::unify_inferred_types(&t1, &t2);
                                 }
+                                "mul_div_floor" if args.len() == 3 => {
+                                    let a_ty = self.infer_type(&args[0])?;
+                                    let b_ok =
+                                        matches!(self.infer_type(&args[1]), None | Some(Type::Int));
+                                    let c_ok =
+                                        matches!(self.infer_type(&args[2]), None | Some(Type::Int));
+                                    if matches!(a_ty, Type::Int | Type::Decimal) && b_ok && c_ok {
+                                        return Some(a_ty);
+                                    }
+                                    return None;
+                                }
                                 _ => {}
                             }
                         }
@@ -1069,6 +1080,90 @@ mod tests {
                 args: vec![Expr::Ident("xs".into()), Expr::Ident("ys".into())],
             }),
             Some(Type::make_list(Type::Int))
+        );
+    }
+
+    #[test]
+    fn infers_mul_div_floor_types_and_shadowing() {
+        let module = Module::default();
+        let func = FunctionDecl {
+            name: "arith_builtin".into(),
+            params: vec![
+                FunctionParam {
+                    name: "i".into(),
+                    ty: Type::Int,
+                },
+                FunctionParam {
+                    name: "d".into(),
+                    ty: Type::Decimal,
+                },
+                FunctionParam {
+                    name: "f".into(),
+                    ty: Type::Float,
+                },
+            ],
+            return_type: Type::Int,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: Expr::Literal(Literal::Int(0)),
+            is_ghost: false,
+        };
+        let env = TypeEnv::new(&module, Some(&func));
+
+        let call = |args| Expr::Call {
+            callee: Box::new(Expr::Ident("mul_div_floor".into())),
+            args,
+        };
+        assert_eq!(
+            env.infer_type(&call(vec![
+                Expr::Ident("i".into()),
+                Expr::Literal(Literal::Int(251)),
+                Expr::Literal(Literal::Int(10000)),
+            ])),
+            Some(Type::Int)
+        );
+        assert_eq!(
+            env.infer_type(&call(vec![
+                Expr::Ident("d".into()),
+                Expr::Literal(Literal::Int(251)),
+                Expr::Literal(Literal::Int(10000)),
+            ])),
+            Some(Type::Decimal)
+        );
+        assert_eq!(
+            env.infer_type(&call(vec![
+                Expr::Ident("f".into()),
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Int(2)),
+            ])),
+            None
+        );
+        assert_eq!(
+            env.infer_type(&call(vec![
+                Expr::Ident("i".into()),
+                Expr::Ident("d".into()),
+                Expr::Literal(Literal::Int(2)),
+            ])),
+            None
+        );
+        assert_eq!(
+            env.infer_type(&call(vec![
+                Expr::Ident("i".into()),
+                Expr::Literal(Literal::Int(2)),
+            ])),
+            None
+        );
+
+        let mut shadowed_env = env.clone();
+        shadowed_env.insert("mul_div_floor".into(), Type::Int);
+        assert_eq!(
+            shadowed_env.infer_type(&call(vec![
+                Expr::Ident("i".into()),
+                Expr::Literal(Literal::Int(1)),
+                Expr::Literal(Literal::Int(2)),
+            ])),
+            None
         );
     }
 }

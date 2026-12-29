@@ -2050,10 +2050,10 @@ fn test_verification_profile_v11_invalidates_v10_receipts() {
 }
 
 #[test]
-fn test_verification_profile_v15_invalidates_v10_v11_v12_v13_and_v14_receipts() {
+fn test_verification_profile_v16_invalidates_v10_through_v15_receipts() {
     assert_eq!(
         axiom_db::CURRENT_VERIFICATION_PROFILE,
-        "axiom-smt-v15-option-result-list-and-bidirectional-let"
+        "axiom-smt-v16-holetask-v3-and-mul-div-floor"
     );
 
     let v10_profile_hash = axiom_db::compute_hash(
@@ -2074,27 +2074,35 @@ fn test_verification_profile_v15_invalidates_v10_v11_v12_v13_and_v14_receipts() 
     );
     let v14_profile_hash =
         axiom_db::compute_hash("vprof", &"axiom-smt-v14-bounded-list-seq-and-quantifiers");
-    let current_v15_profile = axiom_db::current_verification_profile_hash();
+    let v15_profile_hash = axiom_db::compute_hash(
+        "vprof",
+        &"axiom-smt-v15-option-result-list-and-bidirectional-let",
+    );
+    let current_v16_profile = axiom_db::current_verification_profile_hash();
 
     assert_ne!(
-        v10_profile_hash, current_v15_profile,
-        "v10 profile hash must not match current v15 profile hash"
+        v10_profile_hash, current_v16_profile,
+        "v10 profile hash must not match current v16 profile hash"
     );
     assert_ne!(
-        v11_profile_hash, current_v15_profile,
-        "v11 profile hash must not match current v15 profile hash"
+        v11_profile_hash, current_v16_profile,
+        "v11 profile hash must not match current v16 profile hash"
     );
     assert_ne!(
-        v12_profile_hash, current_v15_profile,
-        "v12 profile hash must not match current v15 profile hash"
+        v12_profile_hash, current_v16_profile,
+        "v12 profile hash must not match current v16 profile hash"
     );
     assert_ne!(
-        v13_profile_hash, current_v15_profile,
-        "v13 profile hash must not match current v15 profile hash"
+        v13_profile_hash, current_v16_profile,
+        "v13 profile hash must not match current v16 profile hash"
     );
     assert_ne!(
-        v14_profile_hash, current_v15_profile,
-        "v14 profile hash must not match current v15 profile hash"
+        v14_profile_hash, current_v16_profile,
+        "v14 profile hash must not match current v16 profile hash"
+    );
+    assert_ne!(
+        v15_profile_hash, current_v16_profile,
+        "v15 profile hash must not match current v16 profile hash"
     );
 
     let make_rcpt = |vprof| axiom_db::VerificationReceipt {
@@ -2112,12 +2120,13 @@ fn test_verification_profile_v15_invalidates_v10_v11_v12_v13_and_v14_receipts() 
         verified_at: 4000,
     };
 
-    assert!(!make_rcpt(v10_profile_hash).is_currently_valid_proved(&current_v15_profile));
-    assert!(!make_rcpt(v11_profile_hash).is_currently_valid_proved(&current_v15_profile));
-    assert!(!make_rcpt(v12_profile_hash).is_currently_valid_proved(&current_v15_profile));
-    assert!(!make_rcpt(v13_profile_hash).is_currently_valid_proved(&current_v15_profile));
-    assert!(!make_rcpt(v14_profile_hash).is_currently_valid_proved(&current_v15_profile));
-    assert!(make_rcpt(current_v15_profile.clone()).is_currently_valid_proved(&current_v15_profile));
+    assert!(!make_rcpt(v10_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(!make_rcpt(v11_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(!make_rcpt(v12_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(!make_rcpt(v13_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(!make_rcpt(v14_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(!make_rcpt(v15_profile_hash).is_currently_valid_proved(&current_v16_profile));
+    assert!(make_rcpt(current_v16_profile.clone()).is_currently_valid_proved(&current_v16_profile));
 }
 
 #[test]

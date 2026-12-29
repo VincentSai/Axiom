@@ -92,7 +92,10 @@ impl ModuleCapabilityMap {
                                     || (matches!(name.as_str(), "push" | "concat")
                                         && args.len() == 2))
                                     && !func.params.iter().any(|p| p.name == *name);
-                                if !is_builtin_ctor && !is_builtin_list_op {
+                                let is_builtin_arith_op = name == "mul_div_floor"
+                                    && args.len() == 3
+                                    && !func.params.iter().any(|p| p.name == *name);
+                                if !is_builtin_ctor && !is_builtin_list_op && !is_builtin_arith_op {
                                     has_unknown_callees = true;
                                 }
                             }
@@ -1269,5 +1272,66 @@ mod tests {
         let summary = cap_map.get("list_ops").unwrap();
         assert!(!summary.has_unknown_external_callees);
         assert!(summary.is_pure);
+    }
+
+    #[test]
+    fn mul_div_floor_is_pure_and_not_unknown_external() {
+        let module = Module {
+            types: vec![],
+            effects: vec![],
+            functions: vec![
+                FunctionDecl {
+                    name: "fee".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "a".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::Ident("mul_div_floor".into())),
+                        args: vec![
+                            Expr::Ident("a".into()),
+                            Expr::Literal(Literal::Int(251)),
+                            Expr::Literal(Literal::Int(10000)),
+                        ],
+                    },
+                    is_ghost: false,
+                },
+                FunctionDecl {
+                    name: "shadowed".into(),
+                    params: vec![crate::FunctionParam {
+                        name: "mul_div_floor".into(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::Int,
+                    effects: vec![],
+                    requires: vec![],
+                    ensures: vec![],
+                    body: Expr::Call {
+                        callee: Box::new(Expr::Ident("mul_div_floor".into())),
+                        args: vec![
+                            Expr::Literal(Literal::Int(1)),
+                            Expr::Literal(Literal::Int(2)),
+                            Expr::Literal(Literal::Int(3)),
+                        ],
+                    },
+                    is_ghost: false,
+                },
+            ],
+        };
+
+        let cap_map = ModuleCapabilityMap::from_module(&module);
+        let fee_summary = cap_map.get("fee").unwrap();
+        assert!(!fee_summary.has_unknown_external_callees);
+        assert!(fee_summary.is_pure);
+        assert!(
+            cap_map
+                .get("shadowed")
+                .unwrap()
+                .has_unknown_external_callees
+        );
     }
 }

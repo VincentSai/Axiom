@@ -899,6 +899,39 @@ fn collect_ident_constraints_in_expr(
                             );
                             return;
                         }
+                        ("mul_div_floor", [a, b, c]) => {
+                            let a_exp = expected_ty
+                                .filter(|t| matches!(t, Type::Int | Type::Decimal))
+                                .cloned();
+                            collect_ident_constraints_in_expr(
+                                name,
+                                a,
+                                a_exp.as_ref(),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            collect_ident_constraints_in_expr(
+                                name,
+                                b,
+                                Some(&Type::Int),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            collect_ident_constraints_in_expr(
+                                name,
+                                c,
+                                Some(&Type::Int),
+                                env,
+                                ctx,
+                                allow_ghost,
+                                out,
+                            );
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -1691,6 +1724,7 @@ fn infer_expr_type_with_expected(
                         }
                         "push" if arg_idx == 1 => expected_ty.and_then(Type::as_list_inner),
                         "concat" => expected_ty.filter(|t| t.as_list_inner().is_some()).cloned(),
+                        "mul_div_floor" if arg_idx == 1 || arg_idx == 2 => Some(Type::Int),
                         _ => None,
                     },
                     Expr::FieldAccess { target, field } => match target.as_ref() {
@@ -1856,6 +1890,33 @@ fn infer_expr_type_with_expected(
                                     )
                                 })?;
                             return Ok(unified);
+                        }
+                        "mul_div_floor" => {
+                            if arg_types.len() != 3 {
+                                return Err(format!(
+                                    "built-in `mul_div_floor` expects 3 arguments, got {}",
+                                    arg_types.len()
+                                ));
+                            }
+                            if !matches!(arg_types[0], Type::Int | Type::Decimal) {
+                                return Err(format!(
+                                    "argument #1 to `mul_div_floor` expects `Int` or `Decimal`, got `{:?}`",
+                                    arg_types[0]
+                                ));
+                            }
+                            if arg_types[1] != Type::Int {
+                                return Err(format!(
+                                    "argument #2 to `mul_div_floor` expects `Int`, got `{:?}`",
+                                    arg_types[1]
+                                ));
+                            }
+                            if arg_types[2] != Type::Int {
+                                return Err(format!(
+                                    "argument #3 to `mul_div_floor` expects `Int`, got `{:?}`",
+                                    arg_types[2]
+                                ));
+                            }
+                            return Ok(arg_types[0].clone());
                         }
                         _ => {}
                     }
@@ -4371,5 +4432,80 @@ mod tests {
         ))
         .expect_err("non-Bool body must fail");
         assert!(err.message.contains("body must evaluate to `Bool`"));
+    }
+
+    #[test]
+    fn typecheck_mul_div_floor_accepts_valid_and_rejects_invalid() {
+        let valid_src = r#"
+            fn fee_int(a: Int, b: Int, c: Int) -> Int {
+                mul_div_floor(a, b, c)
+            }
+            fn fee_dec(d: Decimal, b: Int, c: Int) -> Decimal {
+                mul_div_floor(d, b, c)
+            }
+            fn fee_dec_lit() -> Decimal {
+                mul_div_floor(100.0d, 251, 10000)
+            }
+        "#;
+        let valid_mod = axiom_parser::parse_module(valid_src).expect("valid module parses");
+        assert!(check_module_types(&valid_mod).is_ok());
+
+        let invalid_cases = [
+            (
+                "fn bad_arity_2(a: Int, b: Int) -> Int { mul_div_floor(a, b) }",
+                "expects 3 arguments",
+            ),
+            (
+                "fn bad_arity_4(a: Int, b: Int, c: Int) -> Int { mul_div_floor(a, b, c, 1) }",
+                "expects 3 arguments",
+            ),
+            (
+                "fn bad_float_arg1(a: Float) -> Float { mul_div_floor(a, 1, 2) }",
+                "argument #1 to `mul_div_floor` expects `Int` or `Decimal`",
+            ),
+            (
+                "fn bad_float_lit_arg1() -> Decimal { mul_div_floor(100.0, 251, 10000) }",
+                "argument #1 to `mul_div_floor` expects `Int` or `Decimal`",
+            ),
+            (
+                "fn bad_bool_arg1(a: Bool) -> Int { mul_div_floor(a, 1, 2) }",
+                "argument #1 to `mul_div_floor` expects `Int` or `Decimal`",
+            ),
+            (
+                "fn bad_str_arg1(a: String) -> Int { mul_div_floor(a, 1, 2) }",
+                "argument #1 to `mul_div_floor` expects `Int` or `Decimal`",
+            ),
+            (
+                "type Box = { v: Int } fn bad_rec_arg1(a: Box) -> Int { mul_div_floor(a, 1, 2) }",
+                "argument #1 to `mul_div_floor` expects `Int` or `Decimal`",
+            ),
+            (
+                "fn bad_dec_arg2(a: Int, b: Decimal) -> Int { mul_div_floor(a, b, 2) }",
+                "argument #2 to `mul_div_floor` expects `Int`",
+            ),
+            (
+                "fn bad_bool_arg3(a: Int, c: Bool) -> Int { mul_div_floor(a, 1, c) }",
+                "argument #3 to `mul_div_floor` expects `Int`",
+            ),
+        ];
+
+        for (src, expected_substr) in invalid_cases {
+            let module = axiom_parser::parse_module(src).expect("case parses");
+            let err =
+                check_module_types(&module).expect_err(&format!("expected type error for: {src}"));
+            assert!(
+                err.message.contains(expected_substr),
+                "case `{src}` produced unexpected message: {}",
+                err.message
+            );
+        }
+
+        // User function shadows built-in `mul_div_floor`
+        let shadow_src = r#"
+            fn mul_div_floor(x: Bool) -> Bool { x }
+            fn caller(v: Bool) -> Bool { mul_div_floor(v) }
+        "#;
+        let shadow_mod = axiom_parser::parse_module(shadow_src).expect("shadow module parses");
+        assert!(check_module_types(&shadow_mod).is_ok());
     }
 }

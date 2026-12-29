@@ -285,7 +285,9 @@ fn function_has_non_effect_unknown_callees(root: &FunctionDecl, module: &Module)
                         let is_builtin_list = !shadowed
                             && ((name == "len" && args.len() == 1)
                                 || (matches!(name.as_str(), "push" | "concat") && args.len() == 2));
-                        if !is_builtin_ctor && !is_builtin_list {
+                        let is_builtin_arith =
+                            !shadowed && name == "mul_div_floor" && args.len() == 3;
+                        if !is_builtin_ctor && !is_builtin_list && !is_builtin_arith {
                             unknown = true;
                         }
                     }
@@ -1433,6 +1435,15 @@ fn transpile_expr_with_prec(
                                     "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.extend(({ys_str}).clone()); __axiom_list }}"
                                 )
                             };
+                            return Ok(wrap_if_needed(rendered, PREC_TOP, min_prec));
+                        }
+                        ("mul_div_floor", [a, b, c]) => {
+                            let a_str = transpile_expr(a, ctx)?;
+                            let b_str = transpile_expr(b, ctx)?;
+                            let c_str = transpile_expr(c, ctx)?;
+                            let rendered = format!(
+                                "{{ let __ax_a = ({a_str}) as i128; let __ax_b = ({b_str}) as i128; let __ax_c = ({c_str}) as i128; debug_assert!(__ax_c > 0, \"mul_div_floor divisor must be positive\"); let __ax_q = (__ax_a * __ax_b).div_euclid(__ax_c); debug_assert!(__ax_q >= i64::MIN as i128 && __ax_q <= i64::MAX as i128, \"mul_div_floor result overflowed i64\"); __ax_q as i64 }}"
+                            );
                             return Ok(wrap_if_needed(rendered, PREC_TOP, min_prec));
                         }
                         _ => {}
