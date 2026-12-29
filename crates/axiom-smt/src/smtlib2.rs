@@ -970,6 +970,10 @@ fn emit_seq_indexing_lemma_with_guard(
                     return;
                 };
                 emit_assert(
+                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) 1))"),
+                    out,
+                );
+                emit_assert(
                     format!("(= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt})"),
                     out,
                 );
@@ -989,6 +993,10 @@ fn emit_seq_indexing_lemma_with_guard(
                 else {
                     return;
                 };
+                emit_assert(
+                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) (seq.len {ys_smt})))"),
+                    out,
+                );
                 emit_assert(
                     format!(
                         "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) (seq.nth {ys_smt} (- {k_var} (seq.len {xs_smt})))))))"

@@ -1078,6 +1078,13 @@ fn record_return_list_field_emits_seq_indexing_lemma_and_proves() {
     let structured = generate_structured_smtlib2_with_module(func, Some(&module))
         .expect("generate structured query for append_packet_item");
     assert!(
+        structured
+            .preamble
+            .contains("(= (seq.len result_items) (+ (seq.len pkt_items) 1))"),
+        "expected ground seq.len lemma for result_items in preamble, got:\n{}",
+        structured.preamble
+    );
+    assert!(
         structured.preamble.contains("(seq.nth result_items "),
         "expected Seq indexing lemma for result_items in preamble, got:\n{}",
         structured.preamble
@@ -1086,5 +1093,47 @@ fn record_return_list_field_emits_seq_indexing_lemma_and_proves() {
     assert!(
         res.is_proved(),
         "expected append_packet_item Proved, got {res:?}, obs={obs:?}"
+    );
+
+    let push_res_src = r#"
+        fn push_res_list(r: Result<List<Int>, Int>, v: Int) -> Result<List<Int>, Int>
+            requires {
+                match r {
+                    Ok(xs) => len(xs) < 1000000,
+                    Err(_) => true,
+                },
+            }
+            ensures {
+                match r {
+                    Ok(xs) => result is Ok && match result {
+                        Ok(ys) => len(ys) == len(xs) + 1 && ys[len(xs)] == v,
+                        Err(_) => false,
+                    },
+                    Err(e) => result == Result.Err(e),
+                },
+            }
+        {
+            match r {
+                Ok(xs) => Result.Ok(push(xs, v)),
+                Err(e) => Result.Err(e),
+            }
+        }
+    "#;
+    let push_res_mod = parse_module(push_res_src).expect("parse push_res_list module");
+    let push_res_fn = &push_res_mod.functions[0];
+    let push_res_structured =
+        generate_structured_smtlib2_with_module(push_res_fn, Some(&push_res_mod))
+            .expect("generate structured query for push_res_list");
+    assert!(
+        push_res_structured
+            .preamble
+            .contains("(= (seq.len (__ax_Res____ax_List__Int__end__sep__Int__end__Ok__f0 result)) (+ (seq.len (__ax_Res____ax_List__Int__end__sep__Int__end__Ok__f0 r)) 1))"),
+        "expected ground seq.len lemma for push_res_list in preamble, got:\n{}",
+        push_res_structured.preamble
+    );
+    let (pr_res, pr_obs) = verify_function_with_obligations(push_res_fn, &push_res_mod);
+    assert!(
+        pr_res.is_proved(),
+        "expected push_res_list Proved, got {pr_res:?}, obs={pr_obs:?}"
     );
 }
