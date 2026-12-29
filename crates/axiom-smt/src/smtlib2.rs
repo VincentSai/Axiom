@@ -849,6 +849,88 @@ fn emit_result_seq_indexing_lemma(
     emit_seq_indexing_lemma_with_guard(result_smt, body, return_ty, None, var_types, ctx, out);
 }
 
+fn emit_record_seq_indexing_lemmas(
+    prefix: &str,
+    body: &Expr,
+    return_ty: &Type,
+    guard: Option<&str>,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+    out: &mut String,
+) {
+    let Type::Custom(rec_name) = return_ty else {
+        return;
+    };
+    let Some(rec_fields) = ctx.records.get(rec_name) else {
+        return;
+    };
+
+    match body {
+        Expr::RecordInit { fields, .. } => {
+            for (f_name, f_expr) in fields {
+                let Some((_, f_ty)) = rec_fields.iter().find(|(n, _)| n == f_name) else {
+                    continue;
+                };
+                let field_sym = format!("{prefix}_{f_name}");
+                if f_ty.as_list_inner().is_some() || ctx.smt_enum_key_for_type(f_ty).is_some() {
+                    emit_seq_indexing_lemma_with_guard(
+                        &field_sym, f_expr, f_ty, guard, var_types, ctx, out,
+                    );
+                } else if matches!(f_ty, Type::Custom(n) if ctx.records.contains_key(n)) {
+                    emit_record_seq_indexing_lemmas(
+                        &field_sym, f_expr, f_ty, guard, var_types, ctx, out,
+                    );
+                }
+            }
+        }
+        Expr::RecordUpdate { updates, .. } => {
+            for (f_name, f_expr) in updates {
+                let Some((_, f_ty)) = rec_fields.iter().find(|(n, _)| n == f_name) else {
+                    continue;
+                };
+                let field_sym = format!("{prefix}_{f_name}");
+                if f_ty.as_list_inner().is_some() || ctx.smt_enum_key_for_type(f_ty).is_some() {
+                    emit_seq_indexing_lemma_with_guard(
+                        &field_sym, f_expr, f_ty, guard, var_types, ctx, out,
+                    );
+                } else if matches!(f_ty, Type::Custom(n) if ctx.records.contains_key(n)) {
+                    emit_record_seq_indexing_lemmas(
+                        &field_sym, f_expr, f_ty, guard, var_types, ctx, out,
+                    );
+                }
+            }
+        }
+        Expr::Match { target, arms } if ctx.infer_type(target) == Some(Type::Bool) => {
+            let Ok(target_smt) =
+                expr_to_smt_with_expected(target, var_types, ctx, Some(&Type::Bool))
+            else {
+                return;
+            };
+            for arm in arms {
+                let branch_test = match &arm.pattern {
+                    Pattern::Literal(Literal::Bool(true)) => target_smt.clone(),
+                    Pattern::Literal(Literal::Bool(false)) => format!("(not {target_smt})"),
+                    _ => continue,
+                };
+                let combined_guard = match guard {
+                    Some(g) => format!("(and {g} {branch_test})"),
+                    None => branch_test,
+                };
+                emit_record_seq_indexing_lemmas(
+                    prefix,
+                    &arm.body,
+                    return_ty,
+                    Some(&combined_guard),
+                    var_types,
+                    ctx,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn emit_seq_indexing_lemma_with_guard(
     result_smt: &str,
     body: &Expr,
@@ -2181,6 +2263,15 @@ pub fn generate_structured_smtlib2_with_module(
     } else {
         // Returned a record: bind individual fields if body is a RecordInit or let block
         bind_record_body_to_results(&inlined_body, &var_types, &mut preamble, &ctx)?;
+        emit_record_seq_indexing_lemmas(
+            "result",
+            &inlined_body,
+            &func.return_type,
+            None,
+            &var_types,
+            &ctx,
+            &mut preamble,
+        );
     }
 
     // 5. Collect structured obligations (Ensures, TypeInvariants, result bounds, arithmetic/call safety)

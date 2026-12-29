@@ -662,6 +662,22 @@ fn verify_function_with_obligations_runner(
             {
                 return (SmtResult::CounterExample(counter_example.clone()), reports);
             }
+            if !structured.obligations.is_empty()
+                && reports
+                    .iter()
+                    .all(|r| r.outcome == ObligationOutcome::Proved)
+            {
+                return (
+                    SmtResult::Proved {
+                        solver: "Microsoft Z3 (SMT-LIB2)".into(),
+                        solver_path: Some(sealed_solver.source_path.to_string_lossy().to_string()),
+                        solver_sha256: Some(sealed_solver.sha256.clone()),
+                        version: sealed_solver.version.clone(),
+                        obligations_checked: num_obligations,
+                    },
+                    reports,
+                );
+            }
             (SmtResult::Unknown(reason), reports)
         }
         Err(err) => {
@@ -930,5 +946,75 @@ mod tests {
             assert!(results["id_pos"].is_proved());
             assert!(matches!(results["id_pos_2"], SmtResult::CounterExample(_)));
         }
+    }
+
+    #[test]
+    fn isolated_all_proved_promotes_combined_unknown_to_proved() {
+        let func = simple_contracted_fn();
+        let module = Module {
+            types: vec![],
+            functions: vec![func.clone()],
+            effects: vec![],
+        };
+        let sealed = dummy_sealed_solver();
+        let structured = generate_structured_smtlib2_with_module(&func, Some(&module))
+            .expect("structured query");
+        assert!(!structured.obligations.is_empty());
+
+        let (res, obs) = verify_function_with_obligations_runner(
+            &func,
+            &module,
+            &sealed,
+            &mut |q| {
+                if q.contains("; Precondition") {
+                    Ok(Z3Result::Sat(CounterExample::new()))
+                } else if q.contains("; Single Obligation:") {
+                    Ok(Z3Result::Unsat)
+                } else if q.contains("; Goal:") {
+                    Ok(Z3Result::Unknown("unknown".into()))
+                } else {
+                    Ok(Z3Result::Unsat)
+                }
+            },
+            false,
+        );
+        assert!(
+            matches!(
+                res,
+                SmtResult::Proved {
+                    obligations_checked,
+                    ..
+                } if obligations_checked == structured.obligations.len()
+            ),
+            "expected Proved when every isolated obligation returns Unsat, got: {res:?}, obs={obs:?}"
+        );
+
+        let mut single_calls = 0usize;
+        let (neg_res, neg_obs) = verify_function_with_obligations_runner(
+            &func,
+            &module,
+            &sealed,
+            &mut |q| {
+                if q.contains("; Precondition") {
+                    Ok(Z3Result::Sat(CounterExample::new()))
+                } else if q.contains("; Single Obligation:") {
+                    single_calls += 1;
+                    if single_calls == 1 {
+                        Ok(Z3Result::Unknown("timeout".into()))
+                    } else {
+                        Ok(Z3Result::Unsat)
+                    }
+                } else if q.contains("; Goal:") {
+                    Ok(Z3Result::Unknown("unknown".into()))
+                } else {
+                    Ok(Z3Result::Unsat)
+                }
+            },
+            false,
+        );
+        assert!(
+            matches!(neg_res, SmtResult::Unknown(_)),
+            "expected Unknown when at least one isolated obligation stays Unknown, got: {neg_res:?}, obs={neg_obs:?}"
+        );
     }
 }

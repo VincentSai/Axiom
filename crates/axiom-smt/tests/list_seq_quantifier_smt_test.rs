@@ -2,8 +2,9 @@ use axiom_parser::parse_module;
 use axiom_smt::z3_solver::{run_z3_query, Z3Result};
 use axiom_smt::{
     check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_queries,
-    generate_smtlib2_with_module, verify_function_in_module, verify_function_with_obligations,
-    FalsificationStatus, ObligationKind, ObligationOutcome, SmtResult,
+    generate_smtlib2_with_module, generate_structured_smtlib2_with_module,
+    verify_function_in_module, verify_function_with_obligations, FalsificationStatus,
+    ObligationKind, ObligationOutcome, SmtResult,
 };
 
 fn require_z3() {
@@ -1042,5 +1043,48 @@ fn bounded_seq_precondition_witness_folds_symbolic_nested_indexing() {
     assert!(
         matches!(vac_res, SmtResult::VacuousContract { .. }),
         "expected VacuousContract for vacuous_nested_cell, got {vac_res:?}, obs={vac_obs:?}"
+    );
+}
+
+#[test]
+fn record_return_list_field_emits_seq_indexing_lemma_and_proves() {
+    require_z3();
+    let src = r#"
+        type Packet = {
+            tag: Int,
+            items: List<Int>,
+        } invariant {
+            tag >= 0,
+            len(items) < 1000000,
+        }
+
+        fn append_packet_item(pkt: Packet, v: Int) -> Packet
+            requires {
+                pkt.tag >= 0,
+                len(pkt.items) < 999999,
+            }
+            ensures {
+                result.tag == pkt.tag,
+                len(result.items) == len(pkt.items) + 1,
+                result.items[len(pkt.items)] == v,
+                result != pkt,
+            }
+        {
+            Packet { tag: pkt.tag, items: push(pkt.items, v) }
+        }
+    "#;
+    let module = parse_module(src).expect("parse append_packet_item module");
+    let func = &module.functions[0];
+    let structured = generate_structured_smtlib2_with_module(func, Some(&module))
+        .expect("generate structured query for append_packet_item");
+    assert!(
+        structured.preamble.contains("(seq.nth result_items "),
+        "expected Seq indexing lemma for result_items in preamble, got:\n{}",
+        structured.preamble
+    );
+    let (res, obs) = verify_function_with_obligations(func, &module);
+    assert!(
+        res.is_proved(),
+        "expected append_packet_item Proved, got {res:?}, obs={obs:?}"
     );
 }
