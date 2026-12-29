@@ -105,6 +105,11 @@ Any bug in the components below can compromise soundness or integrity even when 
 - **Independent SMT-vs-Rust Differential Soundness Suites**: Added 4 differential test suites (`crates/axiom-transpiler/tests/differential_*_test.rs`, 17 tests) and fixed 11 transpiler/SMT parity bugs: runtime `debug_assert!` element/payload invariants for `List<Record>`, `Option<Record>`, and `Result<Record, E>`; parenthesized `push`/`concat` block operands and `concat(xs, [])` inference; explicit `core::ops::Range::<i64>` quantifier bounds and `|_|` unused binders; qualified user-enum `Ok`/`Err` patterns; declared `with [...]` effect-op transpilation; guarded `FieldAccess` datatype shortcuts in `smtlib2.rs`; guarded `Seq` indexing lemmas for `Option`/`Result`-wrapped `push`/`concat`; and a 500ms internal Z3 `-t:` timeout margin before the OS deadline.
 - **Pinned GitHub Action Default CLI Version & Drift Gate**: Changed `action.yml` `inputs.version.default` and `.github/actions/axiom-verify/run_action.py` `DEFAULT_VERSION` from `'latest'` to pinned release tags (`'v1.3.1'`), enforced against release tags by `.github/workflows/release.yml`, with explicit `::warning::` and Job Summary drift warnings when users opt into `version: 'latest'`.
 
+#### 2.12 `v1.3.2` `HoleTask` v3, `mul_div_floor`, & Bounded-`Seq` Witness Hardening
+- **Verification Profile `v16`**: Bumped `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v16-holetask-v3-and-mul-div-floor` for overflow-safe `mul_div_floor(a, b, c)`.
+- **`HoleTask` v3 & Structured Diagnostics**: Added `doc_comment` extraction and reachable/type-compatible `available_helpers` pruning (without modifying `axiom-ast::FunctionDecl`), plus fail-closed structured JSON `error_kind` / `repair_hint` diagnostics on `pool submit --json`.
+- **Bounded-`Seq` Symbolic Witness Folding**: Extended `simplify_ground_seq_sexp` to fold symbolic `seq.nth` into nested `ite` terms and fold `(ite ...)` `seq.len` (with timeout fallback in precondition vacuity checks, accepting only `Z3Result::Sat(_)` so fail-closed guarantees stay intact).
+
 ---
 
 ## 3. What IS Covered by Axiom Proofs

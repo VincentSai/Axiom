@@ -2,9 +2,23 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.1` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.2` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
+
+## [1.3.2] - 2026-12-30
+
+### Added
+- **`HoleTask` v3 (`doc_comment` + Reachable-Helper Pruning)**: Added `doc_comment` extraction (`extract_function_doc_comments` / `extract_holes_with_sources`) across `axiom-hole-extractor`, `axiom-cli extract-holes`, and `AgentTaskPool` without changing `axiom-ast::FunctionDecl` (`NodeHash` invariant), plus reachability and type-compatibility pruning for `available_helpers` (cutting `t01_ns_settlement` distractors from 31 to 0 and shrinking `HoleTask` JSON from 14.6 KB to 2.7 KB).
+- **Overflow-Safe Built-In `mul_div_floor(a, b, c)`**: Added pure built-in floor multiply-divide across `axiom-ast`, `axiom-effects`, `axiom-diagnostics`, `axiom-smt` (`ObligationKind::DivByZero` for `c > 0`, exact `(div (* a b) c)`, guarded 64-bit `ObligationKind::Overflow`), `axiom-transpiler` (warning-free `i128::div_euclid` with `debug_assert!` guards), `axiom lsp` completions, and differential SMT-vs-Rust tests.
+- **Structured `pool submit --json` Diagnostics & Repair Hints**: Added optional `error_kind` and single-line `repair_hint` fields on `SubmitOutcomeDto` (`SubmitOutcomeDto::from_pool_error`, `diagnose_pool_error_hint`) covering ghost calls, Rust `::` paths, tuple/guard `match`, trailing `..base` spread, `if ... then`, `Decimal`/`Int`/`Float` mixing, undeclared effects, and `?hole` / `return` / `fn` traps. Candidate failures now emit structured JSON to stdout while still exiting non-zero.
+
+### Changed
+- Bumped workspace crate version, VS Code extension version, and pinned GitHub Action default CLI tag to `1.3.2`.
+- Bumped `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v16-holetask-v3-and-mul-div-floor` (invalidating `v15` and earlier receipts by design).
+
+### Fixed
+- **Symbolic `seq.nth` / `seq.len` Ground-Seq Witness Folding (Z3 4.13.3 Compatibility)**: Folded symbolic-index `seq.nth` into nested `ite` expressions and folded `(ite ...)` `seq.len` inside `generate_bounded_seq_precondition_witness_queries` (plus timeout-safe witness fallback in `check_precondition_vacuity_with_runner` / `check_precondition_vacuity_fail_closed`), fixing the `v1.3.1` Ubuntu CI/Release failure on `nested_cell::requires_sat` in `differential_list_seq_operations_match_z3_and_rust`.
 
 ## [1.3.1] - 2026-12-29
 
