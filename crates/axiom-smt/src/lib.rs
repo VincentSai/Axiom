@@ -29,10 +29,11 @@ pub use process_supervisor::{
 };
 pub use smtlib2::{
     generate_bounded_seq_precondition_witness_queries,
-    generate_bounded_seq_precondition_witness_smtlib2, generate_precondition_check_smtlib2,
-    generate_requires_well_formedness_smtlib2, generate_smtlib2, generate_smtlib2_and_obligations,
-    generate_smtlib2_with_module, generate_smtlib2_with_module_and_obligations,
-    generate_structured_smtlib2_with_module, GeneratedObligation, StructuredSmtQuery,
+    generate_bounded_seq_precondition_witness_smtlib2, generate_bounded_seq_refutation_queries,
+    generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
+    generate_smtlib2, generate_smtlib2_and_obligations, generate_smtlib2_with_module,
+    generate_smtlib2_with_module_and_obligations, generate_structured_smtlib2_with_module,
+    GeneratedObligation, StructuredSmtQuery,
 };
 pub use z3_solver::{
     compute_file_sha256, find_z3_executable, get_z3_version, resolve_solver_identity, run_z3_query,

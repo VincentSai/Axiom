@@ -5897,6 +5897,10 @@ fn tokenize_sexp(input: &str) -> Option<Vec<String>> {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
+        } else if b == b';' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
         } else if b == b'(' || b == b')' {
             tokens.push((b as char).to_string());
             i += 1;
@@ -5931,6 +5935,7 @@ fn tokenize_sexp(input: &str) -> Option<Vec<String>> {
                 && !bytes[i].is_ascii_whitespace()
                 && bytes[i] != b'('
                 && bytes[i] != b')'
+                && bytes[i] != b';'
             {
                 i += 1;
             }
@@ -5983,6 +5988,80 @@ fn sexp_ground_seq_elements(sexp: &SExp) -> Option<Vec<SExp>> {
     None
 }
 
+fn parse_sexp_script(input: &str) -> Option<Vec<SExp>> {
+    let tokens = tokenize_sexp(input)?;
+    let mut pos = 0usize;
+    let mut forms = Vec::new();
+    while pos < tokens.len() {
+        forms.push(parse_sexp_tokens(&tokens, &mut pos)?);
+    }
+    Some(forms)
+}
+
+fn eval_const_int(sexp: &SExp) -> Option<i128> {
+    match sexp {
+        SExp::Atom(s) => s.parse::<i128>().ok(),
+        SExp::List(items) => match (items.first().and_then(SExp::as_atom), items.len()) {
+            (Some("-"), 2) => eval_const_int(&items[1])?.checked_neg(),
+            (Some("+"), 3) => eval_const_int(&items[1])?.checked_add(eval_const_int(&items[2])?),
+            (Some("-"), 3) => eval_const_int(&items[1])?.checked_sub(eval_const_int(&items[2])?),
+            (Some("*"), 3) => eval_const_int(&items[1])?.checked_mul(eval_const_int(&items[2])?),
+            _ => None,
+        },
+    }
+}
+
+fn int_to_sexp(k: i128) -> SExp {
+    if k >= 0 {
+        SExp::Atom(k.to_string())
+    } else {
+        SExp::List(vec![
+            SExp::Atom("-".into()),
+            SExp::Atom(k.unsigned_abs().to_string()),
+        ])
+    }
+}
+
+fn extract_bounded_range(cond: &SExp, var: &str) -> Option<(SExp, SExp)> {
+    let SExp::List(items) = cond else {
+        return None;
+    };
+    if items.len() != 3 || items[0].as_atom() != Some("and") {
+        return None;
+    }
+    let SExp::List(lo_cmp) = &items[1] else {
+        return None;
+    };
+    let SExp::List(hi_cmp) = &items[2] else {
+        return None;
+    };
+    if lo_cmp.len() == 3
+        && lo_cmp[0].as_atom() == Some("<=")
+        && lo_cmp[2].as_atom() == Some(var)
+        && hi_cmp.len() == 3
+        && hi_cmp[0].as_atom() == Some("<")
+        && hi_cmp[1].as_atom() == Some(var)
+    {
+        return Some((lo_cmp[1].clone(), hi_cmp[2].clone()));
+    }
+    None
+}
+
+fn split_forall_guard(guard: &SExp, var: &str) -> Option<(SExp, SExp, Vec<SExp>)> {
+    if let Some((lo, hi)) = extract_bounded_range(guard, var) {
+        return Some((lo, hi, Vec::new()));
+    }
+    let SExp::List(items) = guard else {
+        return None;
+    };
+    if items.len() >= 3 && items[0].as_atom() == Some("and") {
+        if let Some((lo, hi)) = extract_bounded_range(&items[1], var) {
+            return Some((lo, hi, items[2..].to_vec()));
+        }
+    }
+    None
+}
+
 fn fold_seq_len(arg: SExp) -> SExp {
     if let Some(elems) = sexp_ground_seq_elements(&arg) {
         return SExp::Atom(elems.len().to_string());
@@ -6001,37 +6080,64 @@ fn fold_seq_len(arg: SExp) -> SExp {
     SExp::List(vec![SExp::Atom("seq.len".into()), arg])
 }
 
-fn fold_seq_nth(seq_arg: SExp, idx_arg: SExp) -> SExp {
+fn fold_seq_nth(seq_arg: SExp, idx_arg: SExp, exact_oob_nth: bool) -> SExp {
     if let Some(elems) = sexp_ground_seq_elements(&seq_arg) {
-        if let Some(idx_str) = idx_arg.as_atom() {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if let Some(elem) = elems.get(idx) {
-                    return elem.clone();
+        if exact_oob_nth {
+            if let Some(idx) = eval_const_int(&idx_arg) {
+                if idx >= 0 && (idx as usize) < elems.len() {
+                    return elems[idx as usize].clone();
+                }
+                return SExp::List(vec![SExp::Atom("seq.nth".into()), seq_arg, idx_arg]);
+            }
+            if !elems.is_empty() {
+                let mut acc =
+                    SExp::List(vec![SExp::Atom("seq.nth".into()), seq_arg, idx_arg.clone()]);
+                for (i, elem) in elems.iter().enumerate().rev() {
+                    acc = SExp::List(vec![
+                        SExp::Atom("ite".into()),
+                        SExp::List(vec![
+                            SExp::Atom("=".into()),
+                            idx_arg.clone(),
+                            SExp::Atom(i.to_string()),
+                        ]),
+                        elem.clone(),
+                        acc,
+                    ]);
+                }
+                return acc;
+            }
+            return SExp::List(vec![SExp::Atom("seq.nth".into()), seq_arg, idx_arg]);
+        } else {
+            if let Some(idx_str) = idx_arg.as_atom() {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    if let Some(elem) = elems.get(idx) {
+                        return elem.clone();
+                    }
                 }
             }
-        }
-        if !elems.is_empty() {
-            let mut acc = elems[elems.len() - 1].clone();
-            for (i, elem) in elems[..elems.len() - 1].iter().enumerate().rev() {
-                acc = SExp::List(vec![
-                    SExp::Atom("ite".into()),
-                    SExp::List(vec![
-                        SExp::Atom("=".into()),
-                        idx_arg.clone(),
-                        SExp::Atom(i.to_string()),
-                    ]),
-                    elem.clone(),
-                    acc,
-                ]);
+            if !elems.is_empty() {
+                let mut acc = elems[elems.len() - 1].clone();
+                for (i, elem) in elems[..elems.len() - 1].iter().enumerate().rev() {
+                    acc = SExp::List(vec![
+                        SExp::Atom("ite".into()),
+                        SExp::List(vec![
+                            SExp::Atom("=".into()),
+                            idx_arg.clone(),
+                            SExp::Atom(i.to_string()),
+                        ]),
+                        elem.clone(),
+                        acc,
+                    ]);
+                }
+                return acc;
             }
-            return acc;
         }
     }
     if let SExp::List(items) = &seq_arg {
         if items.len() == 4 && items[0].as_atom() == Some("ite") {
             let cond = items[1].clone();
-            let then_nth = fold_seq_nth(items[2].clone(), idx_arg.clone());
-            let else_nth = fold_seq_nth(items[3].clone(), idx_arg);
+            let then_nth = fold_seq_nth(items[2].clone(), idx_arg.clone(), exact_oob_nth);
+            let else_nth = fold_seq_nth(items[3].clone(), idx_arg, exact_oob_nth);
             if then_nth == else_nth {
                 return then_nth;
             }
@@ -6041,19 +6147,239 @@ fn fold_seq_nth(seq_arg: SExp, idx_arg: SExp) -> SExp {
     SExp::List(vec![SExp::Atom("seq.nth".into()), seq_arg, idx_arg])
 }
 
-fn simplify_ground_seq_sexp(sexp: SExp, subs: &HashMap<String, SExp>) -> SExp {
+fn simplify_ground_seq_sexp(sexp: SExp, subs: &HashMap<String, SExp>, exact_oob_nth: bool) -> SExp {
+    const MAX_UNROLL: i128 = 4;
+
     match sexp {
         SExp::Atom(a) => subs.get(&a).cloned().unwrap_or(SExp::Atom(a)),
         SExp::List(items) => {
+            if items.len() == 3 && items[0].as_atom() == Some("let") {
+                if let SExp::List(bindings) = &items[1] {
+                    let mut new_bindings = Vec::with_capacity(bindings.len());
+                    let mut body_subs = subs.clone();
+                    for b in bindings {
+                        if let SExp::List(pair) = b {
+                            if pair.len() == 2 {
+                                if let Some(var) = pair[0].as_atom() {
+                                    let val = simplify_ground_seq_sexp(
+                                        pair[1].clone(),
+                                        subs,
+                                        exact_oob_nth,
+                                    );
+                                    body_subs.remove(var);
+                                    new_bindings.push(SExp::List(vec![pair[0].clone(), val]));
+                                    continue;
+                                }
+                            }
+                        }
+                        new_bindings.push(b.clone());
+                    }
+                    let body =
+                        simplify_ground_seq_sexp(items[2].clone(), &body_subs, exact_oob_nth);
+                    return SExp::List(vec![
+                        SExp::Atom("let".into()),
+                        SExp::List(new_bindings),
+                        body,
+                    ]);
+                }
+            }
+
+            if items.len() == 3 {
+                let quant = items[0].as_atom();
+                if quant == Some("forall") || quant == Some("exists") {
+                    if let SExp::List(binders) = &items[1] {
+                        if binders.len() == 1 {
+                            if let SExp::List(pair) = &binders[0] {
+                                if pair.len() == 2 && pair[1].as_atom() == Some("Int") {
+                                    if let Some(var) = pair[0].as_atom() {
+                                        let mut inner_subs = subs.clone();
+                                        inner_subs.remove(var);
+                                        if quant == Some("forall") {
+                                            if let SExp::List(body_items) = &items[2] {
+                                                if body_items.len() == 3
+                                                    && body_items[0].as_atom() == Some("=>")
+                                                {
+                                                    if let Some((lo_raw, hi_raw, extra)) =
+                                                        split_forall_guard(&body_items[1], var)
+                                                    {
+                                                        let lo_s = simplify_ground_seq_sexp(
+                                                            lo_raw,
+                                                            &inner_subs,
+                                                            exact_oob_nth,
+                                                        );
+                                                        let hi_s = simplify_ground_seq_sexp(
+                                                            hi_raw,
+                                                            &inner_subs,
+                                                            exact_oob_nth,
+                                                        );
+                                                        if let (Some(lo), Some(hi)) = (
+                                                            eval_const_int(&lo_s),
+                                                            eval_const_int(&hi_s),
+                                                        ) {
+                                                            if hi <= lo {
+                                                                return SExp::Atom("true".into());
+                                                            }
+                                                            if hi - lo <= MAX_UNROLL {
+                                                                let consequent = &body_items[2];
+                                                                let mut instances = Vec::new();
+                                                                for k in lo..hi {
+                                                                    let mut k_subs =
+                                                                        inner_subs.clone();
+                                                                    k_subs.insert(
+                                                                        var.to_owned(),
+                                                                        int_to_sexp(k),
+                                                                    );
+                                                                    let inst = if extra.is_empty() {
+                                                                        consequent.clone()
+                                                                    } else {
+                                                                        let rest_conj = if extra
+                                                                            .len()
+                                                                            == 1
+                                                                        {
+                                                                            extra[0].clone()
+                                                                        } else {
+                                                                            let mut conj =
+                                                                                vec![SExp::Atom(
+                                                                                    "and".into(),
+                                                                                )];
+                                                                            conj.extend(
+                                                                                extra
+                                                                                    .iter()
+                                                                                    .cloned(),
+                                                                            );
+                                                                            SExp::List(conj)
+                                                                        };
+                                                                        SExp::List(vec![
+                                                                            SExp::Atom("=>".into()),
+                                                                            rest_conj,
+                                                                            consequent.clone(),
+                                                                        ])
+                                                                    };
+                                                                    instances.push(
+                                                                        simplify_ground_seq_sexp(
+                                                                            inst,
+                                                                            &k_subs,
+                                                                            exact_oob_nth,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                return if instances.len() == 1 {
+                                                                    instances.pop().unwrap()
+                                                                } else {
+                                                                    let mut conj =
+                                                                        vec![SExp::Atom(
+                                                                            "and".into(),
+                                                                        )];
+                                                                    conj.extend(instances);
+                                                                    SExp::List(conj)
+                                                                };
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if let SExp::List(body_items) = &items[2] {
+                                            if body_items.len() >= 3
+                                                && body_items[0].as_atom() == Some("and")
+                                            {
+                                                let range_and_inner: Option<(SExp, SExp, SExp)> =
+                                                    if body_items.len() == 4 {
+                                                        let lo_cmp = &body_items[1];
+                                                        let hi_cmp = &body_items[2];
+                                                        let synth = SExp::List(vec![
+                                                            SExp::Atom("and".into()),
+                                                            lo_cmp.clone(),
+                                                            hi_cmp.clone(),
+                                                        ]);
+                                                        extract_bounded_range(&synth, var).map(
+                                                            |(lo, hi)| {
+                                                                (lo, hi, body_items[3].clone())
+                                                            },
+                                                        )
+                                                    } else if body_items.len() == 3 {
+                                                        extract_bounded_range(&body_items[1], var)
+                                                            .map(|(lo, hi)| {
+                                                                (lo, hi, body_items[2].clone())
+                                                            })
+                                                    } else {
+                                                        None
+                                                    };
+                                                if let Some((lo_raw, hi_raw, inner)) =
+                                                    range_and_inner
+                                                {
+                                                    let lo_s = simplify_ground_seq_sexp(
+                                                        lo_raw,
+                                                        &inner_subs,
+                                                        exact_oob_nth,
+                                                    );
+                                                    let hi_s = simplify_ground_seq_sexp(
+                                                        hi_raw,
+                                                        &inner_subs,
+                                                        exact_oob_nth,
+                                                    );
+                                                    if let (Some(lo), Some(hi)) = (
+                                                        eval_const_int(&lo_s),
+                                                        eval_const_int(&hi_s),
+                                                    ) {
+                                                        if hi <= lo {
+                                                            return SExp::Atom("false".into());
+                                                        }
+                                                        if hi - lo <= MAX_UNROLL {
+                                                            let mut instances = Vec::new();
+                                                            for k in lo..hi {
+                                                                let mut k_subs = inner_subs.clone();
+                                                                k_subs.insert(
+                                                                    var.to_owned(),
+                                                                    int_to_sexp(k),
+                                                                );
+                                                                instances.push(
+                                                                    simplify_ground_seq_sexp(
+                                                                        inner.clone(),
+                                                                        &k_subs,
+                                                                        exact_oob_nth,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            return if instances.len() == 1 {
+                                                                instances.pop().unwrap()
+                                                            } else {
+                                                                let mut disj =
+                                                                    vec![SExp::Atom("or".into())];
+                                                                disj.extend(instances);
+                                                                SExp::List(disj)
+                                                            };
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let simplified_body = simplify_ground_seq_sexp(
+                                            items[2].clone(),
+                                            &inner_subs,
+                                            exact_oob_nth,
+                                        );
+                                        return SExp::List(vec![
+                                            items[0].clone(),
+                                            items[1].clone(),
+                                            simplified_body,
+                                        ]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let simplified: Vec<SExp> = items
                 .into_iter()
-                .map(|it| simplify_ground_seq_sexp(it, subs))
+                .map(|it| simplify_ground_seq_sexp(it, subs, exact_oob_nth))
                 .collect();
             if simplified.len() == 2 && simplified[0].as_atom() == Some("seq.len") {
                 return fold_seq_len(simplified[1].clone());
             }
             if simplified.len() == 3 && simplified[0].as_atom() == Some("seq.nth") {
-                return fold_seq_nth(simplified[1].clone(), simplified[2].clone());
+                return fold_seq_nth(simplified[1].clone(), simplified[2].clone(), exact_oob_nth);
             }
             SExp::List(simplified)
         }
@@ -6071,7 +6397,7 @@ fn substitute_and_simplify_ground_seq(expr: &str, subs: &HashMap<String, SExp>) 
     if pos != tokens.len() {
         return expr.to_owned();
     }
-    simplify_ground_seq_sexp(sexp, subs).to_smt()
+    simplify_ground_seq_sexp(sexp, subs, false).to_smt()
 }
 
 fn collect_shape_decls(
@@ -6297,6 +6623,164 @@ pub fn generate_bounded_seq_precondition_witness_smtlib2(
             .into_iter()
             .next(),
     )
+}
+
+/// Generates concrete, ground-simplified, bounded-`Seq` **refutation-only** SMT-LIB2 queries
+/// for a single obligation `ob_smt_expr` (up to `max_len`, capped at 16 combinations).
+///
+/// Each query preserves all non-`(assert ...)` declarations from `structured.preamble`,
+/// binds each flattened `(Seq ...)` parameter `p` to a concrete shape via `(assert (= p <shape>))`
+/// (so `(get-model)` still reports `p`), substitutes `p -> <shape>` in all other preamble
+/// assertions and in `ob_smt_expr` with exact out-of-bounds `seq.nth` semantics, and finitely
+/// unrolls constant-bounded integer `forall`/`exists` quantifiers (`hi - lo <= 4`).
+///
+/// Soundness contract: ONLY `Z3Result::Sat(ce)` from any returned query is a valid
+/// counterexample. `Unsat`, `Unknown`, or errors MUST be ignored and left `Unknown`.
+pub fn generate_bounded_seq_refutation_queries(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+    structured: &StructuredSmtQuery,
+    ob_id: &str,
+    ob_smt_expr: &str,
+    max_len: usize,
+) -> Result<Vec<String>, String> {
+    let dummy_mod = Module {
+        types: vec![],
+        functions: vec![func.clone()],
+        effects: vec![],
+    };
+    let effective_module = module.unwrap_or(&dummy_mod);
+    let mut ctx = SmtContext::from_module(effective_module);
+    ctx.current_func = Some(func);
+    ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
+
+    let mut list_params = Vec::new();
+    for p in &func.params {
+        collect_flattened_list_params(&p.name, &p.ty, &ctx, &mut list_params, 0);
+    }
+    if list_params.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let Some(preamble_forms) = parse_sexp_script(&structured.preamble) else {
+        return Ok(Vec::new());
+    };
+    let Some(ob_tokens) = tokenize_sexp(ob_smt_expr) else {
+        return Ok(Vec::new());
+    };
+    let mut ob_pos = 0usize;
+    let Some(ob_sexp) = parse_sexp_tokens(&ob_tokens, &mut ob_pos) else {
+        return Ok(Vec::new());
+    };
+    if ob_pos != ob_tokens.len() {
+        return Ok(Vec::new());
+    }
+
+    let mut per_param_shapes: Vec<Vec<(String, Vec<String>)>> = Vec::new();
+    let mut all_decls_raw = String::new();
+    let mut counter = 0usize;
+    for (_, list_ty) in &list_params {
+        let shapes = build_ground_seq_witness_shapes(
+            list_ty,
+            max_len,
+            0,
+            &ctx,
+            &mut all_decls_raw,
+            &mut counter,
+        );
+        per_param_shapes.push(shapes);
+    }
+
+    let mut decl_map: HashMap<String, String> = HashMap::new();
+    for line in all_decls_raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("(declare-const ") {
+            if let Some((sym, _)) = rest.split_once(' ') {
+                decl_map.insert(sym.to_owned(), trimmed.to_owned());
+            }
+        }
+    }
+
+    const MAX_COMBOS: usize = 16;
+    let mut combos: Vec<Vec<(String, String, Vec<String>)>> = vec![Vec::new()];
+    for ((sym, _), shapes) in list_params.iter().zip(per_param_shapes.iter()) {
+        let mut next = Vec::new();
+        'outer: for combo in &combos {
+            for (shape, bounds) in shapes {
+                let mut c = combo.clone();
+                c.push((sym.clone(), shape.clone(), bounds.clone()));
+                next.push(c);
+                if next.len() >= MAX_COMBOS {
+                    break 'outer;
+                }
+            }
+        }
+        combos = next;
+    }
+
+    let mut queries = Vec::with_capacity(combos.len());
+    for combo in combos {
+        let mut smt = String::new();
+        let mut witness_decls = String::new();
+        let mut emitted_decls = std::collections::HashSet::new();
+        let mut subs: HashMap<String, SExp> = HashMap::new();
+        let mut branch_bounds = Vec::new();
+
+        for (sym, shape, bounds) in &combo {
+            collect_shape_decls(shape, &decl_map, &mut witness_decls, &mut emitted_decls);
+            if let Some(tokens) = tokenize_sexp(shape) {
+                let mut pos = 0usize;
+                if let Some(sexp) = parse_sexp_tokens(&tokens, &mut pos) {
+                    if pos == tokens.len() {
+                        subs.insert(sym.clone(), sexp);
+                    }
+                }
+            }
+            branch_bounds.extend(bounds.iter().cloned());
+        }
+
+        // Preserve all non-assert declarations/options verbatim.
+        for form in &preamble_forms {
+            let is_assert = matches!(
+                form,
+                SExp::List(items) if items.len() == 2 && items[0].as_atom() == Some("assert")
+            );
+            if !is_assert {
+                smt.push_str(&form.to_smt());
+                smt.push('\n');
+            }
+        }
+        smt.push_str(&witness_decls);
+
+        // Keep concrete parameter equalities un-substituted so `(get-model)` reports them.
+        for (sym, shape, _) in &combo {
+            smt.push_str(&format!("(assert (= {sym} {shape}))\n"));
+        }
+        for b in &branch_bounds {
+            smt.push_str(&format!("(assert {b})\n"));
+        }
+
+        // Ground-simplify all preamble assertions.
+        for form in &preamble_forms {
+            if let SExp::List(items) = form {
+                if items.len() == 2 && items[0].as_atom() == Some("assert") {
+                    let simplified = simplify_ground_seq_sexp(items[1].clone(), &subs, true);
+                    if simplified.as_atom() != Some("true") {
+                        smt.push_str(&format!("(assert {})\n", simplified.to_smt()));
+                    }
+                }
+            }
+        }
+
+        let simplified_ob = simplify_ground_seq_sexp(ob_sexp.clone(), &subs, true);
+        smt.push_str(&format!(
+            "\n; Refutation-only concrete ground-Seq obligation: {ob_id}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+            simplified_ob.to_smt()
+        ));
+        queries.push(smt);
+    }
+
+    Ok(queries)
 }
 
 /// Translates the safety obligations and call-site precondition obligations within `func.requires`

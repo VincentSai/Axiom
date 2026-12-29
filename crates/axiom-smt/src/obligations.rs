@@ -7,9 +7,10 @@ use crate::falsification::{check_contract_strength_with_solver, FalsificationRep
 use crate::internal_solver;
 use crate::smtlib2::{
     collect_param_invariants, collect_return_invariants,
-    generate_bounded_seq_precondition_witness_queries, generate_precondition_check_smtlib2,
-    generate_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
-    is_uncontracted_ghost_helper, return_type_invariant_record_name,
+    generate_bounded_seq_precondition_witness_queries, generate_bounded_seq_refutation_queries,
+    generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
+    generate_structured_smtlib2_with_module, is_uncontracted_ghost_helper,
+    return_type_invariant_record_name, GeneratedObligation, StructuredSmtQuery,
 };
 use crate::z3_solver::{
     find_z3_executable, run_z3_query, SealedSolverBinary, Z3PersistentWorker, Z3Result,
@@ -576,7 +577,17 @@ fn verify_function_with_obligations_runner(
                     Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
                         counter_example: ob_ce,
                     },
-                    Ok(Z3Result::Unknown(reason)) => ObligationOutcome::Unknown(reason),
+                    Ok(Z3Result::Unknown(reason)) => {
+                        if let Some(ob_ce) =
+                            try_refute_bounded_seq(func, module, &structured, ob, run_query)
+                        {
+                            ObligationOutcome::Failed {
+                                counter_example: ob_ce,
+                            }
+                        } else {
+                            ObligationOutcome::Unknown(reason)
+                        }
+                    }
                     Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
                 };
                 reports.push(ObligationReport {
@@ -610,26 +621,9 @@ fn verify_function_with_obligations_runner(
                         counter_example: ob_ce,
                     },
                     Ok(Z3Result::Unknown(r)) => {
-                        let mut found_ce = None;
-                        if !structured.seq_param_names.is_empty() {
-                            for bound in [0usize, 1, 2] {
-                                let mut bound_asserts = String::new();
-                                for p in &structured.seq_param_names {
-                                    bound_asserts.push_str(&format!(
-                                        "(assert (<= (seq.len {p}) {bound}))\n"
-                                    ));
-                                }
-                                let bounded_query = format!(
-                                    "{}\n; Refutation-only bounded-Seq witness fallback (len <= {bound}) for {}\n{bound_asserts}(assert (not {}))\n\n(check-sat)\n(get-model)\n",
-                                    structured.preamble, ob.id, ob.smt_expr
-                                );
-                                if let Ok(Z3Result::Sat(ob_ce)) = run_query(&bounded_query) {
-                                    found_ce = Some(ob_ce);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(ob_ce) = found_ce {
+                        if let Some(ob_ce) =
+                            try_refute_bounded_seq(func, module, &structured, ob, run_query)
+                        {
                             ObligationOutcome::Failed {
                                 counter_example: ob_ce,
                             }
@@ -637,7 +631,17 @@ fn verify_function_with_obligations_runner(
                             ObligationOutcome::Unknown(r)
                         }
                     }
-                    Err(err) => ObligationOutcome::Unknown(format!("solver error: {err}")),
+                    Err(err) => {
+                        if let Some(ob_ce) =
+                            try_refute_bounded_seq(func, module, &structured, ob, run_query)
+                        {
+                            ObligationOutcome::Failed {
+                                counter_example: ob_ce,
+                            }
+                        } else {
+                            ObligationOutcome::Unknown(format!("solver error: {err}"))
+                        }
+                    }
                 };
                 reports.push(ObligationReport {
                     id: ob.id.clone(),
@@ -693,6 +697,46 @@ fn verify_function_with_obligations_runner(
             (SmtResult::Unknown(msg), reports)
         }
     }
+}
+
+fn try_refute_bounded_seq(
+    func: &FunctionDecl,
+    module: &Module,
+    structured: &StructuredSmtQuery,
+    ob: &GeneratedObligation,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+) -> Option<CounterExample> {
+    if structured.seq_param_names.is_empty() {
+        return None;
+    }
+    for bound in [0usize, 1, 2] {
+        let mut bound_asserts = String::new();
+        for p in &structured.seq_param_names {
+            bound_asserts.push_str(&format!("(assert (<= (seq.len {p}) {bound}))\n"));
+        }
+        let bounded_query = format!(
+            "{}\n; Refutation-only bounded-Seq witness fallback (len <= {bound}) for {}\n{bound_asserts}(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+            structured.preamble, ob.id, ob.smt_expr
+        );
+        if let Ok(Z3Result::Sat(ob_ce)) = run_query(&bounded_query) {
+            return Some(ob_ce);
+        }
+    }
+    if let Ok(queries) = generate_bounded_seq_refutation_queries(
+        func,
+        Some(module),
+        structured,
+        &ob.id,
+        &ob.smt_expr,
+        2,
+    ) {
+        for q in queries {
+            if let Ok(Z3Result::Sat(ob_ce)) = run_query(&q) {
+                return Some(ob_ce);
+            }
+        }
+    }
+    None
 }
 
 fn build_internal_solver_obligations(

@@ -2,9 +2,10 @@ use axiom_parser::parse_module;
 use axiom_smt::z3_solver::{run_z3_query, Z3Result};
 use axiom_smt::{
     check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_queries,
-    generate_smtlib2_with_module, generate_structured_smtlib2_with_module,
-    verify_function_in_module, verify_function_with_obligations, FalsificationStatus,
-    ObligationKind, ObligationOutcome, SmtResult,
+    generate_bounded_seq_refutation_queries, generate_smtlib2_with_module,
+    generate_structured_smtlib2_with_module, verify_function_in_module,
+    verify_function_with_obligations, FalsificationStatus, ObligationKind, ObligationOutcome,
+    SmtResult,
 };
 
 fn require_z3() {
@@ -1135,5 +1136,68 @@ fn record_return_list_field_emits_seq_indexing_lemma_and_proves() {
     assert!(
         pr_res.is_proved(),
         "expected push_res_list Proved, got {pr_res:?}, obs={pr_obs:?}"
+    );
+}
+
+#[test]
+fn bounded_seq_refutation_unrolls_nested_quantifier_oob_quantifier_free() {
+    let z3 = find_z3_executable().expect("Z3 executable is required");
+    let src = r#"
+        fn unguarded_nested_forall(matrix: List<List<Int>>) -> Bool
+            ensures { result == result }
+        {
+            forall r in 0..len(matrix) {
+                forall c in 0..len(matrix) { matrix[r][c] >= 0 }
+            }
+        }
+    "#;
+    let module = parse_module(src).expect("parse unguarded_nested_forall module");
+    let func = &module.functions[0];
+    let structured = generate_structured_smtlib2_with_module(func, Some(&module))
+        .expect("generate structured query for unguarded_nested_forall");
+    let ob = structured
+        .obligations
+        .iter()
+        .find(|ob| {
+            ob.kind == ObligationKind::IndexOutOfBounds && ob.smt_expr.contains("(seq.nth matrix")
+        })
+        .expect("expected nested IndexOutOfBounds obligation referencing (seq.nth matrix ...)");
+
+    let queries = generate_bounded_seq_refutation_queries(
+        func,
+        Some(&module),
+        &structured,
+        &ob.id,
+        &ob.smt_expr,
+        2,
+    )
+    .expect("generate bounded-Seq refutation queries");
+    assert!(!queries.is_empty(), "expected refutation queries");
+
+    let mut found_sat = false;
+    for q in &queries {
+        assert!(
+            !q.contains("(forall ") && !q.contains("(exists "),
+            "refutation query must be quantifier-free, got:\n{q}"
+        );
+        if !found_sat && matches!(run_z3_query(&z3, q), Ok(Z3Result::Sat(_))) {
+            found_sat = true;
+        }
+    }
+    assert!(
+        found_sat,
+        "expected at least one quantifier-free refutation query to return Sat"
+    );
+
+    let (res, obs) = verify_function_with_obligations(func, &module);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for unguarded_nested_forall, got {res:?}, obs={obs:?}"
+    );
+    assert!(
+        obs.iter()
+            .any(|o| o.kind == ObligationKind::IndexOutOfBounds
+                && matches!(o.outcome, ObligationOutcome::Failed { .. })),
+        "expected failed IndexOutOfBounds obligation, got {obs:?}"
     );
 }
