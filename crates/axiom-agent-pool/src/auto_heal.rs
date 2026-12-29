@@ -9,7 +9,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 pub use crate::llm::{solve_and_heal_with_config, LlmProvider, SolveConfig};
-use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
+use crate::{diagnose_pool_error_hint, AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 use axiom_hole_extractor::HoleTask;
 use axiom_smt::{ObligationOutcome, ObligationReport};
 
@@ -34,6 +34,33 @@ pub struct AutoHealOutcome {
     pub final_solution: Option<String>,
     pub total_steps: usize,
     pub history: Vec<HealStepRecord>,
+}
+
+pub(crate) fn format_rejection_feedback(err: &PoolError, candidate: &str) -> (String, String) {
+    let base = match err {
+        PoolError::Parse(parse_err) => (
+            format!("Syntax parse error: {parse_err}"),
+            "Expression syntax parse error".to_string(),
+        ),
+        PoolError::EffectViolation(msg) => (
+            format!("Effect violation: {msg}"),
+            format!("Effect violation: {msg}"),
+        ),
+        PoolError::TypeError(msg) => (format!("Type error: {msg}"), format!("Type error: {msg}")),
+        PoolError::CandidateContainsHole(hole_id) => (
+            format!("Candidate contains unresolved hole `?{hole_id}`"),
+            format!("Candidate contains unresolved hole `?{hole_id}`"),
+        ),
+        other => (other.to_string(), other.to_string()),
+    };
+    if let Some(hint) = diagnose_pool_error_hint(err, candidate) {
+        (
+            format!("{}\nRepair Hint: {hint}", base.0),
+            format!("{} — Repair Hint: {hint}", base.1),
+        )
+    } else {
+        base
+    }
 }
 
 /// Execute an automated solve-and-heal loop using a custom strategy closure.
@@ -87,39 +114,19 @@ where
 
                 last_counter_example = dto.counter_example;
             }
-            Err(PoolError::Parse(parse_err)) => {
+            Err(
+                err @ (PoolError::Parse(_)
+                | PoolError::EffectViolation(_)
+                | PoolError::TypeError(_)
+                | PoolError::CandidateContainsHole(_)),
+            ) => {
+                let (ce, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Syntax parse error: {parse_err}")),
-                    reason: Some("Expression syntax parse error".to_string()),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                history.push(record);
-            }
-            Err(PoolError::EffectViolation(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Effect violation: {msg}")),
-                    reason: Some(format!("Effect violation: {msg}")),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                history.push(record);
-            }
-            Err(PoolError::TypeError(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Type error: {msg}")),
-                    reason: Some(format!("Type error: {msg}")),
+                    counter_example: Some(ce),
+                    reason: Some(reason),
                     proved: false,
                     failed_obligations: Vec::new(),
                 };
@@ -194,9 +201,21 @@ pub fn build_hole_prompt_with_obligations(
     let mut prompt = String::new();
     prompt.push_str("You are an expert formal verification coding agent writing pure expressions in the Axiom language.\n\n");
     prompt.push_str(&format!(
-        "Target Function: {}\nTarget Hole: ?{}\nReturn Type: {}\nAllowed Effects: {:?}\n\n",
+        "Target Function: {}\nTarget Hole: ?{}\nReturn Type: {}\nAllowed Effects: {:?}\n",
         task.target_function, task.hole_id, task.return_type, task.allowed_effects
     ));
+    if let Some(doc) = task
+        .doc_comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!(
+            "\nSpecification / Doc Comment:\n  {}\n",
+            doc.replace('\n', "\n  ")
+        ));
+    }
+    prompt.push('\n');
 
     prompt.push_str("Parameters:\n");
     for param in &task.parameters {
@@ -264,6 +283,7 @@ pub fn build_hole_prompt_with_obligations(
     prompt.push_str("  - Records: construct `Type { field: val }` and immutable update `{ ...rec, field: val }` or `Type { ...rec, field: val }`.\n");
     prompt.push_str("  - Blocks: `{ let a = e; tail }` (no loops, no mutation, no `return`).\n");
     prompt.push_str("  - Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.\n");
+    prompt.push_str("  - Overflow-safe scaled division: `mul_div_floor(a, b, c)` computes exact `floor(a * b / c)` for `Int` or `Decimal` `a` (with `Int` `b`, `c`, requiring `c > 0`), returning the same type as `a`.\n");
 
     prompt.push_str("\nFormal Contracts:\n");
     prompt.push_str("  Requires (Preconditions):\n");
@@ -523,41 +543,19 @@ pub(crate) fn solve_and_heal_codex(
                 last_counter_example = dto.counter_example;
                 last_failed_obligations = dto.failed_obligations;
             }
-            Err(PoolError::Parse(parse_err)) => {
+            Err(
+                err @ (PoolError::Parse(_)
+                | PoolError::EffectViolation(_)
+                | PoolError::TypeError(_)
+                | PoolError::CandidateContainsHole(_)),
+            ) => {
+                let (ce, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Syntax parse error: {parse_err}")),
-                    reason: Some("Expression syntax parse error".to_string()),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                last_failed_obligations.clear();
-                history.push(record);
-            }
-            Err(PoolError::EffectViolation(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Effect violation: {msg}")),
-                    reason: Some(format!("Effect violation: {msg}")),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                last_failed_obligations.clear();
-                history.push(record);
-            }
-            Err(PoolError::TypeError(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Type error: {msg}")),
-                    reason: Some(format!("Type error: {msg}")),
+                    counter_example: Some(ce),
+                    reason: Some(reason),
                     proved: false,
                     failed_obligations: Vec::new(),
                 };

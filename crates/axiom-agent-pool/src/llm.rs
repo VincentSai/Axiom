@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auto_heal::{
-    build_hole_prompt_with_obligations, clean_expression_output, solve_and_heal_codex,
-    solve_and_heal_mock, AutoHealOutcome, HealStepRecord,
+    build_hole_prompt_with_obligations, clean_expression_output, format_rejection_feedback,
+    solve_and_heal_codex, solve_and_heal_mock, AutoHealOutcome, HealStepRecord,
 };
 use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 
@@ -56,7 +56,8 @@ Axiom Expression Syntax Cheat Sheet:
 - Decimal literals: require `d` suffix (`0.0d`, `100.0d`). NEVER mix `Decimal` with `Float`, and NEVER mix `Decimal` with `Int` in `+`, `-`, `%` (only `*` and `/` allow `Decimal`/`Int` scaling).
 - Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }` or `Type { ...base, field: val }`.
 - Blocks: `{ let a = e1; tail_expr }` (no loops, no mutation).
-- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.";
+- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.
+- Overflow-safe scaled division: `mul_div_floor(a, b, c)` computes exact `floor(a * b / c)` for `Int` or `Decimal` `a` (with `Int` `b`, `c`, requiring `c > 0`), returning the same type as `a`.";
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -310,41 +311,19 @@ fn solve_and_heal_llm(
                 last_counter_example = dto.counter_example;
                 last_failed_obligations = dto.failed_obligations;
             }
-            Err(PoolError::Parse(parse_err)) => {
+            Err(
+                err @ (PoolError::Parse(_)
+                | PoolError::EffectViolation(_)
+                | PoolError::TypeError(_)
+                | PoolError::CandidateContainsHole(_)),
+            ) => {
+                let (ce, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Syntax parse error: {parse_err}")),
-                    reason: Some("Expression syntax parse error".to_string()),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                last_failed_obligations.clear();
-                history.push(record);
-            }
-            Err(PoolError::EffectViolation(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Effect violation: {msg}")),
-                    reason: Some(format!("Effect violation: {msg}")),
-                    proved: false,
-                    failed_obligations: Vec::new(),
-                };
-                last_counter_example = record.counter_example.clone();
-                last_failed_obligations.clear();
-                history.push(record);
-            }
-            Err(PoolError::TypeError(msg)) => {
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: SubmitStatus::Rejected,
-                    counter_example: Some(format!("Type error: {msg}")),
-                    reason: Some(format!("Type error: {msg}")),
+                    counter_example: Some(ce),
+                    reason: Some(reason),
                     proved: false,
                     failed_obligations: Vec::new(),
                 };

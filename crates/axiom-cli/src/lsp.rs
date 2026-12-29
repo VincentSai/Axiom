@@ -1485,6 +1485,10 @@ fn handle_completion(state: &LspState, params: Option<&Value>) -> Value {
         ("len", "(List<T>) -> Int"),
         ("push", "(List<T>, T) -> List<T>"),
         ("concat", "(List<T>, List<T>) -> List<T>"),
+        (
+            "mul_div_floor",
+            "(Int | Decimal, Int, Int) -> Int | Decimal",
+        ),
     ] {
         items.push(json!({
             "label": name,

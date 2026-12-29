@@ -327,3 +327,145 @@ fn safe_abs(x: Int) -> Int
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pool_cli_submit_json_emits_structured_diagnostics_and_repair_hints() {
+    let dir = temp_dir("cli-submit-json-hints");
+    let source_path = dir.join("pricing_skeleton.ax");
+    let source = r#"
+effect AuditLog {
+    fn record(code: Int): ()
+}
+
+type Tier =
+    | Standard
+    | Gold
+
+ghost fn tier_bonus(t: Tier) -> Int {
+    match t {
+        Tier.Standard => 0,
+        Tier.Gold => 10,
+    }
+}
+
+fn price(t: Tier, base: Int) -> Int
+    requires { base >= 0, base <= 1000 }
+    ensures { result >= base + tier_bonus(t) }
+{
+    ?price_h
+}
+"#;
+    fs::write(&source_path, source).expect("source write should succeed");
+
+    let cases = [
+        (
+            "if base > 0 then base else 0",
+            "parse_error",
+            "if cond { a } else { b }",
+        ),
+        (
+            "match t { Tier::Gold => base + 10, _ => base }",
+            "parse_error",
+            "dot syntax",
+        ),
+        ("base + tier_bonus(t)", "type_error", "ghost fn"),
+        ("AuditLog.record(base)", "effect_violation", "with [...]"),
+    ];
+
+    for (candidate, expected_kind, expected_hint_substr) in cases {
+        let output = Command::new(axiom_bin())
+            .args([
+                "pool",
+                "submit",
+                source_path.to_str().unwrap(),
+                "--hole",
+                "price_h",
+                "--expr",
+                candidate,
+                "--json",
+            ])
+            .output()
+            .expect("pool submit --json should execute");
+
+        assert!(
+            !output.status.success(),
+            "candidate `{candidate}` must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let dto: axiom_agent_pool::SubmitOutcomeDto = serde_json::from_str(&stdout)
+            .unwrap_or_else(|err| {
+                panic!("candidate `{candidate}` must emit valid SubmitOutcomeDto JSON on stdout (got err: {err}):\nstdout:\n{stdout}\nstderr:\n{stderr}")
+            });
+        assert_eq!(dto.status, axiom_agent_pool::SubmitStatus::Rejected);
+        assert!(!dto.proved);
+        assert_eq!(
+            dto.error_kind.as_deref(),
+            Some(expected_kind),
+            "unexpected error_kind for `{candidate}`: {:?}",
+            dto.error_kind
+        );
+        let hint = dto
+            .repair_hint
+            .as_deref()
+            .unwrap_or_else(|| panic!("missing repair_hint for `{candidate}`"));
+        assert!(
+            hint.contains(expected_hint_substr),
+            "expected repair_hint for `{candidate}` to contain `{expected_hint_substr}`, got: {hint}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extract_holes_cli_emits_doc_comment_and_prunes_distractors() {
+    let dir = temp_dir("cli-extract-holes-v3");
+    let source_path = dir.join("with_docs.ax");
+    let source = r#"
+type Distractor = {
+    tag: Int,
+}
+
+fn d1(x: Int) -> Int { x + 1 }
+fn d2(x: Int) -> Int { x + 2 }
+fn d3(x: Int) -> Int { x + 3 }
+fn d4(x: Int) -> Int { x + 4 }
+fn d5(d: Distractor) -> Int { d.tag }
+
+/// Returns the input increased by one while staying positive.
+fn inc_pos(x: Int) -> Int
+    requires { x >= 0, x < 1000 }
+    ensures { result == x + 1 }
+{
+    ?inc_pos_h
+}
+"#;
+    fs::write(&source_path, source).expect("source write should succeed");
+
+    let output = Command::new(axiom_bin())
+        .args(["extract-holes", source_path.to_str().unwrap()])
+        .output()
+        .expect("extract-holes should execute");
+    assert!(
+        output.status.success(),
+        "extract-holes failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let tasks: Vec<axiom_hole_extractor::HoleTask> =
+        serde_json::from_str(&stdout).expect("extract-holes output must parse as Vec<HoleTask>");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].doc_comment.as_deref(),
+        Some("Returns the input increased by one while staying positive.")
+    );
+    assert!(
+        tasks[0].available_helpers.is_empty(),
+        "expected unrelated distractor helpers to be pruned, got: {:?}",
+        tasks[0].available_helpers
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

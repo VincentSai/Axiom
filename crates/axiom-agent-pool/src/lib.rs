@@ -10,8 +10,8 @@ use axiom_db::{
     AstDatabase, Candidate, CasError, CommitRecord, DraftCasExpectation, NodeHash, ProofLevel,
     TaskEnvelope,
 };
-use axiom_hole_extractor::extract_holes;
 pub use axiom_hole_extractor::HoleTask;
+use axiom_hole_extractor::{extract_holes, extract_holes_with_sources};
 use axiom_parser::{
     load_module_with_imports, parse_expr, parse_module, parse_strict_expr, LoadError, ParseError,
 };
@@ -76,6 +76,49 @@ pub struct SubmitOutcomeDto {
     pub conflict_report: Option<AstConflictReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_obligations: Vec<ObligationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_hint: Option<String>,
+}
+
+impl SubmitOutcomeDto {
+    /// Convert candidate-level `PoolError`s into a structured rejected DTO with
+    /// actionable `error_kind` and single-line `repair_hint`.
+    /// Returns `None` for infrastructural errors (`UnknownHole`, `AlreadyResolved`, `CAS`, etc.).
+    pub fn from_pool_error(hole_id: &str, err: &PoolError, candidate_source: &str) -> Option<Self> {
+        let error_kind = match err {
+            PoolError::Parse(_) => "parse_error",
+            PoolError::TypeError(_) => "type_error",
+            PoolError::EffectViolation(_) => "effect_violation",
+            PoolError::CandidateContainsHole(_) => "candidate_contains_hole",
+            PoolError::UnknownHole(_)
+            | PoolError::AlreadyResolved(_)
+            | PoolError::MissingHole(_)
+            | PoolError::Incomplete(_)
+            | PoolError::InsufficientEvidence { .. }
+            | PoolError::Load(_)
+            | PoolError::CasFailure(_)
+            | PoolError::ModuleVerificationFailed { .. } => return None,
+        };
+        let repair_hint = diagnose_pool_error_hint(err, candidate_source);
+        Some(Self {
+            hole: hole_id.to_string(),
+            status: SubmitStatus::Rejected,
+            proved: false,
+            upgraded_to_verified: false,
+            solver: None,
+            solver_version: None,
+            obligations_checked: None,
+            cas_events: Vec::new(),
+            counter_example: None,
+            reason: Some(err.to_string()),
+            conflict_report: None,
+            failed_obligations: Vec::new(),
+            error_kind: Some(error_kind.to_string()),
+            repair_hint,
+        })
+    }
 }
 
 impl SubmitOutcome {
@@ -156,6 +199,8 @@ impl SubmitOutcome {
             reason,
             conflict_report: self.conflict_report.clone(),
             failed_obligations: self.failed_obligations.clone(),
+            error_kind: None,
+            repair_hint: None,
         }
     }
 }
@@ -260,8 +305,13 @@ pub struct AgentTaskPool {
 impl AgentTaskPool {
     /// Create a task pool from a parsed skeleton module with an in-memory database.
     pub fn new(skeleton_module: Module) -> Self {
+        let tasks = extract_holes(&skeleton_module);
+        Self::new_with_tasks(skeleton_module, tasks)
+    }
+
+    fn new_with_tasks(skeleton_module: Module, tasks: Vec<HoleTask>) -> Self {
         let db = AstDatabase::in_memory();
-        Self::open_with_database(skeleton_module, db)
+        Self::open_with_database_and_tasks(skeleton_module, db, tasks)
             .expect("in-memory database pool initialization cannot fail")
     }
 
@@ -272,12 +322,18 @@ impl AgentTaskPool {
     ///   directly from CAS storage, completely replacing the passed skeleton text.
     /// - Hole evidence ledger is rehydrated from stored commits and receipts.
     /// - Pending holes are derived dynamically by extracting unresolved holes from the authoritative AST.
-    pub fn open_with_database(
+    pub fn open_with_database(skeleton_module: Module, db: AstDatabase) -> Result<Self, PoolError> {
+        let tasks = extract_holes(&skeleton_module);
+        Self::open_with_database_and_tasks(skeleton_module, db, tasks)
+    }
+
+    fn open_with_database_and_tasks(
         skeleton_module: Module,
         mut db: AstDatabase,
+        raw_tasks: Vec<HoleTask>,
     ) -> Result<Self, PoolError> {
         let mut seen_holes = HashSet::new();
-        let tasks = extract_holes(&skeleton_module)
+        let tasks = raw_tasks
             .into_iter()
             .filter(|task| seen_holes.insert(task.hole_id.clone()))
             .collect::<Vec<_>>();
@@ -425,14 +481,15 @@ impl AgentTaskPool {
 
     /// Open or initialize a task pool backed by a persistent file database and skeleton source file.
     pub fn open_persisted(skeleton_path: &Path, db_path: &Path) -> Result<Self, PoolError> {
-        let skeleton_module = load_module_from_path(skeleton_path)?;
+        let (skeleton_module, tasks) = load_module_and_tasks_from_path(skeleton_path)?;
         let db = AstDatabase::open(db_path).map_err(|e| PoolError::CasFailure(e.to_string()))?;
-        Self::open_with_database(skeleton_module, db)
+        Self::open_with_database_and_tasks(skeleton_module, db, tasks)
     }
 
     /// Load an Axiom skeleton module (including multi-file `import`s) and create its in-memory task pool.
     pub fn from_file(source_path: &Path) -> Result<Self, PoolError> {
-        Ok(Self::new(load_module_from_path(source_path)?))
+        let (module, tasks) = load_module_and_tasks_from_path(source_path)?;
+        Ok(Self::new_with_tasks(module, tasks))
     }
 
     /// Access the underlying immutable AST database.
@@ -493,7 +550,9 @@ impl AgentTaskPool {
 
     /// Parse an Axiom skeleton module and create its task pool.
     pub fn from_source(source: &str) -> Result<Self, PoolError> {
-        Ok(Self::new(parse_module(source)?))
+        let module = parse_module(source)?;
+        let tasks = extract_holes_with_sources(&module, &[(source, None)]);
+        Ok(Self::new_with_tasks(module, tasks))
     }
 
     /// Return all hole tasks originally defined in the skeleton module.
@@ -1324,12 +1383,349 @@ pub fn verify_candidate_precheck(module: &Module, affected_functions: &[usize]) 
     verify_candidate_precheck_with_obligations(module, affected_functions).0
 }
 
-fn load_module_from_path(source_path: &Path) -> Result<Module, PoolError> {
-    match load_module_with_imports(source_path) {
-        Ok((module, _)) => Ok(module),
-        Err(LoadError::Parse { error, .. }) => Err(PoolError::Parse(error)),
-        Err(other) => Err(PoolError::Load(other.to_string())),
+fn normalized_relative_path(path: &Path, root_dir: &Path) -> String {
+    let rel = path.strip_prefix(root_dir).unwrap_or(path);
+    rel.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sanitize_prefix_stem(rel_str: &str) -> String {
+    let without_ext = rel_str.strip_suffix(".ax").unwrap_or(rel_str);
+    let mut out = String::with_capacity(without_ext.len() + 2);
+    for ch in without_ext.chars() {
+        if ch == '/' {
+            out.push_str("__");
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
     }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+        out.insert_str(0, "m_");
+    }
+    out
+}
+
+fn load_module_and_tasks_from_path(
+    source_path: &Path,
+) -> Result<(Module, Vec<HoleTask>), PoolError> {
+    let (module, loaded_paths) = match load_module_with_imports(source_path) {
+        Ok(loaded) => loaded,
+        Err(LoadError::Parse { error, .. }) => return Err(PoolError::Parse(error)),
+        Err(other) => return Err(PoolError::Load(other.to_string())),
+    };
+
+    let canonical_entry =
+        std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    let root_dir = canonical_entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut owned_sources: Vec<(String, Option<String>)> = Vec::new();
+    let mut entry_source: Option<String> = None;
+
+    for path in &loaded_paths {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if path == &canonical_entry {
+            entry_source = Some(src);
+        } else {
+            let rel_str = normalized_relative_path(path, &root_dir);
+            let stem = sanitize_prefix_stem(&rel_str);
+            owned_sources.push((src, Some(stem)));
+        }
+    }
+    if entry_source.is_none() {
+        if let Ok(src) = std::fs::read_to_string(source_path) {
+            entry_source = Some(src);
+        }
+    }
+    // Entry file is placed last with `None` prefix so it overrides any unprefixed collision.
+    if let Some(src) = entry_source {
+        owned_sources.push((src, None));
+    }
+
+    let source_refs: Vec<(&str, Option<&str>)> = owned_sources
+        .iter()
+        .map(|(src, prefix)| (src.as_str(), prefix.as_deref()))
+        .collect();
+    let tasks = extract_holes_with_sources(&module, &source_refs);
+    Ok((module, tasks))
+}
+
+fn has_standalone_return_keyword(source: &str) -> bool {
+    let mut chars = source.char_indices().peekable();
+    let mut in_string = false;
+    let mut prev_is_ident = false;
+    while let Some((idx, ch)) = chars.next() {
+        if in_string {
+            if ch == '\\' {
+                chars.next();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            prev_is_ident = false;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            prev_is_ident = false;
+            continue;
+        }
+        if !prev_is_ident && source[idx..].starts_with("return") {
+            let after = &source[idx + 6..];
+            let next_is_ident = after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !next_is_ident {
+                return true;
+            }
+        }
+        prev_is_ident = ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    false
+}
+
+fn has_trailing_two_dot_spread(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'.' && bytes[i + 1] == b'.' {
+            let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
+            let next_is_dot = i + 2 < bytes.len() && bytes[i + 2] == b'.';
+            if !prev_is_dot && !next_is_dot {
+                // Distinguish range `0..n` inside forall/exists from struct spread `..base`.
+                let after = source[i + 2..].trim_start();
+                let before = source[..i].trim_end();
+                let looks_like_struct_spread = after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && (before.ends_with(',') || before.ends_with('{') || before.is_empty());
+                if looks_like_struct_spread {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_tuple_match(source: &str) -> bool {
+    if let Some(idx) = source.find("match") {
+        let after = &source[idx + 5..];
+        let trimmed = after.trim_start();
+        if after.len() > trimmed.len() && trimmed.starts_with('(') {
+            if let Some(close) = trimmed.find(')') {
+                if trimmed[1..close].contains(',') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_match_guard(source: &str) -> bool {
+    source.contains("match")
+        && source.contains("=>")
+        && source.lines().any(|line| {
+            if let Some((lhs, _)) = line.split_once("=>") {
+                lhs.contains(" if ")
+            } else {
+                false
+            }
+        })
+}
+
+fn has_semicolon_between_match_arms(source: &str) -> bool {
+    source.contains("match") && source.contains("=>") && source.contains(';')
+}
+
+fn has_rust_fn_wrapper(source: &str) -> bool {
+    let trimmed = source.trim_start();
+    trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("ghost fn ")
+}
+
+fn has_rust_if_then(source: &str) -> bool {
+    source.contains("if ") && source.contains(" then ")
+}
+
+/// Produce a crisp single-line repair hint for candidate-level `PoolError`s.
+pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Option<String> {
+    let msg = err.to_string();
+    let msg_lower = msg.to_ascii_lowercase();
+
+    match err {
+        PoolError::CandidateContainsHole(_) => {
+            return Some(
+                "Remove all `?hole` placeholders from your candidate expression and return a complete pure expression."
+                    .to_string(),
+            );
+        }
+        PoolError::EffectViolation(_) => {
+            if msg_lower.contains("disallowed external")
+                || candidate_source.contains("std::")
+                || candidate_source.contains("core::")
+                || candidate_source.contains("alloc::")
+            {
+                return Some(
+                    "Remove `std::`/`core::`/`alloc::` host calls; only pure Axiom expressions or declared `with [...]` effects are allowed."
+                        .to_string(),
+                );
+            }
+            return Some(
+                "Remove the effect call — the target function does not declare that effect in its `with [...]` clause (pure functions may perform no effects)."
+                    .to_string(),
+            );
+        }
+        PoolError::Parse(_) | PoolError::TypeError(_) => {}
+        _ => return None,
+    }
+
+    // Ghost function call in non-ghost body (t01, t02, t06, t07).
+    if msg_lower.contains("cannot call ghost function") || msg_lower.contains("ghost function") {
+        return Some(
+            "Do NOT call `ghost fn` from a runtime function body; inline the ghost function's formula directly using normal Axiom expressions."
+                .to_string(),
+        );
+    }
+
+    // `fn` wrapper or `return` statement.
+    if has_rust_fn_wrapper(candidate_source) {
+        return Some(
+            "Output ONLY the raw pure Axiom expression (do NOT wrap it in `fn ... { ... }`)."
+                .to_string(),
+        );
+    }
+    if has_standalone_return_keyword(candidate_source) {
+        return Some(
+            "Axiom is expression-oriented; remove `return` and evaluate directly to the resulting value."
+                .to_string(),
+        );
+    }
+
+    // Rust `::` path syntax.
+    if candidate_source.contains("::") {
+        if candidate_source.contains("std::")
+            || candidate_source.contains("core::")
+            || candidate_source.contains("alloc::")
+        {
+            return Some(
+                "Remove `std::`/`core::`/`alloc::` host calls; only pure Axiom expressions or declared `with [...]` effects are allowed."
+                    .to_string(),
+            );
+        }
+        return Some(
+            "Use dot syntax instead of `::` for enum variants (e.g. `Enum.Variant`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`)."
+                .to_string(),
+        );
+    }
+
+    // Rust tuple match or match guard (t06).
+    if has_tuple_match(candidate_source) {
+        return Some(
+            "Axiom `match` takes a single value (no tuple matching `match (a, b)`); use nested `match a { ... => match b { ... } }`."
+                .to_string(),
+        );
+    }
+    if has_match_guard(candidate_source) {
+        return Some(
+            "Axiom does not support `match` guards (`Pat if cond =>`); put `if cond { ... } else { ... }` inside the match arm body."
+                .to_string(),
+        );
+    }
+
+    // Record pattern destructuring inside `match`.
+    if msg_lower.contains("record pattern destructuring") {
+        return Some(
+            "Axiom does not support record destructuring in `match`; access fields with dot syntax (`v.field`)."
+                .to_string(),
+        );
+    }
+
+    // Rust trailing two-dot spread `..base` (t01, t06, t07).
+    if has_trailing_two_dot_spread(candidate_source) {
+        return Some(
+            "Use leading three-dot spread syntax for record updates: `Type { ...base, field: val }` or `{ ...base, field: val }` (not trailing `..base`)."
+                .to_string(),
+        );
+    }
+
+    // Record update `ty_name` / base type mismatch (t01).
+    if msg_lower.contains("record update type mismatch")
+        || msg_lower.contains("unknown record type")
+        || msg_lower.contains("non-record type")
+        || msg_lower.contains("is an enum, not a record")
+    {
+        return Some(
+            "Match the record update type prefix to the base record type (`Type { ...base, field: val }`), or construct the target record explicitly with all required fields."
+                .to_string(),
+        );
+    }
+
+    // `if ... then ...` / missing braces / missing `else`.
+    if has_rust_if_then(candidate_source)
+        || msg_lower.contains("not `then`")
+        || msg_lower.contains("expected `else`")
+        || msg_lower.contains("expected `if` or `{` after `else`")
+    {
+        return Some(
+            "Pure `if` expressions require braces and an `else` branch: `if cond { a } else { b }` (never `if ... then ...`)."
+                .to_string(),
+        );
+    }
+
+    // Semicolon `;` instead of comma `,` between `match` arms.
+    if has_semicolon_between_match_arms(candidate_source)
+        || (candidate_source.contains("match") && msg_lower.contains("expected `,`"))
+    {
+        return Some(
+            "Separate `match` arms with commas `,` (not semicolons `;`): `match x { Pat => a, _ => b }`."
+                .to_string(),
+        );
+    }
+
+    // Decimal / Int / Float mismatch or missing `d` suffix (t01, t02, t06, t07).
+    if msg_lower.contains("decimal")
+        || msg_lower.contains("float")
+        || (msg_lower.contains("multiply or divide"))
+    {
+        return Some(
+            "Use the `d` suffix for Decimal literals (e.g. `0.0d`); never mix Decimal with Float, and only use `*`/`/` (or `mul_div_floor(a, b, c)`) between Decimal and Int."
+                .to_string(),
+        );
+    }
+
+    // Unqualified enum variant or unknown identifier / qualified type.
+    if msg_lower.contains("unknown identifier")
+        || msg_lower.contains("unknown variable")
+        || msg_lower.contains("unresolved qualified type")
+        || msg_lower.contains("bare `some`")
+        || msg_lower.contains("bare `ok`")
+        || msg_lower.contains("bare `err`")
+        || msg_lower.contains("bare `none`")
+        || msg_lower.contains("variant")
+    {
+        return Some(
+            "Qualify enum variants and namespaced types with dot syntax (e.g. `EnumType.Variant`, `Alias.Enum.Variant`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`)."
+                .to_string(),
+        );
+    }
+
+    None
 }
 
 /// Errors that prevent a worker submission or final module assembly.
@@ -2005,5 +2401,230 @@ mod tests {
             outcome.to_dto("body").proved,
             "expected type-prefixed record update to prove"
         );
+    }
+
+    #[test]
+    fn diagnose_pool_error_hint_covers_all_common_llm_traps() {
+        let parse_err = |msg: &str| {
+            PoolError::Parse(ParseError {
+                line: 1,
+                column: 1,
+                message: msg.to_string(),
+            })
+        };
+
+        // 1. Ghost function call in non-ghost body (t01, t02, t06, t07).
+        let ghost_hint = diagnose_pool_error_hint(
+            &PoolError::TypeError(
+                "in `calc`: cannot call ghost function `tier_rate_bps` from a non-ghost function body".into(),
+            ),
+            "tier_rate_bps(tier, amount)",
+        )
+        .expect("ghost hint");
+        assert!(ghost_hint.contains("ghost fn") && ghost_hint.contains("inline"));
+
+        // 2. Rust `::` path syntax.
+        let path_hint = diagnose_pool_error_hint(&parse_err("unexpected token `:`"), "Tier::Gold")
+            .expect("path hint");
+        assert!(path_hint.contains("dot syntax") && path_hint.contains("Option.Some"));
+
+        // 3. Tuple match (t06).
+        let tuple_hint = diagnose_pool_error_hint(
+            &parse_err("unexpected token `,`"),
+            "match (e.state, event) { _ => e }",
+        )
+        .expect("tuple match hint");
+        assert!(tuple_hint.contains("single value") && tuple_hint.contains("nested `match a"));
+
+        // 4. Match guard (t06).
+        let guard_hint = diagnose_pool_error_hint(
+            &parse_err("expected `=>`"),
+            "match x {\n  v if v > 0 => v,\n  _ => 0\n}",
+        )
+        .expect("match guard hint");
+        assert!(guard_hint.contains("guard") && guard_hint.contains("if cond {"));
+
+        // 5. Rust trailing two-dot spread (t01, t06, t07).
+        let spread_hint = diagnose_pool_error_hint(
+            &parse_err("expected field name"),
+            "Escrow { held: 10.0d, ..e }",
+        )
+        .expect("spread hint");
+        assert!(spread_hint.contains("...base"));
+
+        // 6. Range syntax `0..n` inside forall must NOT trigger struct spread hint.
+        let range_hint = diagnose_pool_error_hint(
+            &parse_err("unexpected token `:`"),
+            "forall i in 0..len(xs) { xs[i] >= 0 }",
+        );
+        assert!(range_hint.is_none());
+
+        // 7. `if ... then ...`.
+        let if_hint = diagnose_pool_error_hint(
+            &parse_err("expected `{`, not `then`"),
+            "if x > 0 then 1 else 0",
+        )
+        .expect("if then hint");
+        assert!(if_hint.contains("if cond { a } else { b }"));
+
+        // 8. Semicolon between match arms.
+        let semi_hint =
+            diagnose_pool_error_hint(&parse_err("expected `,`"), "match x { 0 => 1; _ => 2 }")
+                .expect("semicolon match arm hint");
+        assert!(semi_hint.contains("commas"));
+
+        // 9. Decimal/Int/Float mismatch.
+        let dec_hint = diagnose_pool_error_hint(
+            &PoolError::TypeError(
+                "cannot apply `Add` between `Decimal` and `Int`: Decimal and Int may only be mixed with Multiply or Divide".into(),
+            ),
+            "price + 1",
+        )
+        .expect("decimal hint");
+        assert!(dec_hint.contains("0.0d") && dec_hint.contains("mul_div_floor"));
+
+        // 10. Record update type mismatch (t01).
+        let rec_hint = diagnose_pool_error_hint(
+            &PoolError::TypeError(
+                "record update type mismatch: expected `V2.Account`, got base of type `V1.Account`"
+                    .into(),
+            ),
+            "V2.Account { ...old, reserve: 0.0d }",
+        )
+        .expect("record update hint");
+        assert!(rec_hint.contains("base record type"));
+
+        // 11. Undeclared effect vs external std:: call.
+        let eff_hint = diagnose_pool_error_hint(
+            &PoolError::EffectViolation(
+                "function `reserve` requires effect `AuditLog` through `AuditLog.record` but does not declare it".into(),
+            ),
+            "AuditLog.record(1)",
+        )
+        .expect("effect hint");
+        assert!(eff_hint.contains("with [...]"));
+
+        let ext_hint = diagnose_pool_error_hint(
+            &PoolError::EffectViolation(
+                "function `reserve` makes disallowed external host call `std::fs::read` without an effect wrapper".into(),
+            ),
+            "std::fs::read(1)",
+        )
+        .expect("external call hint");
+        assert!(ext_hint.contains("std::"));
+
+        // 12. Candidate contains hole.
+        let hole_hint =
+            diagnose_pool_error_hint(&PoolError::CandidateContainsHole("h".into()), "?other")
+                .expect("hole hint");
+        assert!(hole_hint.contains("?hole"));
+
+        // 13. `fn` wrapper and `return` statement.
+        let fn_hint = diagnose_pool_error_hint(
+            &parse_err("unexpected keyword `fn`"),
+            "fn foo(x: Int) { x }",
+        )
+        .expect("fn wrapper hint");
+        assert!(fn_hint.contains("raw pure Axiom expression"));
+
+        let ret_hint =
+            diagnose_pool_error_hint(&parse_err("unexpected identifier"), "return x + 1")
+                .expect("return hint");
+        assert!(ret_hint.contains("remove `return`"));
+
+        // 14. Unqualified variant / unknown identifier.
+        let qual_hint = diagnose_pool_error_hint(
+            &PoolError::TypeError("unknown identifier `Pending`".into()),
+            "Pending",
+        )
+        .expect("qualify hint");
+        assert!(qual_hint.contains("EnumType.Variant"));
+    }
+
+    #[test]
+    fn submit_outcome_dto_from_pool_error_classifies_candidate_vs_infra() {
+        let parse_dto = SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::Parse(ParseError {
+                line: 1,
+                column: 10,
+                message: "expected `{`, not `then`".into(),
+            }),
+            "if x > 0 then 1 else 0",
+        )
+        .expect("parse error must convert to DTO");
+        assert_eq!(parse_dto.status, SubmitStatus::Rejected);
+        assert!(!parse_dto.proved);
+        assert_eq!(parse_dto.error_kind.as_deref(), Some("parse_error"));
+        assert!(parse_dto.repair_hint.is_some());
+
+        let type_dto = SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::TypeError(
+                "cannot call ghost function `g` from a non-ghost function body".into(),
+            ),
+            "g(x)",
+        )
+        .expect("type error must convert to DTO");
+        assert_eq!(type_dto.error_kind.as_deref(), Some("type_error"));
+        assert!(type_dto.repair_hint.is_some());
+
+        let eff_dto = SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::EffectViolation("requires effect `Log`".into()),
+            "Log.write(1)",
+        )
+        .expect("effect error must convert to DTO");
+        assert_eq!(eff_dto.error_kind.as_deref(), Some("effect_violation"));
+
+        let hole_dto = SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::CandidateContainsHole("h0".into()),
+            "?h0",
+        )
+        .expect("candidate hole error must convert to DTO");
+        assert_eq!(
+            hole_dto.error_kind.as_deref(),
+            Some("candidate_contains_hole")
+        );
+
+        assert!(
+            SubmitOutcomeDto::from_pool_error("h0", &PoolError::UnknownHole("h0".into()), "1",)
+                .is_none()
+        );
+        assert!(SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::AlreadyResolved("h0".into()),
+            "1",
+        )
+        .is_none());
+        assert!(SubmitOutcomeDto::from_pool_error(
+            "h0",
+            &PoolError::CasFailure("boom".into()),
+            "1",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn from_source_populates_doc_comment_and_prompt_renders_spec_and_mul_div_floor() {
+        let source = r#"
+            /// Computes non-negative clamped value.
+            fn clamp_nonneg(x: Int) -> Int
+                ensures { result >= 0 }
+            {
+                ?clamp_h
+            }
+        "#;
+        let pool = AgentTaskPool::from_source(source).expect("source parses");
+        let task = pool.task_for_hole("clamp_h").expect("task exists");
+        assert_eq!(
+            task.doc_comment.as_deref(),
+            Some("Computes non-negative clamped value.")
+        );
+        let prompt = auto_heal::build_hole_prompt(task, None, None);
+        assert!(prompt.contains("Specification / Doc Comment:"));
+        assert!(prompt.contains("Computes non-negative clamped value."));
+        assert!(prompt.contains("mul_div_floor(a, b, c)"));
     }
 }

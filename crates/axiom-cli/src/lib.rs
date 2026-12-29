@@ -30,7 +30,7 @@ use axiom_ffi_gen::{
     generate_c_abi_rust_glue, generate_c_header, generate_c_header_with_prefix,
     generate_standalone_c_abi_rust_adapter, generate_typescript_bindings_with_options, FfiError,
 };
-use axiom_hole_extractor::{extract_holes, HoleTask};
+use axiom_hole_extractor::{extract_holes, extract_holes_with_sources, HoleTask};
 use axiom_parser::{load_module_with_imports, parse_module, LoadError, ParseError};
 use axiom_smt::{find_z3_executable, generate_smtlib2_with_module, resolve_solver_identity};
 use axiom_transpiler::{transpile_to_rust, TranspileError};
@@ -1868,9 +1868,81 @@ fn export_smt2(file: &Path, output: Option<&Path>) -> Result<(), CliError> {
     Ok(())
 }
 
+fn normalized_relative_path(path: &Path, root_dir: &Path) -> String {
+    let rel = path.strip_prefix(root_dir).unwrap_or(path);
+    rel.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sanitize_prefix_stem(rel_str: &str) -> String {
+    let without_ext = rel_str.strip_suffix(".ax").unwrap_or(rel_str);
+    let mut out = String::with_capacity(without_ext.len() + 2);
+    for ch in without_ext.chars() {
+        if ch == '/' {
+            out.push_str("__");
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || !out.as_bytes()[0].is_ascii_alphabetic() {
+        out.insert_str(0, "m_");
+    }
+    out
+}
+
+fn extract_hole_tasks_with_sources(
+    entry_file: &Path,
+    module: &axiom_ast::Module,
+    loaded_paths: &[PathBuf],
+) -> Vec<HoleTask> {
+    let canonical_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+    let root_dir = canonical_entry
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut owned_sources: Vec<(String, Option<String>)> = Vec::new();
+    let mut entry_source: Option<String> = None;
+
+    for path in loaded_paths {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        if path == &canonical_entry {
+            entry_source = Some(src);
+        } else {
+            let rel_str = normalized_relative_path(path, &root_dir);
+            let stem = sanitize_prefix_stem(&rel_str);
+            owned_sources.push((src, Some(stem)));
+        }
+    }
+    if entry_source.is_none() {
+        if let Ok(src) = fs::read_to_string(entry_file) {
+            entry_source = Some(src);
+        }
+    }
+    // Entry file gets `None` prefix and runs last so it overrides any unprefixed collision.
+    if let Some(src) = entry_source {
+        owned_sources.push((src, None));
+    }
+
+    let source_refs: Vec<(&str, Option<&str>)> = owned_sources
+        .iter()
+        .map(|(src, prefix)| (src.as_str(), prefix.as_deref()))
+        .collect();
+    extract_holes_with_sources(module, &source_refs)
+}
+
 fn extract(file: &Path, out_dir: Option<&Path>) -> Result<(), CliError> {
-    let (module, _) = load_module_for_cli(file)?;
-    let tasks = extract_holes(&module);
+    let (module, loaded_paths) = load_module_for_cli(file)?;
+    let tasks = extract_hole_tasks_with_sources(file, &module, &loaded_paths);
 
     if let Some(out_dir) = out_dir {
         write_hole_tasks(out_dir, &tasks)?;
@@ -2236,9 +2308,34 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     file.display()
                 );
             }
-            let outcome = pool
-                .submit_solution_with_outcome(&hole, &solution_expr, "axiom-worker")
-                .map_err(CliError::Pool)?;
+            let outcome =
+                match pool.submit_solution_with_outcome(&hole, &solution_expr, "axiom-worker") {
+                    Ok(outcome) => outcome,
+                    Err(pool_err) => {
+                        if json {
+                            if let Some(dto) = axiom_agent_pool::SubmitOutcomeDto::from_pool_error(
+                                &hole,
+                                &pool_err,
+                                &solution_expr,
+                            ) {
+                                let json_str = serde_json::to_string_pretty(&dto)
+                                    .map_err(CliError::Serialize)?;
+                                println!("{json_str}");
+                                return Err(CliError::HoleVerificationRejected(
+                                    dto.reason.unwrap_or_else(|| pool_err.to_string()),
+                                ));
+                            }
+                        } else if let Some(hint) =
+                            axiom_agent_pool::diagnose_pool_error_hint(&pool_err, &solution_expr)
+                        {
+                            eprintln!("Repair hint: {hint}");
+                            return Err(CliError::HoleVerificationRejected(format!(
+                                "{pool_err}\nRepair hint: {hint}"
+                            )));
+                        }
+                        return Err(CliError::Pool(pool_err));
+                    }
+                };
 
             let dto = outcome.to_dto(&hole);
             render_submit_outcome(&dto, json, strict)
@@ -2597,6 +2694,9 @@ fn render_submit_outcome(
             }
         }
         print_failed_obligations(&dto.failed_obligations, "");
+        if let Some(hint) = &dto.repair_hint {
+            println!("Repair hint: {hint}");
+        }
     }
 
     match dto.status {

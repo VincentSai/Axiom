@@ -103,6 +103,10 @@ type Event =
 - **Z3 `Seq` 理论编码与 `List<Record>` 不变式**：SMT 编码器使用 Z3 `Seq` 理论对有界 `List<T>` 进行编码，自动将 `Record` 类型不变式递归传播到 `List<Record>` 元素，并为每次 `xs[i]` 索引生成 `ObligationKind::IndexOutOfBounds` 证明义务（`0 <= i && i < len(xs)`）。
 - **Fail-Closed 限制**：`List<Float>` 与 `List<String>` 在契约验证下 Fail-Closed 跳过（`Skipped`）。
 
+#### 溢出安全缩放除法内建 `mul_div_floor` (Profile `v16`)
+- `mul_div_floor(a, b, c)` 计算精确的 `floor(a * b / c)`，签名支持 `(Int, Int, Int) -> Int` 与 `(Decimal, Int, Int) -> Decimal`（返回类型与首个参数 `a` 相同，要求 `c > 0`），可在纯函数体、`requires`、`ensures`、`invariant` 与 `ghost fn` 中使用（若用户函数或局部变量同名则按遮蔽处理）。
+- SMT-LIB2 编码为精确数学整数除法 `(div (* a_smt b_smt) c_smt)`，并发出 `ObligationKind::DivByZero`（`c > 0`）与受 `c > 0` 保护的 64 位 `ObligationKind::Overflow` 安全义务；Rust 转译为无警告的 `i128::div_euclid` 计算块并附带 `debug_assert!` 保护。
+
 ### 2.3 重复声明检查 (Duplicate-Declaration Rules)
 静态类型检查器（`crates/axiom-diagnostics/src/typecheck.rs`）在验证前强制拒绝模块内的重复声明（返回 `TypeError`）：
 - **类型命名空间**：`Record` 与 `Enum` 共享同一类型命名空间，不允许重名。
@@ -229,8 +233,8 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
 }
 ```
 
-### 编译器生成的打洞任务描述协议 (`HoleTask` v2 JSON Schema)
-自 `v1.2.0` 起，`HoleTask`（由 `axiom-hole-extractor` 生成）扩展了 4 个按需填充的可选上下文数组（为空时省略），让隔离 Worker 无需读取整仓即可准确填洞：
+### 编译器生成的打洞任务描述协议 (`HoleTask` v3 JSON Schema)
+自 `v1.2.0` 起，`HoleTask`（由 `axiom-hole-extractor` 生成）扩展了按需填充的可选上下文数组（为空时省略）；在 Profile `v16`（`HoleTask` v3）中新增 `doc_comment`（从源码前导注释提取并安全截断至 1,200 字符，支持多文件 `extract_holes_with_sources`）以及基于可达性与类型兼容性的 `available_helpers` 剪枝：
 
 ```json
 {
@@ -266,10 +270,11 @@ fn calculate_tax(income: Decimal, rate: Decimal) -> Decimal
   ],
   "effect_signatures": [],
   "available_helpers": [],
-  "local_bindings": []
+  "local_bindings": [],
+  "doc_comment": "Optional leading specification comment extracted from source"
 }
 ```
-> 注：`type_invariants`、`ghost_helpers`、`type_definitions`、`effect_signatures`、`available_helpers` 与 `local_bindings` 均为可选字段（为空时通过 `skip_serializing_if = "Vec::is_empty"` 省略）。
+> 注：`type_invariants`、`ghost_helpers`、`type_definitions`、`effect_signatures`、`available_helpers`、`local_bindings` 与 `doc_comment` 均为可选字段（为空或缺失时通过 `skip_serializing_if` 省略）。
 
 ---
 
@@ -320,7 +325,7 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.3.1`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v15-option-result-list-and-bidirectional-let`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.3.1`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v16-holetask-v3-and-mul-div-floor`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
 - `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、`import` 声明、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
 - `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--max-mutants <n>] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件（含 `import` 依赖解析）或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--max-mutants <n>` 控制每个函数的最大变异测试数（默认 `10`）；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。
