@@ -5765,7 +5765,7 @@ fn build_ground_seq_witness_shapes(
     shapes
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SExp {
     Atom(String),
     List(Vec<SExp>),
@@ -5884,6 +5884,64 @@ fn sexp_ground_seq_elements(sexp: &SExp) -> Option<Vec<SExp>> {
     None
 }
 
+fn fold_seq_len(arg: SExp) -> SExp {
+    if let Some(elems) = sexp_ground_seq_elements(&arg) {
+        return SExp::Atom(elems.len().to_string());
+    }
+    if let SExp::List(items) = &arg {
+        if items.len() == 4 && items[0].as_atom() == Some("ite") {
+            let cond = items[1].clone();
+            let then_len = fold_seq_len(items[2].clone());
+            let else_len = fold_seq_len(items[3].clone());
+            if then_len == else_len {
+                return then_len;
+            }
+            return SExp::List(vec![SExp::Atom("ite".into()), cond, then_len, else_len]);
+        }
+    }
+    SExp::List(vec![SExp::Atom("seq.len".into()), arg])
+}
+
+fn fold_seq_nth(seq_arg: SExp, idx_arg: SExp) -> SExp {
+    if let Some(elems) = sexp_ground_seq_elements(&seq_arg) {
+        if let Some(idx_str) = idx_arg.as_atom() {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if let Some(elem) = elems.get(idx) {
+                    return elem.clone();
+                }
+            }
+        }
+        if !elems.is_empty() {
+            let mut acc = elems[elems.len() - 1].clone();
+            for (i, elem) in elems[..elems.len() - 1].iter().enumerate().rev() {
+                acc = SExp::List(vec![
+                    SExp::Atom("ite".into()),
+                    SExp::List(vec![
+                        SExp::Atom("=".into()),
+                        idx_arg.clone(),
+                        SExp::Atom(i.to_string()),
+                    ]),
+                    elem.clone(),
+                    acc,
+                ]);
+            }
+            return acc;
+        }
+    }
+    if let SExp::List(items) = &seq_arg {
+        if items.len() == 4 && items[0].as_atom() == Some("ite") {
+            let cond = items[1].clone();
+            let then_nth = fold_seq_nth(items[2].clone(), idx_arg.clone());
+            let else_nth = fold_seq_nth(items[3].clone(), idx_arg);
+            if then_nth == else_nth {
+                return then_nth;
+            }
+            return SExp::List(vec![SExp::Atom("ite".into()), cond, then_nth, else_nth]);
+        }
+    }
+    SExp::List(vec![SExp::Atom("seq.nth".into()), seq_arg, idx_arg])
+}
+
 fn simplify_ground_seq_sexp(sexp: SExp, subs: &HashMap<String, SExp>) -> SExp {
     match sexp {
         SExp::Atom(a) => subs.get(&a).cloned().unwrap_or(SExp::Atom(a)),
@@ -5893,21 +5951,10 @@ fn simplify_ground_seq_sexp(sexp: SExp, subs: &HashMap<String, SExp>) -> SExp {
                 .map(|it| simplify_ground_seq_sexp(it, subs))
                 .collect();
             if simplified.len() == 2 && simplified[0].as_atom() == Some("seq.len") {
-                if let Some(elems) = sexp_ground_seq_elements(&simplified[1]) {
-                    return SExp::Atom(elems.len().to_string());
-                }
+                return fold_seq_len(simplified[1].clone());
             }
             if simplified.len() == 3 && simplified[0].as_atom() == Some("seq.nth") {
-                if let (Some(elems), Some(idx_str)) = (
-                    sexp_ground_seq_elements(&simplified[1]),
-                    simplified[2].as_atom(),
-                ) {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        if let Some(elem) = elems.get(idx) {
-                            return elem.clone();
-                        }
-                    }
-                }
+                return fold_seq_nth(simplified[1].clone(), simplified[2].clone());
             }
             SExp::List(simplified)
         }

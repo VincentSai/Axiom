@@ -373,10 +373,23 @@ fn check_precondition_vacuity_with_runner(
                 func.name, reason
             )))
         }
-        Err(err) => Err(SmtResult::Unknown(format!(
-            "Vacuity check solver error for `{}`: {}. Aborting to prevent vacuous proof.",
-            func.name, err
-        ))),
+        Err(err) => {
+            if err.contains("timed out") {
+                if let Ok(witness_queries) =
+                    generate_bounded_seq_precondition_witness_queries(func, Some(module), 2)
+                {
+                    for witness_query in witness_queries {
+                        if let Ok(Z3Result::Sat(_)) = run_query(&witness_query) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err(SmtResult::Unknown(format!(
+                "Vacuity check solver error for `{}`: {}. Aborting to prevent vacuous proof.",
+                func.name, err
+            )))
+        }
     }
 }
 

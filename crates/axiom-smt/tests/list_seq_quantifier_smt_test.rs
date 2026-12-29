@@ -955,3 +955,92 @@ fn vacuous_nested_list_precondition_still_rejected() {
         "expected VacuousContract for impossible_matrix, got {res:?}, obs={obs:?}"
     );
 }
+
+#[test]
+fn bounded_seq_precondition_witness_folds_symbolic_nested_indexing() {
+    let z3 = find_z3_executable().expect("Z3 executable is required");
+    let src = r#"
+        fn nested_cell(matrix: List<List<Int>>, r: Int, c: Int) -> Int
+            requires {
+                r >= 0,
+                r < len(matrix),
+                c >= 0,
+                c < len(matrix[r]),
+            }
+            ensures { result == matrix[r][c] }
+        {
+            matrix[r][c]
+        }
+
+        fn nested_cell_pos(matrix: List<List<Int>>, r: Int, c: Int) -> Int
+            requires {
+                r >= 0,
+                r < len(matrix),
+                c >= 0,
+                c < len(matrix[r]),
+                matrix[r][c] > 0,
+            }
+            ensures { result > 0 }
+        {
+            matrix[r][c]
+        }
+    "#;
+    let module = parse_module(src).expect("parse symbolic nested indexing module");
+    for f in &module.functions {
+        let queries = generate_bounded_seq_precondition_witness_queries(f, Some(&module), 2)
+            .unwrap_or_else(|e| panic!("generate witness queries for `{}`: {e}", f.name));
+        assert!(
+            !queries.is_empty(),
+            "expected witness queries for `{}`",
+            f.name
+        );
+        for q in &queries {
+            assert!(
+                !q.contains("(forall "),
+                "witness query for `{}` must be quantifier-free, got:\n{q}",
+                f.name
+            );
+        }
+        let q0 = &queries[0];
+        assert!(
+            !q0.contains("seq.nth") && !q0.contains("seq.len"),
+            "first witness query for `{}` must fold symbolic seq.nth/seq.len, got:\n{q0}",
+            f.name
+        );
+        let q0_res = run_z3_query(&z3, q0).expect("run Z3 on first witness query");
+        assert!(
+            matches!(q0_res, Z3Result::Sat(_)),
+            "expected Sat on first witness query for `{}`, got {q0_res:?}\n{q0}",
+            f.name
+        );
+
+        let (res, obs) = verify_function_with_obligations(f, &module);
+        assert!(
+            res.is_proved(),
+            "expected `{}` Proved, got {res:?}, obs={obs:?}",
+            f.name
+        );
+    }
+
+    let vac_src = r#"
+        fn vacuous_nested_cell(matrix: List<List<Int>>, r: Int, c: Int) -> Int
+            requires {
+                r >= 0,
+                r < len(matrix),
+                c >= 0,
+                c < len(matrix[r]),
+                matrix[r][c] > 0,
+                matrix[r][c] < 0,
+            }
+            ensures { result == 0 }
+        {
+            0
+        }
+    "#;
+    let vac_mod = parse_module(vac_src).expect("parse vacuous symbolic nested module");
+    let (vac_res, vac_obs) = verify_function_with_obligations(&vac_mod.functions[0], &vac_mod);
+    assert!(
+        matches!(vac_res, SmtResult::VacuousContract { .. }),
+        "expected VacuousContract for vacuous_nested_cell, got {vac_res:?}, obs={vac_obs:?}"
+    );
+}
