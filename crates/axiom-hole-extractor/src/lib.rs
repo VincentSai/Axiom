@@ -1,6 +1,6 @@
 //! Extraction of structured implementation tasks from Axiom holes.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, TypeEnv,
@@ -10,6 +10,7 @@ use axiom_parser::{parse_module, ParseError};
 use serde::{Deserialize, Serialize};
 
 const HOLE_TASK_SCHEMA: &str = "https://axiom-lang.org/schemas/hole-task.json";
+const MAX_DOC_COMMENT_CHARS: usize = 1200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoleParameter {
@@ -79,6 +80,8 @@ pub struct HoleTask {
     pub available_helpers: Vec<HelperFunctionContext>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_bindings: Vec<HoleParameter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_comment: Option<String>,
 }
 
 impl HoleTask {
@@ -97,6 +100,41 @@ struct HoleOccurrence<'a> {
 }
 
 pub fn extract_holes(module: &Module) -> Vec<HoleTask> {
+    extract_holes_internal(module, None)
+}
+
+pub fn extract_holes_with_sources(
+    module: &Module,
+    sources: &[(&str, Option<&str>)],
+) -> Vec<HoleTask> {
+    let mut doc_comments: HashMap<String, String> = HashMap::new();
+    for &(source, prefix) in sources {
+        let file_docs = extract_function_doc_comments(source);
+        match prefix {
+            Some(prefix) => {
+                for (name, doc) in file_docs {
+                    doc_comments.insert(format!("{prefix}__{name}"), doc.clone());
+                    doc_comments.entry(name).or_insert(doc);
+                }
+            }
+            None => {
+                for (name, doc) in file_docs {
+                    doc_comments.insert(name, doc);
+                }
+            }
+        }
+    }
+    extract_holes_internal(module, Some(&doc_comments))
+}
+
+pub fn extract_holes_from_source(source: &str) -> Result<Vec<HoleTask>, ParseError> {
+    parse_module(source).map(|module| extract_holes_with_sources(&module, &[(source, None)]))
+}
+
+fn extract_holes_internal(
+    module: &Module,
+    doc_comments: Option<&HashMap<String, String>>,
+) -> Vec<HoleTask> {
     module
         .functions
         .iter()
@@ -111,16 +149,265 @@ pub fn extract_holes(module: &Module) -> Vec<HoleTask> {
                 &mut scopes,
                 &mut occurrences,
             );
+            let doc_comment = doc_comments.and_then(|docs| docs.get(&function.name).cloned());
             occurrences
                 .into_iter()
-                .map(|occ| build_task(module, function, occ.hole_id, occ.local_bindings))
+                .map(|occ| {
+                    build_task(
+                        module,
+                        function,
+                        occ.hole_id,
+                        occ.local_bindings,
+                        doc_comment.clone(),
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .collect()
 }
 
-pub fn extract_holes_from_source(source: &str) -> Result<Vec<HoleTask>, ParseError> {
-    parse_module(source).map(|module| extract_holes(&module))
+pub fn extract_function_doc_comments(source: &str) -> HashMap<String, String> {
+    let mut file_top_lines: Vec<String> = Vec::new();
+    let mut file_top_started = false;
+    let mut file_top_done = false;
+    let mut pending_comments: Vec<String> = Vec::new();
+    let mut direct_docs: HashMap<String, String> = HashMap::new();
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut in_block_comment = false;
+    let mut brace_depth: usize = 0;
+
+    for line in source.lines() {
+        let mut current = line;
+        loop {
+            if in_block_comment {
+                if let Some((inner, after)) = current.split_once("*/") {
+                    let cleaned = strip_block_interior(inner);
+                    if !file_top_done {
+                        file_top_started = true;
+                        file_top_lines.push(cleaned.to_string());
+                    }
+                    pending_comments.push(cleaned.to_string());
+                    in_block_comment = false;
+                    let after_trimmed = after.trim();
+                    if after_trimmed.is_empty() {
+                        break;
+                    }
+                    current = after_trimmed;
+                    continue;
+                } else {
+                    let cleaned = strip_block_interior(current);
+                    if !file_top_done {
+                        file_top_started = true;
+                        file_top_lines.push(cleaned.to_string());
+                    }
+                    pending_comments.push(cleaned.to_string());
+                    break;
+                }
+            }
+
+            let trimmed = current.trim();
+            if trimmed.is_empty() {
+                if file_top_started && !file_top_done {
+                    file_top_done = true;
+                }
+                pending_comments.clear();
+                break;
+            }
+
+            if let Some(comment) = strip_line_comment(trimmed) {
+                if !file_top_done {
+                    file_top_started = true;
+                    file_top_lines.push(comment.to_string());
+                }
+                pending_comments.push(comment.to_string());
+                break;
+            }
+
+            if let Some(after_open) = trimmed.strip_prefix("/*") {
+                let rest = if after_open.starts_with('*') && !after_open.starts_with("*/") {
+                    after_open.strip_prefix('*').unwrap_or(after_open)
+                } else {
+                    after_open
+                };
+                if let Some((inner, after)) = rest.split_once("*/") {
+                    let cleaned = inner.strip_prefix(' ').unwrap_or(inner).trim_end();
+                    if !file_top_done {
+                        file_top_started = true;
+                        file_top_lines.push(cleaned.to_string());
+                    }
+                    pending_comments.push(cleaned.to_string());
+                    let after_trimmed = after.trim();
+                    if after_trimmed.is_empty() {
+                        break;
+                    }
+                    current = after_trimmed;
+                    continue;
+                } else {
+                    in_block_comment = true;
+                    let cleaned = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+                    if !file_top_done {
+                        file_top_started = true;
+                        file_top_lines.push(cleaned.to_string());
+                    }
+                    pending_comments.push(cleaned.to_string());
+                    break;
+                }
+            }
+
+            file_top_done = true;
+            if brace_depth == 0 {
+                if let Some(fn_name) = parse_fn_decl_name(trimmed) {
+                    if let Some(doc) = clean_doc_comment(&pending_comments) {
+                        direct_docs.insert(fn_name.clone(), doc);
+                    }
+                    if !fn_names.contains(&fn_name) {
+                        fn_names.push(fn_name);
+                    }
+                }
+            }
+            pending_comments.clear();
+            update_brace_depth_and_block_comment(trimmed, &mut brace_depth, &mut in_block_comment);
+            break;
+        }
+    }
+
+    let file_top_doc = clean_doc_comment(&file_top_lines);
+    let mut result = HashMap::new();
+    for fn_name in fn_names {
+        if let Some(direct) = direct_docs.remove(&fn_name) {
+            result.insert(fn_name, direct);
+        } else if let Some(top) = &file_top_doc {
+            result.insert(fn_name, top.clone());
+        }
+    }
+    result
+}
+
+fn strip_line_comment(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("///") {
+        Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end())
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        Some(rest.strip_prefix(' ').unwrap_or(rest).trim_end())
+    } else {
+        None
+    }
+}
+
+fn strip_block_interior(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let without_star = if let Some(rest) = trimmed.strip_prefix('*') {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else {
+        trimmed
+    };
+    without_star.trim_end()
+}
+
+fn is_decorative_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| matches!(c, '=' | '-' | '*'))
+}
+
+fn clean_doc_comment(raw_lines: &[String]) -> Option<String> {
+    let mut lines: Vec<&str> = raw_lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !is_decorative_separator(line))
+        .collect();
+
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return None;
+    }
+
+    let joined = lines.join("\n");
+    if joined.chars().count() > MAX_DOC_COMMENT_CHARS {
+        let mut truncated: String = joined.chars().take(MAX_DOC_COMMENT_CHARS - 3).collect();
+        let trimmed_len = truncated.trim_end().len();
+        truncated.truncate(trimmed_len);
+        truncated.push_str("...");
+        Some(truncated)
+    } else {
+        Some(joined)
+    }
+}
+
+fn parse_fn_decl_name(trimmed: &str) -> Option<String> {
+    let rest = trimmed
+        .strip_prefix("pub")
+        .and_then(|s| s.strip_prefix(char::is_whitespace))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let rest = rest.strip_prefix("fn")?;
+    let rest = rest.strip_prefix(char::is_whitespace)?.trim_start();
+    let name_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    let after = rest[name_len..].trim_start();
+    if after.starts_with('(') {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn update_brace_depth_and_block_comment(
+    line: &str,
+    brace_depth: &mut usize,
+    in_block_comment: &mut bool,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_string = true,
+            b'{' => *brace_depth += 1,
+            b'}' => *brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
 }
 
 fn build_task(
@@ -128,13 +415,48 @@ fn build_task(
     function: &FunctionDecl,
     hole_id: &str,
     local_bindings: Vec<HoleParameter>,
+    doc_comment: Option<String>,
 ) -> HoleTask {
     let (type_invariants, invariant_exprs) = collect_type_invariants(module, function);
-    let ghost_helpers = collect_ghost_helpers(module, function, &invariant_exprs);
-    let type_definitions =
+    let (ghost_helpers, ghost_decls) = collect_ghost_helpers(module, function, &invariant_exprs);
+    let (mut type_definitions, mut emitted_types, mut seen_candidates) =
         collect_type_definitions(module, function, &invariant_exprs, &local_bindings);
+    let mut reachable_custom_types = emitted_types.clone();
+    let mut extra_type_names = Vec::new();
+    for param in &function.params {
+        collect_custom_type_names(&param.ty, &mut HashSet::new(), &mut extra_type_names);
+    }
+    collect_custom_type_names(
+        &function.return_type,
+        &mut HashSet::new(),
+        &mut extra_type_names,
+    );
+    for binding in &local_bindings {
+        let mut raw_names = Vec::new();
+        collect_type_names_from_raw(&binding.r#type, &mut HashSet::new(), &mut raw_names);
+        for name in raw_names {
+            if !is_builtin_type_name(&name) {
+                extra_type_names.push(name);
+            }
+        }
+    }
+    reachable_custom_types.extend(extra_type_names);
+
     let effect_signatures = collect_effect_signatures(module, function);
-    let available_helpers = collect_available_helpers(module, function);
+    let (available_helpers, retained_helper_decls) = collect_available_helpers(
+        module,
+        function,
+        &invariant_exprs,
+        &ghost_decls,
+        &reachable_custom_types,
+    );
+    expand_type_definitions_from_helpers(
+        module,
+        &retained_helper_decls,
+        &mut seen_candidates,
+        &mut emitted_types,
+        &mut type_definitions,
+    );
     HoleTask {
         schema: HOLE_TASK_SCHEMA.into(),
         hole_id: hole_id.into(),
@@ -159,6 +481,7 @@ fn build_task(
         effect_signatures,
         available_helpers,
         local_bindings,
+        doc_comment,
     }
 }
 
@@ -179,6 +502,26 @@ fn collect_type_names_from_raw(raw: &str, seen: &mut HashSet<String>, out: &mut 
             if seen.insert(ident.to_string()) {
                 out.push(ident.to_string());
             }
+        }
+    }
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Option" | "Result" | "List" | "Int" | "Float" | "Decimal" | "Bool" | "String" | "Unit"
+    )
+}
+
+fn collect_custom_type_names(ty: &Type, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    let Type::Custom(raw) = ty else {
+        return;
+    };
+    let mut all = Vec::new();
+    collect_type_names_from_raw(raw, &mut HashSet::new(), &mut all);
+    for name in all {
+        if !is_builtin_type_name(&name) && seen.insert(name.clone()) {
+            out.push(name);
         }
     }
 }
@@ -273,12 +616,55 @@ fn format_type_def(def: &TypeDef) -> TypeDefinitionContext {
     }
 }
 
+fn expand_type_definitions_queue(
+    module: &Module,
+    initial: Vec<String>,
+    seen_candidates: &mut HashSet<String>,
+    emitted: &mut HashSet<String>,
+    defs: &mut Vec<TypeDefinitionContext>,
+) {
+    let mut queue: VecDeque<String> = initial.into_iter().collect();
+
+    while let Some(type_name) = queue.pop_front() {
+        if let Some(def) = module.types.iter().find(|d| type_def_name(d) == type_name) {
+            if !emitted.insert(type_name) {
+                continue;
+            }
+            defs.push(format_type_def(def));
+
+            let mut nested = Vec::new();
+            match def {
+                TypeDef::Record {
+                    fields, invariants, ..
+                } => {
+                    for field in fields {
+                        collect_referenced_type_names(&field.ty, seen_candidates, &mut nested);
+                    }
+                    for inv in invariants {
+                        collect_expr_type_candidates(inv, seen_candidates, &mut nested);
+                    }
+                }
+                TypeDef::Enum { variants, .. } => {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            collect_referenced_type_names(&field.ty, seen_candidates, &mut nested);
+                        }
+                    }
+                }
+            }
+            for name in nested {
+                queue.push_back(name);
+            }
+        }
+    }
+}
+
 fn collect_type_definitions(
     module: &Module,
     function: &FunctionDecl,
     invariant_exprs: &[&Expr],
     local_bindings: &[HoleParameter],
-) -> Vec<TypeDefinitionContext> {
+) -> (Vec<TypeDefinitionContext>, HashSet<String>, HashSet<String>) {
     let mut seen_candidates = HashSet::new();
     let mut initial = Vec::new();
 
@@ -299,48 +685,34 @@ fn collect_type_definitions(
         collect_type_names_from_raw(&binding.r#type, &mut seen_candidates, &mut initial);
     }
 
-    let mut queue: VecDeque<String> = initial.into_iter().collect();
     let mut emitted = HashSet::new();
     let mut defs = Vec::new();
+    expand_type_definitions_queue(
+        module,
+        initial,
+        &mut seen_candidates,
+        &mut emitted,
+        &mut defs,
+    );
 
-    while let Some(type_name) = queue.pop_front() {
-        if let Some(def) = module.types.iter().find(|d| type_def_name(d) == type_name) {
-            if !emitted.insert(type_name) {
-                continue;
-            }
-            defs.push(format_type_def(def));
+    (defs, emitted, seen_candidates)
+}
 
-            let mut nested = Vec::new();
-            match def {
-                TypeDef::Record {
-                    fields, invariants, ..
-                } => {
-                    for field in fields {
-                        collect_referenced_type_names(&field.ty, &mut seen_candidates, &mut nested);
-                    }
-                    for inv in invariants {
-                        collect_expr_type_candidates(inv, &mut seen_candidates, &mut nested);
-                    }
-                }
-                TypeDef::Enum { variants, .. } => {
-                    for variant in variants {
-                        for field in &variant.fields {
-                            collect_referenced_type_names(
-                                &field.ty,
-                                &mut seen_candidates,
-                                &mut nested,
-                            );
-                        }
-                    }
-                }
-            }
-            for name in nested {
-                queue.push_back(name);
-            }
+fn expand_type_definitions_from_helpers(
+    module: &Module,
+    helpers: &[&FunctionDecl],
+    seen_candidates: &mut HashSet<String>,
+    emitted: &mut HashSet<String>,
+    defs: &mut Vec<TypeDefinitionContext>,
+) {
+    let mut initial = Vec::new();
+    for helper in helpers {
+        for param in &helper.params {
+            collect_referenced_type_names(&param.ty, seen_candidates, &mut initial);
         }
+        collect_referenced_type_names(&helper.return_type, seen_candidates, &mut initial);
     }
-
-    defs
+    expand_type_definitions_queue(module, initial, seen_candidates, emitted, defs);
 }
 
 fn collect_effect_signatures(
@@ -397,21 +769,130 @@ fn format_function_signature(function: &FunctionDecl) -> String {
     )
 }
 
-fn collect_available_helpers(
-    module: &Module,
+fn is_pure_helper(candidate: &FunctionDecl, target_fn_name: &str) -> bool {
+    !candidate.is_ghost && candidate.effects.is_empty() && candidate.name != target_fn_name
+}
+
+fn helper_signature_types_compatible(
+    helper: &FunctionDecl,
+    reachable_custom_types: &HashSet<String>,
+) -> bool {
+    let mut custom_types = Vec::new();
+    let mut seen = HashSet::new();
+    for param in &helper.params {
+        collect_custom_type_names(&param.ty, &mut seen, &mut custom_types);
+    }
+    collect_custom_type_names(&helper.return_type, &mut seen, &mut custom_types);
+    custom_types
+        .iter()
+        .all(|name| reachable_custom_types.contains(name))
+}
+
+fn enqueue_pure_helpers<'a>(
+    pure_by_name: &HashMap<&'a str, &'a FunctionDecl>,
+    expr: &Expr,
+    visited: &mut HashSet<&'a str>,
+    queue: &mut VecDeque<&'a FunctionDecl>,
+) {
+    let mut called_names = Vec::new();
+    collect_called_ident_names(expr, &mut called_names);
+    for callee_name in called_names {
+        if let Some(&helper) = pure_by_name.get(callee_name.as_str()) {
+            if visited.insert(helper.name.as_str()) {
+                queue.push_back(helper);
+            }
+        }
+    }
+}
+
+fn collect_available_helpers<'a>(
+    module: &'a Module,
     function: &FunctionDecl,
-) -> Vec<HelperFunctionContext> {
-    module
+    invariant_exprs: &[&Expr],
+    ghost_decls: &[&FunctionDecl],
+    reachable_custom_types: &HashSet<String>,
+) -> (Vec<HelperFunctionContext>, Vec<&'a FunctionDecl>) {
+    let pure_candidates: Vec<&'a FunctionDecl> = module
         .functions
         .iter()
-        .filter(|f| !f.is_ghost && f.effects.is_empty() && f.name != function.name)
-        .map(|f| HelperFunctionContext {
-            name: f.name.clone(),
-            signature: format_function_signature(f),
-            requires: f.requires.iter().map(format_expr).collect(),
-            ensures: f.ensures.iter().map(format_expr).collect(),
-        })
-        .collect()
+        .filter(|f| is_pure_helper(f, &function.name))
+        .collect();
+    let pure_by_name: HashMap<&'a str, &'a FunctionDecl> = pure_candidates
+        .iter()
+        .map(|&f| (f.name.as_str(), f))
+        .collect();
+
+    let mut referenced_helpers: HashSet<&'a str> = HashSet::new();
+    let mut queue: VecDeque<&'a FunctionDecl> = VecDeque::new();
+
+    for req in &function.requires {
+        enqueue_pure_helpers(&pure_by_name, req, &mut referenced_helpers, &mut queue);
+    }
+    for ens in &function.ensures {
+        enqueue_pure_helpers(&pure_by_name, ens, &mut referenced_helpers, &mut queue);
+    }
+    enqueue_pure_helpers(
+        &pure_by_name,
+        &function.body,
+        &mut referenced_helpers,
+        &mut queue,
+    );
+    for inv in invariant_exprs {
+        enqueue_pure_helpers(&pure_by_name, inv, &mut referenced_helpers, &mut queue);
+    }
+    for ghost_fn in ghost_decls {
+        for req in &ghost_fn.requires {
+            enqueue_pure_helpers(&pure_by_name, req, &mut referenced_helpers, &mut queue);
+        }
+        for ens in &ghost_fn.ensures {
+            enqueue_pure_helpers(&pure_by_name, ens, &mut referenced_helpers, &mut queue);
+        }
+        enqueue_pure_helpers(
+            &pure_by_name,
+            &ghost_fn.body,
+            &mut referenced_helpers,
+            &mut queue,
+        );
+    }
+
+    while let Some(helper) = queue.pop_front() {
+        for req in &helper.requires {
+            enqueue_pure_helpers(&pure_by_name, req, &mut referenced_helpers, &mut queue);
+        }
+        for ens in &helper.ensures {
+            enqueue_pure_helpers(&pure_by_name, ens, &mut referenced_helpers, &mut queue);
+        }
+        enqueue_pure_helpers(
+            &pure_by_name,
+            &helper.body,
+            &mut referenced_helpers,
+            &mut queue,
+        );
+    }
+
+    let allow_unreferenced =
+        pure_candidates.len() <= 4 || (function.requires.is_empty() && function.ensures.is_empty());
+
+    let mut contexts = Vec::new();
+    let mut retained_decls = Vec::new();
+    for helper in pure_candidates {
+        let is_referenced = referenced_helpers.contains(helper.name.as_str());
+        let include = is_referenced
+            || (allow_unreferenced
+                && !helper.name.contains("__")
+                && helper_signature_types_compatible(helper, reachable_custom_types));
+        if include {
+            contexts.push(HelperFunctionContext {
+                name: helper.name.clone(),
+                signature: format_function_signature(helper),
+                requires: helper.requires.iter().map(format_expr).collect(),
+                ensures: helper.ensures.iter().map(format_expr).collect(),
+            });
+            retained_decls.push(helper);
+        }
+    }
+
+    (contexts, retained_decls)
 }
 
 fn collect_type_invariants<'a>(
@@ -496,14 +977,15 @@ fn enqueue_ghost_helpers<'a>(
     }
 }
 
-fn collect_ghost_helpers(
-    module: &Module,
+fn collect_ghost_helpers<'a>(
+    module: &'a Module,
     function: &FunctionDecl,
     invariant_exprs: &[&Expr],
-) -> Vec<GhostHelperContext> {
+) -> (Vec<GhostHelperContext>, Vec<&'a FunctionDecl>) {
     let mut visited = HashSet::new();
-    let mut queue: VecDeque<&FunctionDecl> = VecDeque::new();
+    let mut queue: VecDeque<&'a FunctionDecl> = VecDeque::new();
     let mut helpers = Vec::new();
+    let mut decls = Vec::new();
 
     for req in &function.requires {
         enqueue_ghost_helpers(module, req, &mut visited, &mut queue, &mut helpers);
@@ -516,6 +998,7 @@ fn collect_ghost_helpers(
     }
 
     while let Some(ghost_fn) = queue.pop_front() {
+        decls.push(ghost_fn);
         for req in &ghost_fn.requires {
             enqueue_ghost_helpers(module, req, &mut visited, &mut queue, &mut helpers);
         }
@@ -531,7 +1014,7 @@ fn collect_ghost_helpers(
         );
     }
 
-    helpers
+    (helpers, decls)
 }
 
 fn flatten_local_bindings(scopes: &[Vec<HoleParameter>]) -> Vec<HoleParameter> {
