@@ -165,7 +165,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | [`examples/namespaced_demo/main.ax`](examples/namespaced_demo/main.ax) | 別名多檔案模組 | `import "v1.ax" as V1;`、`import "v2.ax" as V2;`、兩階段詞法降級、限定型別/列舉/效應 |
 | [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md) | 15 題真實 LLM 基準 | 5 模型實測 `pass@1` 與修復分類（`gemini-3.5-flash-lite` 15/15、`gpt-5.4-mini` 15/15、`deepseek-chat` 15/15、`gpt-4o-mini` 14/15 [+1 語法修復]、`gpt-4.1-mini` 13/15 [+1 語法修復]） |
 | [`examples/benchmark_ab_v13/REPORT.md`](examples/benchmark_ab_v13/REPORT.md) | 公平 A/B 評測（`Rust + tests` vs. `Axiom + SMT`） | 等預算 8 題 `v1.3` 套件與獨立隱藏驗收測試（`gemini-3.5-flash-lite` 8/8 vs. 8/8；`gpt-4o-mini` 3/8 含 4 FP vs. 7/8 零 FP） |
-| [`examples/benchmark_hole_eval/README.md`](examples/benchmark_hole_eval/README.md) | 三臂 `HoleTask` v3 評測（`T01`–`T10`） | 接入真實 `extract-holes` 與 `pool submit` 的升級前後對照（`gemini-3.5-flash-lite` 7/8→8/8、-22.8% tok；`gpt-4o-mini` 3/8→5/8、-31.8% tok；0 FP / 0 OOS） |
+| [`examples/benchmark_hole_eval/README.md`](examples/benchmark_hole_eval/README.md) | 三臂 `HoleTask` v3 評測（`T01`–`T10`） | 整組升級前後對照（`v3 context + mul_div_floor + repair_hint`，`30k` soft 步間預算；`gemini-3.5-flash-lite` 7/8→8/8、-22.8% tok；`gpt-4o-mini` 3/8→5/8、-31.8% tok；0 FP / 0 OOS） |
 | [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | 金融託管帳本 | `Decimal`、Record `invariant`、`Enum`、`ghost fn`、`if / else` |
 | [`examples/multi_file_ledger/ledger.ax`](examples/multi_file_ledger/ledger.ax) | 多檔案帳本 | `import "types.ax";`、巢狀 Record 不變式、`Enum(Decimal)`、`Record == Record`、條件翻轉變異 |
 | [`examples/rbac_policy.ax`](examples/rbac_policy.ax) | 存取控制 (RBAC) | 非遞迴 `Enum`、Record `invariant`、`match` / `if / else` |

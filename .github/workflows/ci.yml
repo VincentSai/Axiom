@@ -226,3 +226,45 @@ jobs:
           audit-cert: 'true'
           sarif-file: ${{ runner.temp }}/action_dogfood.sarif.json
           upload-sarif: 'false'
+
+  examples-and-benchmarks:
+    name: Examples (Wasm -> TS) & Zero-API Benchmark Validators
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain with wasm32-wasip2
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Z3 SMT Solver (Ubuntu)
+        run: sudo apt-get update && sudo apt-get install -y z3
+
+      - name: Build release Axiom CLI
+        run: cargo build --release -p axiom-cli
+
+      - name: Build and test pure-function Wasm -> TypeScript demo
+        run: |
+          cd examples/wasm_ts_demo
+          npm ci
+          npm run build:wasm
+          npm run typecheck
+          npm test
+
+      - name: Validate zero-API benchmark suites and run offline unit tests
+        run: |
+          python3 examples/benchmark_hole_eval/run_eval.py --validate-suite
+          python3 examples/benchmark_llm/run_benchmark.py --validate-suite
+          python3 -m unittest examples/benchmark_llm/test_run_benchmark.py
+          python3 -m unittest examples/benchmark_ab_v13/test_compare_v2_v3_offline.py examples/benchmark_ab_v13/test_run_ab.py
+          python3 -m unittest examples/benchmark_hole_eval/test_run_eval.py

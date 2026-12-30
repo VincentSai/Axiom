@@ -106,6 +106,42 @@
   - `T01` `HoleTask` JSON 经可达辅助函数剪枝后从 **14,607 B**（升级前）降至 **2,677 B**；`gemini-3.5-flash-lite` 在 `t01_ns_settlement` 上由 `4,001` Token 降至 **`1,285` Token**，`gpt-4o-mini` 由 `10,113` Token（失败）降至 **`1,101` Token（PASS@1）**。
   - 引入内置纯函数 `mul_div_floor` 后，两款模型在 `t04_tiered_prorate` 上均由升级前失败转为 **PASS@1**；同期 `rust-monolith` 与 `rust-micro` 在 `gpt-4o-mini` 上均于 `t04_tiered_prorate` 产生 **1/8 假阳性（FPR）**。
 
+### 预算口径说明（Soft Budget vs. Hard Preflight）
+
+> **重要公平性披露**：上方 4 份历史报告（2026-12-28 / 2026-12-29）均运行于 **`--budget-mode soft-between-steps`**（仅在步间检查 `total_tokens >= 30,000`，允许单次在途请求跨过预算上限）。因此在 `t01_ns_settlement` 上，`rust-monolith` 分别消耗了 **`33,414`** Token（`gemini-3.5-flash-lite`，单次大上下文请求）与 **`41,655`** Token（`gpt-4o-mini`，3 次请求合计 `13,562 + 14,039 + 14,054`）。
+>
+> 新版 `run_eval.py` 已将默认值切换为 **`--budget-mode hard-preflight`**：在发出每次请求前估算提示词 Token，若剩余预算不足以覆盖输入直接停机，并将剩余额度作为 `max_tokens` / `maxOutputTokens` 传给服务商 API。撰写论文或新跑对照实验时，应使用 `hard-preflight` 或显式标注 `soft-between-steps`。
+
+### `gpt-4o-mini` 升级后剩余 3 项失败分型（`results_ab_gpt_4o_mini_chatanywhere_upgraded.json`）
+
+| 任务 | 总 Token | 逐步失败类型 (`failure_kind`) | 耗时 (ms) | 归因分析 |
+| :--- | ---: | :--- | :---: | :--- |
+| `t03_safe_capped_credit` | 2,490 | `smt_counterexample` → `type_error` → `smt_counterexample` | `1270 / 19 / 1357` | **数学/边界推理失败**：第 1、3 步通过语法与类型检查，被 Z3 反例拒绝；第 2 步短暂引入类型错误。并非 `HoleTask` 语法提示问题。 |
+| `t06_escrow_matrix` | 9,506 | `parse_error` × 3（输出 Token 恒为 `646`） | `31 / 21 / 20` | **语法死循环**：5×4 嵌套状态转移 `match` 连续 3 步在解析门禁被拒（0 次进入 Z3），第 2、3 步输入/输出 Token 完全一致（`2771 + 646 = 3417`）。 |
+| `t07_effect_sandbox` | 3,322 | `parse_error` → `type_error` → `smt_counterexample` | `46 / 20 / 5379` | **步数耗尽**：模型逐轮跨过语法与类型门禁，第 3 步才首次进入 Z3 并被反例拒绝，随即耗尽 `max_steps = 3`。 |
+
+*(注：旧版 JSON 未落盘原始 `reason` 文本与候选表达式，因此以上分型严格依据记录的 `error_kind`、Z3 校验耗时及 Token 签名推断，已由 `test_run_eval.py` 锁定核验；新版 `run_eval.py` 起会在每步失败记录中直接落盘 `failure_kind`、`reason` 与 `repair_hint`。)*
+
+### 非单因素因果说明与单因素消融命令
+
+> **因果边界说明**：上方“升级前 vs. 升级后 (v3)”对照是**整组打包升级**（`HoleTask` v3 上下文剪枝与 `doc_comment` + 内置 `mul_div_floor` + `repair_hint` 三项合并），**不能将全部收益归因于单独的 `HoleTask` v3**。
+
+下次实验可通过新增的独立开关执行单因素消融（保持同一模型、温度、`--budget-mode hard-preflight`）：
+
+```powershell
+# 基线：完整 v1.3.2（v3 context + mul_div_floor + repair_hint 全开）
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --budget-mode hard-preflight --max-tokens-budget 30000 --engine <provider> --model <model> --out-json ablation_full.json
+
+# 消融 1：仅关闭 HoleTask v3 上下文剪枝与 doc_comment
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --budget-mode hard-preflight --max-tokens-budget 30000 --disable-v3-context --engine <provider> --model <model> --out-json ablation_no_v3_ctx.json
+
+# 消融 2：仅禁用 mul_div_floor（移除提示并拒绝调用）
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --budget-mode hard-preflight --max-tokens-budget 30000 --disable-mul-div-floor-hint --forbid-mul-div-floor --engine <provider> --model <model> --out-json ablation_no_muldiv.json
+
+# 消融 3：仅关闭 repair_hint 反馈行
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --budget-mode hard-preflight --max-tokens-budget 30000 --disable-repair-hint --engine <provider> --model <model> --out-json ablation_no_hint.json
+```
+
 ---
 
 ## 六、诚实边界说明：TCB、适用范围与 Architect 契约成本核算

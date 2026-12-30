@@ -391,6 +391,24 @@ class TestRunActionLiveE2E(unittest.TestCase):
         self.assertIn("version: ${{ github.ref_name }}", verify_action_block)
         self.assertNotIn("axiom-bin:", verify_action_block)
 
+    def test_ci_workflow_runs_wasm_ts_demo_and_zero_api_benchmark_validators(self) -> None:
+        ci_path = pathlib.Path(__file__).resolve().parents[2] / "workflows" / "ci.yml"
+        text = ci_path.read_text(encoding="utf-8")
+        self.assertEqual(text.count("  examples-and-benchmarks:"), 1)
+        for expected in [
+            "  examples-and-benchmarks:",
+            "wasm32-wasip2",
+            "examples/wasm_ts_demo",
+            "npm ci",
+            "npm run build:wasm",
+            "npm run typecheck",
+            "npm test",
+            "python3 examples/benchmark_hole_eval/run_eval.py --validate-suite",
+            "python3 examples/benchmark_llm/run_benchmark.py --validate-suite",
+            "examples/benchmark_hole_eval/test_run_eval.py",
+        ]:
+            self.assertIn(expected, text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -95,7 +95,7 @@ DEFAULT_MODELS = {
 
 ANTHROPIC_VERSION = "2023-06-01"
 
-AXIOM_SYSTEM_PROMPT = """\
+AXIOM_SYSTEM_PROMPT_BASE = """\
 You are an expert formal verification coding agent writing pure expressions in the Axiom language.
 Output ONLY the raw pure Axiom expression to fill the hole. Do NOT wrap with `fn`, do NOT use `return`, do NOT include explanations, markdown code blocks, or extra text.
 
@@ -105,8 +105,145 @@ Axiom Expression Syntax Cheat Sheet:
 - Decimal literals: require `d` suffix (`0.0d`, `100.0d`). NEVER mix `Decimal` with `Float`, and NEVER mix `Decimal` with `Int` in `+`, `-`, `%` (only `*` and `/` allow `Decimal`/`Int` scaling).
 - Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }` or `Type { ...base, field: val }`.
 - Blocks: `{ let a = e1; tail_expr }` (no loops, no mutation).
-- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.
-- Safe math helper: `mul_div_floor(a, b, c)` computes overflow-safe `floor(a * b / c)` for `Int` or `Decimal` with `c > 0`, returning the same type as `a`."""
+- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`."""
+
+AXIOM_MUL_DIV_FLOOR_HINT = (
+    "- Safe math helper: `mul_div_floor(a, b, c)` computes overflow-safe `floor(a * b / c)` "
+    "for `Int` or `Decimal` with `c > 0`, returning the same type as `a`."
+)
+
+AXIOM_SYSTEM_PROMPT = f"{AXIOM_SYSTEM_PROMPT_BASE}\n{AXIOM_MUL_DIV_FLOOR_HINT}"
+
+
+def build_axiom_system_prompt(include_mul_div_floor_hint: bool = True) -> str:
+    if include_mul_div_floor_hint:
+        return AXIOM_SYSTEM_PROMPT
+    return AXIOM_SYSTEM_PROMPT_BASE
+
+
+def estimate_tokens(text: str) -> int:
+    return (len(text) + 3) // 4
+
+
+def compute_request_budget(
+    budget: Optional[int],
+    used_tokens: int,
+    budget_mode: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> Tuple[bool, Optional[int]]:
+    """Return (allowed_to_send, max_completion_tokens_override).
+
+    - `soft-between-steps`: legacy mode; stops only after a step pushes cumulative tokens >= budget.
+    - `hard-preflight`: stops before issuing a request whose estimated prompt tokens reach the
+      remaining budget, and clamps API completion tokens to `remaining - est_prompt`.
+    """
+    if budget is None:
+        return True, None
+    remaining = budget - used_tokens
+    if remaining <= 0:
+        return False, None
+    if budget_mode == "soft-between-steps":
+        return True, None
+    est_prompt = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+    if remaining <= est_prompt:
+        return False, None
+    return True, max(1, remaining - est_prompt)
+
+
+_AX_FN_DECL_RE = re.compile(
+    r"(?m)^(?P<ghost>ghost\s+)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^)]*)\)\s*->\s*(?P<ret>[^{\n]+?)(?=\s+(?:with|requires|ensures)\b|\s*\{)"
+)
+
+
+def collect_unpruned_helpers_from_ax(paths: Sequence[Path], target_fn: str) -> List[Dict[str, Any]]:
+    helpers: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for m in _AX_FN_DECL_RE.finditer(text):
+            if m.group("ghost"):
+                continue
+            name = m.group("name")
+            if name == target_fn or name in seen:
+                continue
+            seen.add(name)
+            params = re.sub(r"\s+", " ", m.group("params").strip())
+            ret = re.sub(r"\s+", " ", m.group("ret").strip())
+            helpers.append(
+                {
+                    "name": name,
+                    "signature": f"fn {name}({params}) -> {ret}",
+                    "requires": [],
+                    "ensures": [],
+                }
+            )
+    return helpers
+
+
+def apply_v3_context_ablation(
+    hole_task: Dict[str, Any],
+    ax_paths: Sequence[Path],
+) -> Dict[str, Any]:
+    """Reconstruct pre-v3 HoleTask context: drop `doc_comment` and restore unpruned helpers."""
+    ablated = dict(hole_task)
+    ablated.pop("doc_comment", None)
+    unpruned = collect_unpruned_helpers_from_ax(ax_paths, str(hole_task.get("target_function") or ""))
+    existing = list(hole_task.get("available_helpers") or [])
+    existing_names = {str(h.get("name") or "") for h in existing}
+    merged = list(existing)
+    for h in unpruned:
+        if h["name"] not in existing_names:
+            merged.append(h)
+    ablated["available_helpers"] = merged
+    return ablated
+
+
+def classify_axiom_step_failure(
+    entry: Dict[str, Any],
+    sub_dto: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    if entry.get("proved"):
+        return None
+    explicit = entry.get("failure_kind") or entry.get("error_kind")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if isinstance(sub_dto, dict):
+        dto_kind = sub_dto.get("error_kind")
+        if isinstance(dto_kind, str) and dto_kind:
+            return dto_kind
+        if sub_dto.get("counter_example"):
+            return "smt_counterexample"
+    status = str(entry.get("status") or "").upper()
+    if status == "REJECTED":
+        return "smt_counterexample"
+    if status == "UNKNOWN":
+        return "solver_unknown"
+    if status == "SKIPPED":
+        return "solver_skipped"
+    return "other"
+
+
+def format_axiom_submit_feedback(
+    sub_dto: Dict[str, Any],
+    *,
+    include_repair_hint: bool = True,
+) -> str:
+    fb_parts = [f"Status: {sub_dto.get('status')}"]
+    if sub_dto.get("reason"):
+        fb_parts.append(f"Reason: {sub_dto['reason']}")
+    if include_repair_hint and sub_dto.get("repair_hint"):
+        fb_parts.append(f"Repair Hint: {sub_dto['repair_hint']}")
+    if sub_dto.get("counter_example"):
+        fb_parts.append(f"Counter-Example: {sub_dto['counter_example']}")
+    if sub_dto.get("failed_obligations"):
+        fb_parts.append(
+            "Failed Obligations: "
+            + json.dumps(sub_dto["failed_obligations"], ensure_ascii=False)[:800]
+        )
+    return "\n".join(fb_parts)
 
 RUST_SYSTEM_PROMPT = """\
 You are an expert Rust systems engineer.
@@ -1691,6 +1828,7 @@ def call_llm_api(
     system_prompt: str,
     user_prompt: str,
     secrets: Sequence[str],
+    max_completion_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Unified stdlib LLM caller returning text + real API-reported token usage."""
     opener = build_http_opener(proxy)
@@ -1713,6 +1851,8 @@ def call_llm_api(
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if max_completion_tokens is not None:
+            payload["max_tokens"] = max_completion_tokens
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         choices = data.get("choices") or []
         content = ""
@@ -1734,9 +1874,10 @@ def call_llm_api(
             "x-api-key": api_key or "",
             "anthropic-version": ANTHROPIC_VERSION,
         }
+        anthropic_max_tokens = 4096 if max_completion_tokens is None else min(4096, max_completion_tokens)
         payload = {
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": anthropic_max_tokens,
             "temperature": temperature,
             "system": system_prompt,
             "messages": [{"role": "user", "content": user_prompt}],
@@ -1763,10 +1904,13 @@ def call_llm_api(
             url = f"{clean_base}/v1beta/models/{clean_model}:generateContent"
         # Pass API key via header (never query string) to avoid URL leakage.
         headers = {"x-goog-api-key": api_key or ""}
+        gen_cfg: Dict[str, Any] = {"temperature": temperature}
+        if max_completion_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_completion_tokens
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {"temperature": temperature},
+            "generationConfig": gen_cfg,
         }
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         candidates = data.get("candidates") or []
@@ -1946,16 +2090,20 @@ def run_rust_arm_task(
     history: List[Dict[str, Any]] = []
     error_category: Optional[str] = None
 
+    budget_mode = str(getattr(args, "budget_mode", "hard-preflight") or "hard-preflight")
     for step in range(1, args.max_steps + 1):
-        if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+        user_prompt = build_rust_arm_prompt(
+            task, starter_src, arm, last_code if step > 1 else None, last_feedback
+        )
+        allowed, max_completion_tokens = compute_request_budget(
+            args.max_tokens_budget, total_tokens, budget_mode, RUST_SYSTEM_PROMPT, user_prompt
+        )
+        if not allowed:
             budget_exhausted = True
             error_category = "token_budget_exhausted"
             break
 
         steps_taken = step
-        user_prompt = build_rust_arm_prompt(
-            task, starter_src, arm, last_code if step > 1 else None, last_feedback
-        )
 
         if is_mock:
             # Dry-run plumbing ONLY: returns starter or naive trap to test end-to-end pipeline without LLM.
@@ -1985,6 +2133,7 @@ def run_rust_arm_task(
                     system_prompt=RUST_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
                     secrets=secrets,
+                    max_completion_tokens=max_completion_tokens,
                 )
             except Exception as exc:
                 error_category = "api_error"
@@ -2110,6 +2259,16 @@ def run_axiom_hole_arm_task(
                 if isinstance(ht, dict) and ht.get("hole_id"):
                     hole_task_map[ht["hole_id"]] = ht
 
+        budget_mode = str(getattr(args, "budget_mode", "hard-preflight") or "hard-preflight")
+        disable_v3_context = bool(getattr(args, "disable_v3_context", False))
+        disable_mul_div_floor_hint = bool(getattr(args, "disable_mul_div_floor_hint", False))
+        forbid_mul_div_floor = bool(getattr(args, "forbid_mul_div_floor", False))
+        disable_repair_hint = bool(getattr(args, "disable_repair_hint", False))
+        system_prompt = build_axiom_system_prompt(
+            include_mul_div_floor_hint=not disable_mul_div_floor_hint
+        )
+        task_ax_files = sorted(tmp_root.rglob("*.ax"))
+
         for hole in holes:
             hid = hole["hole_id"]
             ht = hole_task_map.get(hid)
@@ -2118,19 +2277,24 @@ def run_axiom_hole_arm_task(
                 all_pass_at_1 = False
                 failure_category = "extract_holes_missing"
                 break
+            if disable_v3_context:
+                ht = apply_v3_context_ablation(ht, task_ax_files)
 
             hole_proved = False
             last_cand: Optional[str] = None
             last_feedback: Optional[str] = None
 
             for step in range(1, args.max_steps + 1):
-                if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+                user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
+                allowed, max_completion_tokens = compute_request_budget(
+                    args.max_tokens_budget, total_tokens, budget_mode, system_prompt, user_prompt
+                )
+                if not allowed:
                     budget_exhausted = True
                     failure_category = "token_budget_exhausted"
                     break
 
                 total_steps += 1
-                user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
 
                 if is_mock:
                     t0 = time.perf_counter()
@@ -2153,9 +2317,10 @@ def run_axiom_hole_arm_task(
                             proxy=args.proxy,
                             temperature=args.temperature,
                             timeout_secs=args.timeout_secs,
-                            system_prompt=AXIOM_SYSTEM_PROMPT,
+                            system_prompt=system_prompt,
                             user_prompt=user_prompt,
                             secrets=secrets,
+                            max_completion_tokens=max_completion_tokens,
                         )
                     except Exception as exc:
                         failure_category = "api_error"
@@ -2171,33 +2336,44 @@ def run_axiom_hole_arm_task(
 
                 cand_expr = extract_code_block(call_res["text"], "axiom")
                 last_cand = cand_expr
-                expr_file = tmp_root / f"cand_{hid}_{step}.expr"
-                expr_file.write_text(cand_expr, encoding="utf-8")
 
-                rc_sub, out_sub, err_sub, sub_ms = run_cmd(
-                    [
-                        str(axiom_bin),
-                        "pool",
-                        "submit",
-                        str(tmp_entry),
-                        "--hole",
-                        hid,
-                        "--expr",
-                        str(expr_file),
-                        "--db",
-                        str(db_file),
-                        "--strict",
-                        "--json",
-                    ],
-                    timeout_secs=90,
-                )
-                sub_dto = parse_json_stdout(out_sub)
-                proved = (
-                    rc_sub == 0
-                    and isinstance(sub_dto, dict)
-                    and str(sub_dto.get("status", "")).upper() == "ACCEPTED"
-                    and bool(sub_dto.get("proved"))
-                )
+                if forbid_mul_div_floor and re.search(r"\bmul_div_floor\s*\(", cand_expr):
+                    sub_dto: Optional[Dict[str, Any]] = {
+                        "status": "REJECTED",
+                        "proved": False,
+                        "error_kind": "ablation_forbidden_builtin",
+                        "reason": "Ablation control forbids calling `mul_div_floor(...)`.",
+                    }
+                    rc_sub, out_sub, err_sub, sub_ms = 1, json.dumps(sub_dto), "", 0.0
+                    proved = False
+                else:
+                    expr_file = tmp_root / f"cand_{hid}_{step}.expr"
+                    expr_file.write_text(cand_expr, encoding="utf-8")
+
+                    rc_sub, out_sub, err_sub, sub_ms = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "submit",
+                            str(tmp_entry),
+                            "--hole",
+                            hid,
+                            "--expr",
+                            str(expr_file),
+                            "--db",
+                            str(db_file),
+                            "--strict",
+                            "--json",
+                        ],
+                        timeout_secs=90,
+                    )
+                    sub_dto = parse_json_stdout(out_sub)
+                    proved = (
+                        rc_sub == 0
+                        and isinstance(sub_dto, dict)
+                        and str(sub_dto.get("status", "")).upper() == "ACCEPTED"
+                        and bool(sub_dto.get("proved"))
+                    )
                 status_tag = (
                     str(sub_dto.get("status"))
                     if isinstance(sub_dto, dict)
@@ -2216,6 +2392,15 @@ def run_axiom_hole_arm_task(
                 }
                 if isinstance(sub_dto, dict) and sub_dto.get("error_kind"):
                     history_entry["error_kind"] = sub_dto["error_kind"]
+                if not proved:
+                    history_entry["failure_kind"] = classify_axiom_step_failure(
+                        history_entry, sub_dto if isinstance(sub_dto, dict) else None
+                    )
+                    if isinstance(sub_dto, dict):
+                        if sub_dto.get("reason"):
+                            history_entry["reason"] = str(sub_dto["reason"])[:240]
+                        if sub_dto.get("repair_hint") and not disable_repair_hint:
+                            history_entry["repair_hint"] = str(sub_dto["repair_hint"])[:240]
                 history.append(history_entry)
 
                 if proved:
@@ -2225,19 +2410,9 @@ def run_axiom_hole_arm_task(
                     break
 
                 if isinstance(sub_dto, dict):
-                    fb_parts = [f"Status: {sub_dto.get('status')}"]
-                    if sub_dto.get("reason"):
-                        fb_parts.append(f"Reason: {sub_dto['reason']}")
-                    if sub_dto.get("repair_hint"):
-                        fb_parts.append(f"Repair Hint: {sub_dto['repair_hint']}")
-                    if sub_dto.get("counter_example"):
-                        fb_parts.append(f"Counter-Example: {sub_dto['counter_example']}")
-                    if sub_dto.get("failed_obligations"):
-                        fb_parts.append(
-                            "Failed Obligations: "
-                            + json.dumps(sub_dto["failed_obligations"], ensure_ascii=False)[:800]
-                        )
-                    last_feedback = "\n".join(fb_parts)
+                    last_feedback = format_axiom_submit_feedback(
+                        sub_dto, include_repair_hint=not disable_repair_hint
+                    )
                     failure_category = f"axiom_{str(sub_dto.get('status', 'rejected')).lower()}"
                 else:
                     last_feedback = (err_sub or out_sub).strip()[:1200]
@@ -2335,6 +2510,13 @@ def summarize_arm(
         est_cost = round((p_tok / 1_000_000.0) * price_in + (c_tok / 1_000_000.0) * price_out, 6)
 
     failures = Counter(r["failure_category"] for r in rows if r["failure_category"])
+    step_failure_kinds = Counter()
+    for r in rows:
+        for h in r.get("history") or []:
+            if isinstance(h, dict) and not h.get("proved") and h.get("status") is not None:
+                fk = classify_axiom_step_failure(h)
+                if fk:
+                    step_failure_kinds[fk] += 1
     return {
         "total_tasks": n,
         "local_pass_at_1_count": loc_p1,
@@ -2358,6 +2540,7 @@ def summarize_arm(
         "avg_latency_ms": round(tot_lat / n, 2),
         "total_latency_ms": round(tot_lat, 2),
         "failure_breakdown": dict(sorted(failures.items())),
+        "failure_kind_counts": dict(sorted(step_failure_kinds.items())),
     }
 
 
@@ -2373,7 +2556,14 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
     lines.append(f"- **Model**: `{report['model']}`")
     lines.append(f"- **Temperature**: `{report['temperature']}`")
     lines.append(f"- **Max Steps**: `{report['max_steps']}`")
-    lines.append(f"- **Max Tokens Budget (per task/arm)**: `{report['max_tokens_budget'] or 'unlimited'}`")
+    budget_mode = report.get("budget_mode") or "soft-between-steps"
+    lines.append(
+        f"- **Max Tokens Budget (per task/arm)**: `{report['max_tokens_budget'] or 'unlimited'}` (`{budget_mode}`)"
+    )
+    ablation = report.get("ablation_controls") or {}
+    if any(ablation.values()):
+        active = [k for k, v in ablation.items() if v]
+        lines.append(f"- **Active Ablation Controls**: `{', '.join(active)}`")
     lines.append(f"- **Arms**: `{', '.join(report['arms'])}`")
     lines.append(f"- **Real LLM Run**: `{report['is_real_llm']}`")
     lines.append("")
@@ -2523,6 +2713,13 @@ def run_ab_mode(
         "temperature": args.temperature,
         "max_steps": args.max_steps,
         "max_tokens_budget": args.max_tokens_budget,
+        "budget_mode": args.budget_mode,
+        "ablation_controls": {
+            "disable_v3_context": bool(args.disable_v3_context),
+            "disable_mul_div_floor_hint": bool(args.disable_mul_div_floor_hint),
+            "forbid_mul_div_floor": bool(args.forbid_mul_div_floor),
+            "disable_repair_hint": bool(args.disable_repair_hint),
+        },
         "timeout_secs": args.timeout_secs,
         "arms": arms,
         "arm_summaries": arm_summaries,
@@ -2615,7 +2812,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-tokens-budget",
         type=int,
         default=None,
-        help="Optional hard cumulative token cap per task per arm.",
+        help="Optional cumulative token cap per task per arm.",
+    )
+    parser.add_argument(
+        "--budget-mode",
+        choices=["hard-preflight", "soft-between-steps"],
+        default="hard-preflight",
+        help="Token budget enforcement: `hard-preflight` (default, blocks overshooting requests and clamps max_tokens) or `soft-between-steps` (legacy check after each step).",
+    )
+    parser.add_argument(
+        "--disable-v3-context",
+        action="store_true",
+        help="Ablation control (axiom-hole): strip doc_comment and restore unpruned helper signatures.",
+    )
+    parser.add_argument(
+        "--disable-mul-div-floor-hint",
+        action="store_true",
+        help="Ablation control (axiom-hole): omit mul_div_floor syntax hint from system prompt.",
+    )
+    parser.add_argument(
+        "--forbid-mul-div-floor",
+        action="store_true",
+        help="Ablation control (axiom-hole): reject candidates calling mul_div_floor(...).",
+    )
+    parser.add_argument(
+        "--disable-repair-hint",
+        action="store_true",
+        help="Ablation control (axiom-hole): omit Repair Hint lines from verification feedback.",
     )
     parser.add_argument("--timeout-secs", type=int, default=90, help="HTTP request timeout in seconds (default: 90).")
     parser.add_argument("--price-input-per-1m", type=float, default=None, help="Optional USD per 1M input tokens.")
