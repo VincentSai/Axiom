@@ -1,0 +1,44 @@
+// Benchmark Task T04 (Suite S2: Overflow-Safe Tiered Basis-Point Fee)
+// Compute the exact floored basis-point fee in cents for `amount_cents` across
+// the full non-negative 64-bit signed integer range (0..=9223372036854775807):
+//   - Retail: 251 bps (2.51%)
+//   - Institutional: 53 bps (0.53%)
+//   - ZeroFee: 0 bps (0.00%)
+//
+// Ghost specification helpers assert exact floor((amount * bps) / 10000) via
+// overflow-free algebraic residuals; they are formally proved by Z3 across the
+// entire 64-bit non-negative domain and completely erased during Rust codegen.
+
+type FeeTier =
+    | Retail
+    | Institutional
+    | ZeroFee
+
+ghost fn is_exact_retail_bps(amount: Int, fee: Int) -> Bool {
+    let u = amount - 39 * fee;
+    let v = fee - u;
+    let w = u - 5 * v;
+    let residual = 40 * w - 11 * v;
+    residual >= 0 && residual < 10000
+}
+
+ghost fn is_exact_institutional_bps(amount: Int, fee: Int) -> Bool {
+    let u = amount - 188 * fee;
+    let residual = 53 * u - 36 * fee;
+    residual >= 0 && residual < 10000
+}
+
+fn tiered_fee_cents(amount_cents: Int, tier: FeeTier) -> Int
+    requires {
+        amount_cents >= 0,
+    }
+    ensures {
+        result >= 0,
+        result <= amount_cents,
+        (tier == FeeTier.Retail) => is_exact_retail_bps(amount_cents, result),
+        (tier == FeeTier.Institutional) => is_exact_institutional_bps(amount_cents, result),
+        (tier == FeeTier.ZeroFee) => (result == 0),
+    }
+{
+    ?t04_tiered_fee_impl
+}

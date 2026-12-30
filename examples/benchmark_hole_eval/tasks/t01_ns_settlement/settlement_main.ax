@@ -1,0 +1,458 @@
+// ============================================================================
+// Institutional Settlement Migration Suite — Bridge & Entry Module (T01)
+// ============================================================================
+// Orchestrates migration between Legacy V1 (`legacy_v1.ax`) and Core V2
+// (`core_v2.ax`) using aliased namespaces (`Common`, `V1`, `V2`).
+//
+// Benchmark purpose (S1 Context Pruning & Anti-Distractor):
+//   - Full 4-file source spans >1,500 lines (>45 KB) with colliding `Account`
+//     record names across `V1` and `V2` and 30+ verified distractor functions.
+//   - `axiom extract-holes` prunes all unrelated types, function bodies,
+//     effects, and comments into a compact single-hole `HoleTask` JSON for
+//     `?t01_migrate_impl` inside `migrate_and_reserve`.
+// ============================================================================
+
+import "common.ax" as Common;
+import "legacy_v1.ax" as V1;
+import "core_v2.ax" as V2;
+
+// Rollout lifecycle phase for institutional account migration cohorts.
+type CutoverStage =
+    | ShadowRead
+    | DualWrite
+    | ReserveActive
+    | FullCutover
+    | RolledBack
+
+// Migration cohort batch configuration with bounded concurrency limits.
+type MigrationBatchPlan = {
+    plan_id: Int,
+    total_accounts: Int,
+    migrated_accounts: Int,
+    max_parallel: Int,
+} invariant {
+    plan_id > 0,
+    total_accounts >= 0,
+    total_accounts <= 100000,
+    migrated_accounts >= 0,
+    migrated_accounts <= total_accounts,
+    max_parallel >= 1,
+    max_parallel <= 64,
+}
+
+// Cross-version balance reconciliation snapshot emitted during dual-write.
+type ReconciliationReport = {
+    account_id: Int,
+    v1_balance: Decimal,
+    v2_equity: Decimal,
+} invariant {
+    account_id > 0,
+    v1_balance >= 0.0d,
+    v1_balance <= 1000000000.0d,
+    v2_equity >= 0.0d,
+    v2_equity <= 1100000000.0d,
+}
+
+// Bridge telemetry counters recorded during staged cutover execution.
+type BridgeTelemetry = {
+    cohort_id: Int,
+    succeeded_count: Int,
+    rejected_count: Int,
+} invariant {
+    cohort_id > 0,
+    succeeded_count >= 0,
+    succeeded_count <= 100000,
+    rejected_count >= 0,
+    rejected_count <= 100000,
+}
+
+// Automated rollout guardrails governing unattended cohort upgrades.
+type RolloutPolicy = {
+    max_single_balance: Decimal,
+    max_reserve_ratio_bps: Int,
+    require_dual_signoff: Bool,
+} invariant {
+    max_single_balance >= 0.0d,
+    max_single_balance <= 1000000000.0d,
+    max_reserve_ratio_bps >= 0,
+    max_reserve_ratio_bps <= 5000,
+}
+
+// Structured audit record written whenever a cohort changes cutover stage.
+type CutoverAuditEntry = {
+    entry_seq: Int,
+    plan_id: Int,
+    stage_code: Int,
+} invariant {
+    entry_seq > 0,
+    plan_id > 0,
+    stage_code >= 0,
+    stage_code <= 10,
+}
+
+// Persistent cohort checkpoint recorded between incremental migration waves.
+type CohortCheckpoint = {
+    checkpoint_id: Int,
+    plan_id: Int,
+    last_account_id: Int,
+    cumulative_volume: Decimal,
+} invariant {
+    checkpoint_id > 0,
+    plan_id > 0,
+    last_account_id > 0,
+    cumulative_volume >= 0.0d,
+    cumulative_volume <= 1000000000.0d,
+}
+
+// Shadow-mode dual-write diff record comparing V1 and V2 posting outcomes.
+type DualWriteShadowDiff = {
+    diff_id: Int,
+    account_id: Int,
+    v1_delta: Decimal,
+    v2_delta: Decimal,
+    resolved: Bool,
+} invariant {
+    diff_id > 0,
+    account_id > 0,
+    v1_delta >= 0.0d,
+    v1_delta <= 500000000.0d,
+    v2_delta >= 0.0d,
+    v2_delta <= 500000000.0d,
+}
+
+// Emergency rollback authorization ticket reverting a cohort to Legacy V1.
+type MigrationRollbackTicket = {
+    ticket_id: Int,
+    plan_id: Int,
+    affected_accounts: Int,
+    severity_rank: Int,
+} invariant {
+    ticket_id > 0,
+    plan_id > 0,
+    affected_accounts >= 0,
+    affected_accounts <= 100000,
+    severity_rank >= 1,
+    severity_rank <= 5,
+}
+
+// Governance quorum tracker verifying multi-party approval before full cutover.
+type CutoverApprovalQuorum = {
+    quorum_id: Int,
+    required_signers: Int,
+    received_signers: Int,
+    vetoed: Bool,
+} invariant {
+    quorum_id > 0,
+    required_signers >= 1,
+    required_signers <= 10,
+    received_signers >= 0,
+    received_signers <= 10,
+}
+
+// Scheduled legacy drain plan throttling outbound V1 traffic during switchover.
+type SettlementDrainPlan = {
+    drain_id: Int,
+    pending_wires: Int,
+    drained_wires: Int,
+    freeze_window_mins: Int,
+} invariant {
+    drain_id > 0,
+    pending_wires >= 0,
+    pending_wires <= 50000,
+    drained_wires >= 0,
+    drained_wires <= 50000,
+    freeze_window_mins >= 5,
+    freeze_window_mins <= 720,
+}
+
+// Cutover telemetry effect isolated from pure migration functions.
+effect CutoverLogger {
+    fn record_migration(account_id: Int, ok: Bool): ()
+    fn record_stage_change(plan_id: Int, stage_code: Int): ()
+}
+
+// Ghost specification: remaining accounts pending migration in a cohort plan.
+ghost fn plan_remaining(plan: MigrationBatchPlan) -> Int {
+    plan.total_accounts - plan.migrated_accounts
+}
+
+// Ghost specification: total attempted migrations captured in telemetry.
+ghost fn telemetry_total_attempts(t: BridgeTelemetry) -> Int {
+    t.succeeded_count + t.rejected_count
+}
+
+// Ghost specification: absolute equity discrepancy between V1 and V2 books.
+ghost fn recon_abs_diff(rep: ReconciliationReport) -> Decimal {
+    if rep.v1_balance >= rep.v2_equity {
+        rep.v1_balance - rep.v2_equity
+    } else {
+        rep.v2_equity - rep.v1_balance
+    }
+}
+
+// Ghost specification: total wires tracked inside a legacy drain plan.
+ghost fn drain_total_wires(d: SettlementDrainPlan) -> Int {
+    d.pending_wires + d.drained_wires
+}
+
+// Ghost specification: whether a cutover quorum has reached signoff without veto.
+ghost fn quorum_satisfied(q: CutoverApprovalQuorum) -> Bool {
+    !q.vetoed && q.received_signers >= q.required_signers
+}
+
+// Ghost specification: absolute delta observed during dual-write shadow verification.
+ghost fn shadow_abs_variance(diff: DualWriteShadowDiff) -> Decimal {
+    if diff.v1_delta >= diff.v2_delta {
+        diff.v1_delta - diff.v2_delta
+    } else {
+        diff.v2_delta - diff.v1_delta
+    }
+}
+
+// ============================================================================
+// TARGET HOLE FUNCTION: migrate_and_reserve (?t01_migrate_impl)
+// ============================================================================
+// Migrates a Legacy V1 account (`old`) into a Core V2 account with segregated
+// reserve `reserve_add`, preserving account ID and conserving total equity
+// (`V2.total_equity(acc) == old.balance`).
+//
+// Validation priority:
+//   1. If `old.balance < reserve_add`, fail with `InsufficientBalance`.
+//   2. Else if `reserve_add > 100000000.0d`, fail with `ReserveLimitExceeded`.
+//   3. Otherwise return `Ok` carrying the newly constructed `V2.Account`.
+// ============================================================================
+fn migrate_and_reserve(old: V1.Account, reserve_add: Decimal) -> Result<V2.Account, Common.MigrationError>
+    requires {
+        reserve_add >= 0.0d,
+        reserve_add <= 1000000000.0d,
+    }
+    ensures {
+        (old.balance < reserve_add) => (result == Err(Common.MigrationError.InsufficientBalance)),
+        (old.balance >= reserve_add && reserve_add > 100000000.0d) => (result == Err(Common.MigrationError.ReserveLimitExceeded)),
+        (old.balance >= reserve_add && reserve_add <= 100000000.0d) => (result is Ok && match result {
+            Ok(acc) => acc.id == old.id && acc.reserve == reserve_add && V2.total_equity(acc) == old.balance,
+            Err(_) => false,
+        }),
+    }
+{
+    ?t01_migrate_impl
+}
+
+// Verified distractor bridge 1: direct zero-reserve upgrade from V1 to V2.
+fn bridge_direct_upgrade(old: V1.Account) -> V2.Account
+    ensures {
+        result.id == old.id,
+        result.reserve == 0.0d,
+        V2.total_equity(result) == old.balance,
+    }
+{
+    V2.Account {
+        id: old.id,
+        balance: old.balance,
+        reserve: 0.0d,
+    }
+}
+
+// Verified distractor bridge 2: downgrade an unreserved V2 account back to V1.
+fn bridge_downgrade_unreserved(acc: V2.Account) -> V1.Account
+    requires {
+        acc.reserve == 0.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.balance == V2.total_equity(acc),
+    }
+{
+    V1.Account {
+        id: acc.id,
+        balance: acc.balance,
+    }
+}
+
+// Verified distractor bridge 3: check exact equity parity between V1 and V2 accounts.
+fn bridge_equity_matches(v1_acc: V1.Account, v2_acc: V2.Account) -> Bool
+    ensures {
+        result == (v1_acc.id == v2_acc.id && v1_acc.balance == V2.total_equity(v2_acc)),
+    }
+{
+    v1_acc.id == v2_acc.id && v1_acc.balance == v2_acc.balance + v2_acc.reserve
+}
+
+// Verified distractor bridge 4: decide whether a V1 account qualifies for unattended cutover.
+fn bridge_can_auto_cutover(old: V1.Account, policy: RolloutPolicy, status: Common.ComplianceStatus) -> Bool
+    ensures {
+        result == (!policy.require_dual_signoff && old.balance <= policy.max_single_balance && Common.compliance_allows_release(status)),
+    }
+{
+    let cleared = Common.compliance_allows_release(status);
+    !policy.require_dual_signoff && old.balance <= policy.max_single_balance && cleared
+}
+
+// Verified distractor bridge 5: estimate migration clearing fee via shared Common schedule.
+fn bridge_estimate_migration_fee(old: V1.Account, sched: Common.FeeSchedule) -> Decimal
+    requires {
+        old.balance <= 100000000.0d,
+    }
+    ensures {
+        result == Common.compute_capped_fee(sched, old.balance),
+    }
+{
+    Common.compute_capped_fee(sched, old.balance)
+}
+
+// Verified distractor bridge 6: compute absolute reconciliation discrepancy between V1 and V2.
+fn bridge_reconcile_equity_delta(rep: ReconciliationReport) -> Decimal
+    ensures {
+        result >= 0.0d,
+        result == recon_abs_diff(rep),
+    }
+{
+    if rep.v1_balance >= rep.v2_equity {
+        rep.v1_balance - rep.v2_equity
+    } else {
+        rep.v2_equity - rep.v1_balance
+    }
+}
+
+// Verified distractor bridge 7: map cutover lifecycle stage to numeric pipeline priority.
+fn bridge_stage_code(stage: CutoverStage) -> Int
+    ensures {
+        match stage {
+            CutoverStage.ShadowRead => result == 1,
+            CutoverStage.DualWrite => result == 2,
+            CutoverStage.ReserveActive => result == 3,
+            CutoverStage.FullCutover => result == 4,
+            CutoverStage.RolledBack => result == 0,
+        },
+    }
+{
+    match stage {
+        CutoverStage.ShadowRead => 1,
+        CutoverStage.DualWrite => 2,
+        CutoverStage.ReserveActive => 3,
+        CutoverStage.FullCutover => 4,
+        CutoverStage.RolledBack => 0,
+    }
+}
+
+// Verified distractor bridge 8: compute remaining unmigrated accounts in a batch plan.
+fn bridge_plan_remaining(plan: MigrationBatchPlan) -> Int
+    ensures {
+        result >= 0,
+        result == plan_remaining(plan),
+    }
+{
+    plan.total_accounts - plan.migrated_accounts
+}
+
+// Effectful bridge orchestration 1: run single-account migration and log audit result.
+fn orchestrate_single_migration(old: V1.Account, reserve_add: Decimal) -> Bool
+    with [CutoverLogger, V2.CoreEventStream]
+{
+    let bounded = if reserve_add < 0.0d {
+        0.0d
+    } else if reserve_add > 1000000000.0d {
+        1000000000.0d
+    } else {
+        reserve_add
+    };
+    let outcome = migrate_and_reserve(old, bounded);
+    match outcome {
+        Ok(v2_acc) => {
+            let _code = V2.v2_stream_reserve_event(v2_acc, V2.CoreEventKind.AccountCreated, v2_acc.reserve);
+            let _log = CutoverLogger.record_migration(v2_acc.id, true);
+            true
+        },
+        Err(_) => {
+            let _log = CutoverLogger.record_migration(old.id, false);
+            false
+        },
+    }
+}
+
+// Effectful bridge orchestration 2: transition a cohort plan stage with audit logging.
+fn advance_cutover_stage(plan: MigrationBatchPlan, next_stage: CutoverStage) -> Int
+    with [CutoverLogger, Common.CommonAudit]
+{
+    let code = bridge_stage_code(next_stage);
+    let rem = bridge_plan_remaining(plan);
+    let _log = CutoverLogger.record_stage_change(plan.plan_id, code);
+    let _met = Common.CommonAudit.emit_metric(plan.plan_id, rem);
+    code
+}
+
+// Effectful bridge orchestration 3: reconcile V1 and V2 equity and emit alert on mismatch.
+fn audit_reconciliation_report(rep: ReconciliationReport) -> Decimal
+    with [Common.CommonAudit]
+{
+    let delta = bridge_reconcile_equity_delta(rep);
+    if delta > 0.0d {
+        let _al = Common.CommonAudit.emit_alert(5, rep.account_id);
+        delta
+    } else {
+        0.0d
+    }
+}
+
+// Effectful bridge orchestration 4: emit legacy drain notice prior to V2 activation.
+fn publish_legacy_drain(old: V1.Account, code: V1.LegacyFreezeCode) -> Int
+    with [V1.LegacyBus, CutoverLogger]
+{
+    let sev = V1.v1_notify_freeze(old, code);
+    let _log = CutoverLogger.record_stage_change(old.id, sev);
+    sev
+}
+
+// Effectful bridge orchestration 5: persist cohort checkpoint progress to audit streams.
+fn record_cohort_checkpoint(cp: CohortCheckpoint) -> Int
+    with [CutoverLogger, V2.CoreEventStream, Common.CommonAudit]
+{
+    let _ev = V2.CoreEventStream.checkpoint_epoch(cp.checkpoint_id);
+    let _log = CutoverLogger.record_stage_change(cp.plan_id, 3);
+    let _met = Common.CommonAudit.emit_metric(cp.checkpoint_id, cp.last_account_id);
+    cp.checkpoint_id
+}
+
+// Effectful bridge orchestration 6: investigate unresolved dual-write shadow variance.
+fn report_shadow_variance(diff: DualWriteShadowDiff) -> Decimal
+    with [Common.CommonAudit]
+{
+    let variance = if diff.v1_delta >= diff.v2_delta {
+        diff.v1_delta - diff.v2_delta
+    } else {
+        diff.v2_delta - diff.v1_delta
+    };
+    if !diff.resolved && variance > 0.0d {
+        let _al = Common.CommonAudit.emit_alert(5, diff.account_id);
+        variance
+    } else {
+        let _m = Common.CommonAudit.emit_metric(diff.diff_id, diff.account_id);
+        variance
+    }
+}
+
+// Effectful bridge orchestration 7: execute emergency rollback ticket for a cohort plan.
+fn execute_cohort_rollback(ticket: MigrationRollbackTicket) -> Int
+    with [CutoverLogger, Common.CommonAudit]
+{
+    let rolled_code = bridge_stage_code(CutoverStage.RolledBack);
+    let _log = CutoverLogger.record_stage_change(ticket.plan_id, rolled_code);
+    let _al = Common.CommonAudit.emit_alert(ticket.severity_rank, ticket.ticket_id);
+    let _met = Common.CommonAudit.emit_metric(ticket.plan_id, ticket.affected_accounts);
+    rolled_code
+}
+
+// Effectful bridge orchestration 8: gate full cutover release on governance quorum.
+fn evaluate_cutover_quorum(q: CutoverApprovalQuorum, drain: SettlementDrainPlan) -> Bool
+    with [CutoverLogger, Common.CommonAudit]
+{
+    let approved = !q.vetoed && q.received_signers >= q.required_signers && drain.pending_wires == 0;
+    if approved {
+        let full_code = bridge_stage_code(CutoverStage.FullCutover);
+        let _log = CutoverLogger.record_stage_change(q.quorum_id, full_code);
+        true
+    } else {
+        let _al = Common.CommonAudit.emit_alert(3, q.quorum_id);
+        false
+    }
+}

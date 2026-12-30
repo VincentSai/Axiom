@@ -1,0 +1,54 @@
+// Benchmark Task T05 (Suite S2: Bounded Ledger List Registration)
+// Append a newly validated Account to `accounts` returning Result<List<Account>, RegisterError>.
+// Validation priority must strictly hold in order:
+//   1. CapacityFull   (len(accounts) >= max_len)
+//   2. InvalidId      (new_id <= 0)
+//   3. InvalidBalance (init_balance < 0.0d || init_balance > 1000000000.0d)
+// On success, all prior accounts are preserved at their original indices and every
+// account in the returned list satisfies the Account invariant.
+
+type RegisterError =
+    | CapacityFull
+    | InvalidId
+    | InvalidBalance
+
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+// Ghost sequence-indexing tautology for Z3 Seq theory over Result<List<Account>, E>;
+// completely erased during Rust code generation.
+ghost fn push_indexing_identity(xs: List<Account>, acc: Account) -> Bool {
+    forall i in 0..len(push(xs, acc)) {
+        if i < len(xs) {
+            push(xs, acc)[i] == xs[i]
+        } else {
+            push(xs, acc)[i] == acc
+        }
+    }
+}
+
+fn register_account(accounts: List<Account>, new_id: Int, init_balance: Decimal, max_len: Int) -> Result<List<Account>, RegisterError>
+    requires {
+        len(accounts) < 1000000,
+        max_len >= 0,
+        max_len <= 1000000,
+        (new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => push_indexing_identity(accounts, Account { id: new_id, balance: init_balance }),
+    }
+    ensures {
+        (len(accounts) >= max_len) => (result == Err(RegisterError.CapacityFull)),
+        (len(accounts) < max_len && new_id <= 0) => (result == Err(RegisterError.InvalidId)),
+        (len(accounts) < max_len && new_id > 0 && (init_balance < 0.0d || init_balance > 1000000000.0d)) => (result == Err(RegisterError.InvalidBalance)),
+        (len(accounts) < max_len && new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => (result is Ok && match result {
+            Ok(updated) => len(updated) == len(accounts) + 1 && updated[len(accounts)].id == new_id && updated[len(accounts)].balance == init_balance && (forall i in 0..len(accounts) { updated[i] == accounts[i] }),
+            Err(_) => false,
+        }),
+    }
+{
+    ?t05_register_account_impl
+}

@@ -1,0 +1,504 @@
+// ============================================================================
+// Institutional Settlement Migration Suite — Legacy V1 Engine (T01)
+// ============================================================================
+// Represents the legacy single-balance settlement ledger prior to segregated
+// reserve accounting. Deliberately defines `type Account` (without `reserve`)
+// alongside 10+ legacy types and 10+ verified distractor functions to test
+// cross-module namespace disambiguation (`V1.Account` vs `V2.Account`) and
+// context pruning in large multi-file Axiom workspaces.
+// ============================================================================
+
+import "common.ax" as C;
+
+// Legacy V1 account model: holds a single unsegregated `balance` field.
+// Note: Does NOT have a `reserve` field (introduced only in `core_v2.ax`).
+type Account = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+// Legacy journal entry emitted for each single-balance posting.
+type LegacyLedgerEntry = {
+    entry_id: Int,
+    account_id: Int,
+    delta: Decimal,
+    is_credit: Bool,
+} invariant {
+    entry_id > 0,
+    account_id > 0,
+    delta >= 0.0d,
+    delta <= 100000000.0d,
+}
+
+// Legacy administrative freeze reasons recorded on V1 accounts.
+type LegacyFreezeCode =
+    | Active
+    | SoftHold
+    | LegalFreeze
+    | ClosedOut
+
+// Legacy nightly batch processing descriptor.
+type LegacyBatchJob = {
+    job_id: Int,
+    processed_count: Int,
+    max_capacity: Int,
+} invariant {
+    job_id > 0,
+    processed_count >= 0,
+    max_capacity >= processed_count,
+    max_capacity <= 100000,
+}
+
+// Legacy fee tier classification for retail vs institutional accounts.
+type LegacyFeeTier =
+    | RetailBasic
+    | CommercialStd
+    | InstitutionalPrime
+
+// Legacy outbound payout instruction awaiting settlement rail submission.
+type LegacyPayoutOrder = {
+    order_id: Int,
+    source_id: Int,
+    gross: Decimal,
+    flat_fee: Decimal,
+} invariant {
+    order_id > 0,
+    source_id > 0,
+    gross >= 0.0d,
+    gross <= 500000000.0d,
+    flat_fee >= 0.0d,
+    flat_fee <= gross,
+}
+
+// Legacy end-of-day balance snapshot archived for regulatory audits.
+type LegacyBalanceSnapshot = {
+    account_id: Int,
+    opening_balance: Decimal,
+    closing_balance: Decimal,
+} invariant {
+    account_id > 0,
+    opening_balance >= 0.0d,
+    opening_balance <= 1000000000.0d,
+    closing_balance >= 0.0d,
+    closing_balance <= 1000000000.0d,
+}
+
+// Legacy audit envelope tracking operator overrides on V1 postings.
+type LegacyAuditRecord = {
+    audit_id: Int,
+    operator_id: Int,
+    reason_code: Int,
+} invariant {
+    audit_id > 0,
+    operator_id > 0,
+    reason_code >= 0,
+    reason_code <= 999,
+}
+
+// Legacy settlement floor and ceiling policy per account group.
+type LegacySettlementRule = {
+    min_floor: Decimal,
+    single_tx_cap: Decimal,
+    rebate_bps: Int,
+} invariant {
+    min_floor >= 0.0d,
+    min_floor <= 100000000.0d,
+    single_tx_cap >= min_floor,
+    single_tx_cap <= 500000000.0d,
+    rebate_bps >= 0,
+    rebate_bps <= 250,
+}
+
+// Legacy intraday overdraft buffer band granted to prime clients.
+type LegacyOverdraftBand = {
+    account_id: Int,
+    used_credit: Decimal,
+    credit_limit: Decimal,
+} invariant {
+    account_id > 0,
+    used_credit >= 0.0d,
+    used_credit <= credit_limit,
+    credit_limit <= 200000000.0d,
+}
+
+// Legacy clearing ticket pairing an account with a clearing window priority.
+type LegacyClearingTicket = {
+    ticket_id: Int,
+    account_id: Int,
+    priority: Int,
+    amount: Decimal,
+} invariant {
+    ticket_id > 0,
+    account_id > 0,
+    priority >= 1,
+    priority <= 10,
+    amount >= 0.0d,
+    amount <= 100000000.0d,
+}
+
+// Legacy reconciliation status code used before V2 dual-column migration.
+type LegacyReconState =
+    | Pending
+    | Matched
+    | VarianceDetected
+    | Escalated
+
+// Legacy wire transfer instruction queued by V1 branch terminals.
+type LegacyWireInstruction = {
+    wire_id: Int,
+    sender_id: Int,
+    beneficiary_id: Int,
+    principal: Decimal,
+    wire_fee: Decimal,
+} invariant {
+    wire_id > 0,
+    sender_id > 0,
+    beneficiary_id > 0,
+    principal >= 0.0d,
+    principal <= 500000000.0d,
+    wire_fee >= 0.0d,
+    wire_fee <= 10000.0d,
+}
+
+// Legacy daily interest accrual record computed under V1 simple-rate rules.
+type LegacyInterestAccrual = {
+    account_id: Int,
+    day_count: Int,
+    accrued_amount: Decimal,
+    rate_bps: Int,
+} invariant {
+    account_id > 0,
+    day_count >= 0,
+    day_count <= 366,
+    accrued_amount >= 0.0d,
+    accrued_amount <= 50000000.0d,
+    rate_bps >= 0,
+    rate_bps <= 2000,
+}
+
+// Legacy recurring standing order configured for corporate sweep accounts.
+type LegacyStandingOrder = {
+    standing_id: Int,
+    source_account: Int,
+    target_account: Int,
+    sweep_amount: Decimal,
+    cadence_days: Int,
+} invariant {
+    standing_id > 0,
+    source_account > 0,
+    target_account > 0,
+    sweep_amount >= 0.0d,
+    sweep_amount <= 100000000.0d,
+    cadence_days >= 1,
+    cadence_days <= 365,
+}
+
+// Legacy end-of-day branch summary aggregated before archival cutover.
+type LegacyEndOfDaySummary = {
+    branch_id: Int,
+    total_credits: Decimal,
+    total_debits: Decimal,
+    posting_count: Int,
+} invariant {
+    branch_id > 0,
+    total_credits >= 0.0d,
+    total_credits <= 500000000.0d,
+    total_debits >= 0.0d,
+    total_debits <= 500000000.0d,
+    posting_count >= 0,
+    posting_count <= 1000000,
+}
+
+// Legacy exception queue entry requiring manual operations desk resolution.
+type LegacyExceptionQueue = {
+    queue_id: Int,
+    open_items: Int,
+    resolved_items: Int,
+    sla_breached: Bool,
+} invariant {
+    queue_id > 0,
+    open_items >= 0,
+    open_items <= 50000,
+    resolved_items >= 0,
+    resolved_items <= 50000,
+}
+
+// Legacy event bus used by V1 batch daemons.
+effect LegacyBus {
+    fn publish_posting(account_id: Int, amount: Decimal): ()
+    fn record_freeze_notice(account_id: Int, severity: Int): ()
+}
+
+// Ghost specification: net payout delivered after subtracting flat fee.
+ghost fn payout_net_amount(order: LegacyPayoutOrder) -> Decimal {
+    order.gross - order.flat_fee
+}
+
+// Ghost specification: net intraday movement between opening and closing snapshot.
+ghost fn snapshot_net_change(snap: LegacyBalanceSnapshot) -> Decimal {
+    snap.closing_balance - snap.opening_balance
+}
+
+// Ghost specification: remaining unused overdraft credit in a legacy band.
+ghost fn unused_overdraft(band: LegacyOverdraftBand) -> Decimal {
+    band.credit_limit - band.used_credit
+}
+
+// Ghost specification: remaining item slots in a legacy batch job.
+ghost fn remaining_job_slots(job: LegacyBatchJob) -> Int {
+    job.max_capacity - job.processed_count
+}
+
+// Ghost specification: gross debit required to settle a legacy wire instruction.
+ghost fn wire_total_debit(w: LegacyWireInstruction) -> Decimal {
+    w.principal + w.wire_fee
+}
+
+// Ghost specification: total exception tickets processed in a branch queue.
+ghost fn exception_total_tickets(q: LegacyExceptionQueue) -> Int {
+    q.open_items + q.resolved_items
+}
+
+// Ghost specification: net credit flow reported in a legacy end-of-day summary.
+ghost fn branch_net_flow(s: LegacyEndOfDaySummary) -> Decimal {
+    s.total_credits - s.total_debits
+}
+
+// Distractor pure function 1: credit a positive amount onto a V1 Account.
+fn v1_credit_account(acc: Account, amount: Decimal) -> Account
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+        acc.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.balance == acc.balance + amount,
+    }
+{
+    Account {
+        id: acc.id,
+        balance: acc.balance + amount,
+    }
+}
+
+// Distractor pure function 2: debit a bounded amount from a V1 Account.
+fn v1_debit_account(acc: Account, amount: Decimal) -> Account
+    requires {
+        amount >= 0.0d,
+        amount <= acc.balance,
+    }
+    ensures {
+        result.id == acc.id,
+        result.balance == acc.balance - amount,
+    }
+{
+    Account {
+        id: acc.id,
+        balance: acc.balance - amount,
+    }
+}
+
+// Distractor pure function 3: flat legacy wire fee by fee tier.
+fn v1_compute_flat_fee(tier: LegacyFeeTier) -> Decimal
+    ensures {
+        match tier {
+            LegacyFeeTier.RetailBasic => result == 25.0d,
+            LegacyFeeTier.CommercialStd => result == 12.0d,
+            LegacyFeeTier.InstitutionalPrime => result == 3.0d,
+        },
+    }
+{
+    match tier {
+        LegacyFeeTier.RetailBasic => 25.0d,
+        LegacyFeeTier.CommercialStd => 12.0d,
+        LegacyFeeTier.InstitutionalPrime => 3.0d,
+    }
+}
+
+// Distractor pure function 4: clamp a proposed transfer into rule bounds.
+fn v1_clamp_transfer(amount: Decimal, rule: LegacySettlementRule) -> Decimal
+    requires {
+        amount >= 0.0d,
+        amount <= 1000000000.0d,
+    }
+    ensures {
+        result >= rule.min_floor,
+        result <= rule.single_tx_cap,
+        (amount < rule.min_floor) => (result == rule.min_floor),
+        (amount > rule.single_tx_cap) => (result == rule.single_tx_cap),
+        (amount >= rule.min_floor && amount <= rule.single_tx_cap) => (result == amount),
+    }
+{
+    if amount < rule.min_floor {
+        rule.min_floor
+    } else if amount > rule.single_tx_cap {
+        rule.single_tx_cap
+    } else {
+        amount
+    }
+}
+
+// Distractor pure function 5: verify whether a V1 Account meets minimum floor.
+fn v1_is_above_floor(acc: Account, rule: LegacySettlementRule) -> Bool
+    ensures {
+        result == (acc.balance >= rule.min_floor),
+    }
+{
+    acc.balance >= rule.min_floor
+}
+
+// Distractor pure function 6: map legacy freeze state to numeric alert severity.
+fn v1_freeze_severity(code: LegacyFreezeCode) -> Int
+    ensures {
+        match code {
+            LegacyFreezeCode.Active => result == 0,
+            LegacyFreezeCode.SoftHold => result == 1,
+            LegacyFreezeCode.LegalFreeze => result == 3,
+            LegacyFreezeCode.ClosedOut => result == 4,
+        },
+    }
+{
+    match code {
+        LegacyFreezeCode.Active => 0,
+        LegacyFreezeCode.SoftHold => 1,
+        LegacyFreezeCode.LegalFreeze => 3,
+        LegacyFreezeCode.ClosedOut => 4,
+    }
+}
+
+// Distractor pure function 7: compute exact basis-point fee rebate on legacy volume.
+fn v1_apply_rebate(fee_paid: Decimal, rule: LegacySettlementRule) -> Decimal
+    requires {
+        fee_paid >= 0.0d,
+        fee_paid <= 1000000.0d,
+    }
+    ensures {
+        result >= 0.0d,
+        result <= fee_paid,
+        result == fee_paid - (fee_paid * rule.rebate_bps) / 10000,
+    }
+{
+    let rebate = (fee_paid * rule.rebate_bps) / 10000;
+    fee_paid - rebate
+}
+
+// Distractor pure function 8: compute net beneficiary payout from a V1 payout order.
+fn v1_net_payout(order: LegacyPayoutOrder) -> Decimal
+    ensures {
+        result >= 0.0d,
+        result == payout_net_amount(order),
+    }
+{
+    order.gross - order.flat_fee
+}
+
+// Distractor pure function 9: compute remaining intraday overdraft headroom.
+fn v1_overdraft_headroom(band: LegacyOverdraftBand) -> Decimal
+    ensures {
+        result >= 0.0d,
+        result == unused_overdraft(band),
+    }
+{
+    band.credit_limit - band.used_credit
+}
+
+// Distractor pure function 10: compute remaining capacity in a legacy batch job.
+fn v1_batch_capacity(job: LegacyBatchJob) -> Int
+    ensures {
+        result >= 0,
+        result == remaining_job_slots(job),
+    }
+{
+    job.max_capacity - job.processed_count
+}
+
+// Effectful legacy helper 1: broadcast a V1 ledger posting over LegacyBus.
+fn v1_emit_posting(entry: LegacyLedgerEntry) -> Int
+    with [LegacyBus]
+{
+    let _pub = LegacyBus.publish_posting(entry.account_id, entry.delta);
+    entry.entry_id
+}
+
+// Effectful legacy helper 2: publish freeze severity alerts for a V1 account.
+fn v1_notify_freeze(acc: Account, code: LegacyFreezeCode) -> Int
+    with [LegacyBus]
+{
+    let sev = v1_freeze_severity(code);
+    let _notice = LegacyBus.record_freeze_notice(acc.id, sev);
+    sev
+}
+
+// Effectful legacy helper 3: emit payout net settlement telemetry to both buses.
+fn v1_dispatch_payout_telemetry(order: LegacyPayoutOrder) -> Decimal
+    with [LegacyBus, C.CommonAudit]
+{
+    let net = v1_net_payout(order);
+    let _pub = LegacyBus.publish_posting(order.source_id, net);
+    let _met = C.CommonAudit.emit_metric(order.order_id, 1);
+    net
+}
+
+// Effectful legacy helper 4: report overdraft headroom exhaustion to shared audit.
+fn v1_monitor_overdraft(band: LegacyOverdraftBand) -> Decimal
+    with [C.CommonAudit]
+{
+    let avail = v1_overdraft_headroom(band);
+    if avail == 0.0d {
+        let _alert = C.CommonAudit.emit_alert(3, band.account_id);
+        avail
+    } else {
+        avail
+    }
+}
+
+// Effectful legacy helper 5: dispatch legacy wire instruction onto LegacyBus.
+fn v1_dispatch_wire(w: LegacyWireInstruction) -> Decimal
+    with [LegacyBus, C.CommonAudit]
+{
+    let total = w.principal + w.wire_fee;
+    let _pub = LegacyBus.publish_posting(w.sender_id, total);
+    let _met = C.CommonAudit.emit_metric(w.wire_id, w.beneficiary_id);
+    total
+}
+
+// Effectful legacy helper 6: audit branch end-of-day summary and flag high volume.
+fn v1_publish_eod_summary(summary: LegacyEndOfDaySummary) -> Int
+    with [C.CommonAudit]
+{
+    let _met = C.CommonAudit.emit_metric(summary.branch_id, summary.posting_count);
+    if summary.total_debits > summary.total_credits {
+        let _al = C.CommonAudit.emit_alert(2, summary.branch_id);
+        summary.posting_count
+    } else {
+        summary.posting_count
+    }
+}
+
+// Effectful legacy helper 7: escalate SLA-breached legacy exception queues.
+fn v1_escalate_exception_queue(q: LegacyExceptionQueue) -> Int
+    with [C.CommonAudit]
+{
+    if q.sla_breached && q.open_items > 0 {
+        let _al = C.CommonAudit.emit_alert(4, q.queue_id);
+        q.open_items
+    } else {
+        let _met = C.CommonAudit.emit_metric(q.queue_id, q.resolved_items);
+        q.open_items
+    }
+}
+
+// Effectful legacy helper 8: broadcast standing order execution telemetry.
+fn v1_execute_standing_order(so: LegacyStandingOrder, window: C.SettlementWindow) -> Int
+    with [LegacyBus, C.CommonAudit]
+{
+    let rank = C.window_priority_rank(window);
+    let _pub = LegacyBus.publish_posting(so.source_account, so.sweep_amount);
+    let _met = C.CommonAudit.emit_metric(so.standing_id, rank);
+    rank
+}

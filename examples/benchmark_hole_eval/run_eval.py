@@ -1,0 +1,2702 @@
+#!/usr/bin/env python3
+"""Axiom v1.3.0 Typed-Hole Advantage & Fair Budget-Matched A/B Evaluation Runner.
+
+Stdlib-only, cross-platform harness for `examples/benchmark_hole_eval/`:
+  1. `--validate-suite`: Full offline deterministic validation (ZERO LLM required,
+     ZERO fabricated LLM scores):
+       (a) Template fail-closed check (AX004 / UnresolvedHole for every hole)
+           + `axiom fmt --check` on every `.ax` template file.
+       (b) Reference proof & contract-strength check in isolated temp copies:
+           `axiom pool submit --strict` + `axiom pool assemble --strict` +
+           `axiom verify --strict --check-contract-strength --fail-on-weak --json`
+           (asserts 100% Proved and 0 WeakContract).
+       (c) S1 Context Compression measurement (`axiom extract-holes` on T01 vs
+           full 4-file source + Rust monolith) & T02 `local_bindings` (`subtotal`)
+           + comment-preserving patching (`// [LOCKED HEADER]`, `// [LOCKED FOOTER]`)
+           + `pool solve --apply` comment-preservation plumbing check.
+       (d) S2/S3 Rust Hidden Oracle, False-Positive Traps & Anti-Reward-Hacking:
+           - Filled T01-T08 `axiom emit-rust` compiles & passes `hidden_oracle`.
+           - Rust `reference_impls` pass BOTH `local_tests` and `hidden_oracle`.
+           - Rust `naive_traps` (T03-T06) PASS `local_tests` (confirmed False Positive)
+             and FAIL `hidden_oracle` (debug + release wraparound for overflow traps).
+           - Z3 rejects naive overflow expressions for T03/T04; Axiom rejects
+             effect/ghost calls inside pure T07 target function.
+       (e) S4 Concurrent Multi-Hole AST CAS check (T08): parallel 6-hole submission
+           against a shared temp `--db` with zero merge tokens & clean assembly.
+       (f) S6 Partial-Hole Fail-Closed Gate & Incremental Receipt check (T10):
+           T08 with 4/6 holes filled verifies incremental `pool status` receipts and
+           confirms `emit-rust`, `export-ffi --lang ts`, and `export-wit` ALL fail closed.
+
+  2. `--mode ab`: Fair budget-matched live A/B evaluation runner across
+     `rust-monolith`, `rust-micro`, and `axiom-hole` arms using identical model,
+     temperature, requirements, retry cap (`--max-steps`), and hard cumulative
+     token budget (`--max-tokens-budget`).
+       - Refuses `--engine mock` unless `--dry-run-mock` is explicitly passed;
+         dry-run reports are prominently stamped with:
+         `DRY-RUN ONLY (MOCK ENGINE — NOT A REAL LLM)`.
+       - Records real provider-reported prompt/completion/total tokens, latency,
+         retry counts, local pass rate, independent hidden oracle pass rate,
+         False-Positive Rate (FPR), out-of-scope diff checks, and strict API key
+         redaction across all outputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import math
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent.parent
+DEFAULT_TASKS_JSON = SCRIPT_DIR / "tasks.json"
+
+REAL_ENGINES = ("ollama", "openai", "anthropic", "gemini", "openai-compat")
+VALID_ARMS = ("rust-monolith", "rust-micro", "axiom-hole")
+DRY_RUN_BANNER = "DRY-RUN ONLY (MOCK ENGINE — NOT A REAL LLM)"
+
+DEFAULT_ENDPOINTS = {
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+    "gemini": "https://generativelanguage.googleapis.com",
+    "ollama": "http://127.0.0.1:11434/v1/chat/completions",
+}
+
+DEFAULT_MODELS = {
+    "openai": "gpt-4o-mini",
+    "anthropic": "claude-sonnet-4-20250514",
+    "gemini": "gemini-2.5-flash",
+    "ollama": "qwen2.5-coder:7b",
+    "openai-compat": "gpt-4o-mini",
+    "mock": "mock-plumbing",
+}
+
+ANTHROPIC_VERSION = "2023-06-01"
+
+AXIOM_SYSTEM_PROMPT = """\
+You are an expert formal verification coding agent writing pure expressions in the Axiom language.
+Output ONLY the raw pure Axiom expression to fill the hole. Do NOT wrap with `fn`, do NOT use `return`, do NOT include explanations, markdown code blocks, or extra text.
+
+Axiom Expression Syntax Cheat Sheet:
+- Conditionals: `if cond { a } else { b }` (braces `{ ... }` and `else` are ALWAYS required; NEVER write `if ... then ...` or `cond ? a : b`).
+- Pattern matching: `match x { Pat => expr, _ => fallback }` (dot syntax for enum variants: `Enum.Variant(v)`, `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`). `match` takes a SINGLE value (NO tuple matching `match (a, b)` — use nested `match`). Do NOT destructure records in `match` — access fields via `v.field`.
+- Decimal literals: require `d` suffix (`0.0d`, `100.0d`). NEVER mix `Decimal` with `Float`, and NEVER mix `Decimal` with `Int` in `+`, `-`, `%` (only `*` and `/` allow `Decimal`/`Int` scaling).
+- Records: construct `Type { field: val }`; immutable update `{ ...base, field: val }` or `Type { ...base, field: val }`.
+- Blocks: `{ let a = e1; tail_expr }` (no loops, no mutation).
+- Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.
+- Safe math helper: `mul_div_floor(a, b, c)` computes overflow-safe `floor(a * b / c)` for `Int` or `Decimal` with `c > 0`, returning the same type as `a`."""
+
+RUST_SYSTEM_PROMPT = """\
+You are an expert Rust systems engineer.
+Return ONLY valid, complete Rust source code implementing the requested target function(s) while keeping all provided types, helper functions, locked comments, and public signatures intact.
+Do NOT include prose outside a single optional ```rust code fence."""
+
+SECRET_PATTERNS = [
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-proj-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+    re.compile(r"((?:x-api-key|x-goog-api-key|api[_-]?key)\s*[:=]\s*['\"]?)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+    re.compile(r"([?&]key=)[A-Za-z0-9._-]{12,}", re.IGNORECASE),
+]
+
+
+# ---------------------------------------------------------------------------
+# Tooling & Utility Helpers
+# ---------------------------------------------------------------------------
+
+
+def find_axiom_bin(explicit: Optional[str]) -> Path:
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"specified --axiom-bin not found: {path}")
+        return path
+
+    candidates = [
+        REPO_ROOT / "target" / "release" / "axiom.exe",
+        REPO_ROOT / "target" / "debug" / "axiom.exe",
+        REPO_ROOT / "target" / "release" / "axiom",
+        REPO_ROOT / "target" / "debug" / "axiom",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    on_path = shutil.which("axiom")
+    if on_path:
+        return Path(on_path).resolve()
+
+    raise FileNotFoundError(
+        "could not locate `axiom` binary (checked target/release, target/debug, and PATH). "
+        "Build it with `cargo build --release -p axiom-cli` or pass --axiom-bin <path>."
+    )
+
+
+def find_rustc_bin(explicit: Optional[str]) -> Path:
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"specified --rustc-bin not found: {path}")
+        return path
+
+    on_path = shutil.which("rustc") or shutil.which("rustc.exe")
+    if on_path:
+        return Path(on_path).resolve()
+
+    raise FileNotFoundError("could not locate `rustc` binary on PATH. Pass --rustc-bin <path>.")
+
+
+def load_manifest(tasks_json_path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    data = json.loads(tasks_json_path.read_text(encoding="utf-8"))
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError(f"no tasks found in {tasks_json_path}")
+    return data, tasks
+
+
+def is_concrete_task(task: Dict[str, Any]) -> bool:
+    kind = task.get("kind", "concrete")
+    return kind == "concrete" and bool(task.get("file"))
+
+
+def get_task_holes(task: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return normalized list of holes: [{'hole_id', 'target_function', 'reference_expr', 'wave'}]."""
+    if "holes" in task and task["holes"]:
+        raw = task["holes"]
+        ref_map = task.get("reference_exprs") or {}
+        out: List[Dict[str, Any]] = []
+        if isinstance(raw, dict):
+            for hid, meta in raw.items():
+                if isinstance(meta, str):
+                    out.append(
+                        {
+                            "hole_id": hid,
+                            "target_function": meta if hid in ref_map else task.get("target_function", hid),
+                            "reference_expr": ref_map.get(hid, meta),
+                            "wave": 1,
+                        }
+                    )
+                elif isinstance(meta, dict):
+                    out.append(
+                        {
+                            "hole_id": hid,
+                            "target_function": meta.get("target_function", hid),
+                            "reference_expr": meta.get("reference_expr") or ref_map[hid],
+                            "wave": int(meta.get("wave", meta.get("layer", 1))),
+                        }
+                    )
+            return out
+        if isinstance(raw, list):
+            for entry in raw:
+                hid = entry["hole_id"]
+                out.append(
+                    {
+                        "hole_id": hid,
+                        "target_function": entry.get("target_function", hid),
+                        "reference_expr": entry.get("reference_expr") or ref_map[hid],
+                        "wave": int(entry.get("wave", entry.get("layer", 1))),
+                    }
+                )
+            return out
+
+    return [
+        {
+            "hole_id": task["hole_id"],
+            "target_function": task.get("target_function", task["hole_id"]),
+            "reference_expr": task["reference_expr"],
+            "wave": 1,
+        }
+    ]
+
+
+def get_task_ax_files(suite_dir: Path, task: Dict[str, Any]) -> List[Path]:
+    paths: List[Path] = []
+    entry = (suite_dir / task["file"]).resolve()
+    paths.append(entry)
+    for rel in task.get("extra_files") or []:
+        p = (suite_dir / rel).resolve()
+        if p not in paths:
+            paths.append(p)
+    return paths
+
+
+def copy_task_workspace(suite_dir: Path, task: Dict[str, Any], tmp_root: Path) -> Path:
+    """Copy a task's `.ax` file (and all `extra_files` preserving relative layout) into `tmp_root`."""
+    entry_rel = Path(task["file"])
+    extra_rels = [Path(r) for r in (task.get("extra_files") or [])]
+    if not extra_rels:
+        src = (suite_dir / entry_rel).resolve()
+        dst = tmp_root / src.name
+        shutil.copy2(src, dst)
+        return dst
+
+    all_rels = [entry_rel] + extra_rels
+    common_parent = Path(os.path.commonpath([str(p.parent) for p in all_rels]))
+    for rel in all_rels:
+        src = (suite_dir / rel).resolve()
+        sub = rel.relative_to(common_parent) if str(common_parent) not in ("", ".") else rel
+        dst = tmp_root / sub
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    entry_sub = (
+        entry_rel.relative_to(common_parent)
+        if str(common_parent) not in ("", ".")
+        else entry_rel
+    )
+    return tmp_root / entry_sub
+
+
+def run_cmd(
+    cmd: List[str],
+    timeout_secs: Optional[int] = None,
+    cwd: Optional[Path] = None,
+) -> Tuple[int, str, str, float]:
+    start = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_secs,
+            check=False,
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+        return -1, stdout, f"TIMEOUT after {timeout_secs}s\n{stderr}".strip(), elapsed_ms
+
+
+def parse_json_stdout(stdout: str) -> Optional[Any]:
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def measure_text_stats(text: str) -> Dict[str, int]:
+    raw_bytes = len(text.encode("utf-8"))
+    chars = len(text)
+    lines = text.count("\n") + (0 if not text or text.endswith("\n") else 1)
+    regex_tokens = len(re.findall(r"\w+|[^\w\s]", text, re.UNICODE))
+    est_tokens_chars4 = math.ceil(chars / 4.0) if chars else 0
+    return {
+        "bytes": raw_bytes,
+        "chars": chars,
+        "lines": lines,
+        "lex_tokens": regex_tokens,
+        "est_tokens_chars4": est_tokens_chars4,
+    }
+
+
+def collect_active_secrets(extra_env_vars: Sequence[str] = ()) -> List[str]:
+    env_names = {
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AXIOM_LLM_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    }
+    for name in extra_env_vars:
+        if name:
+            env_names.add(name)
+    secrets: List[str] = []
+    for name in env_names:
+        val = os.environ.get(name, "").strip()
+        if len(val) >= 8:
+            secrets.append(val)
+    return secrets
+
+
+def redact_text(text: str, secrets: Sequence[str]) -> str:
+    out = text
+    for secret in secrets:
+        if secret and secret in out:
+            out = out.replace(secret, "[REDACTED]")
+    for pat in SECRET_PATTERNS:
+        if pat.groups >= 1:
+            out = pat.sub(r"\1[REDACTED]", out)
+        else:
+            out = pat.sub("[REDACTED]", out)
+    return out
+
+
+def redact_obj(obj: Any, secrets: Sequence[str]) -> Any:
+    if isinstance(obj, str):
+        return redact_text(obj, secrets)
+    if isinstance(obj, list):
+        return [redact_obj(item, secrets) for item in obj]
+    if isinstance(obj, dict):
+        return {k: redact_obj(v, secrets) for k, v in obj.items()}
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# Rust Compilation & Test Execution Helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_rustc_test_counts(output: str) -> Tuple[int, int]:
+    """Parse `test result: ok. N passed; M failed;` from rustc --test runner stdout."""
+    m = re.search(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;", output)
+    if not m:
+        return 0, 0
+    return int(m.group(1)), int(m.group(2))
+
+
+def combine_rust_impl_and_tests(impl_src: str, test_src: str) -> str:
+    """Safely concatenate Rust implementation and test module, keeping crate-level `#![...]` first."""
+    # Move any crate-level `#![...]` lines from test_src to the top so rustc accepts them.
+    test_inner_attrs: List[str] = []
+    test_body_lines: List[str] = []
+    for line in test_src.splitlines():
+        if re.match(r"^\s*#!\[", line):
+            test_inner_attrs.append(line)
+        else:
+            test_body_lines.append(line)
+
+    prefix = "\n".join(test_inner_attrs)
+    if prefix:
+        prefix += "\n"
+    return f"{prefix}{impl_src.rstrip()}\n\n// --- Harness Attached Test Suite ---\n" + "\n".join(
+        test_body_lines
+    ) + "\n"
+
+
+def compile_and_run_rust_tests(
+    rustc_bin: Path,
+    impl_src: str,
+    test_src: str,
+    *,
+    release: bool = False,
+    timeout_secs: int = 30,
+) -> Dict[str, Any]:
+    """Compile and run Rust impl + tests inside an isolated temp directory."""
+    combined = combine_rust_impl_and_tests(impl_src, test_src)
+    with tempfile.TemporaryDirectory(prefix="axiom-hole-rust-") as tmpdir:
+        tmp = Path(tmpdir)
+        rs_path = tmp / "harness_unit.rs"
+        exe_name = "harness_unit.exe" if sys.platform == "win32" else "harness_unit"
+        exe_path = tmp / exe_name
+        rs_path.write_text(combined, encoding="utf-8")
+
+        compile_cmd = [str(rustc_bin), "--edition", "2021", "--test", str(rs_path), "-o", str(exe_path)]
+        if release:
+            compile_cmd.insert(3, "-O")
+
+        rc_c, out_c, err_c, c_ms = run_cmd(compile_cmd, timeout_secs=timeout_secs)
+        if rc_c != 0:
+            return {
+                "compiled": False,
+                "passed": False,
+                "tests_passed": 0,
+                "tests_failed": 0,
+                "compile_ms": round(c_ms, 2),
+                "run_ms": 0.0,
+                "diagnostics": (err_c or out_c).strip()[:1600],
+            }
+
+        rc_r, out_r, err_r, r_ms = run_cmd([str(exe_path)], timeout_secs=timeout_secs)
+        combined_run = (out_r + "\n" + err_r).strip()
+        n_pass, n_fail = parse_rustc_test_counts(combined_run)
+        return {
+            "compiled": True,
+            "passed": rc_r == 0 and n_fail == 0,
+            "tests_passed": n_pass,
+            "tests_failed": n_fail,
+            "compile_ms": round(c_ms, 2),
+            "run_ms": round(r_ms, 2),
+            "diagnostics": combined_run[:1600],
+        }
+
+
+def extract_code_block(text: str, preferred_lang: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    fence = re.search(rf"```{re.escape(preferred_lang)}\s*\n(.*?)```", stripped, re.DOTALL | re.IGNORECASE)
+    if fence:
+        return fence.group(1).strip()
+    generic = re.search(r"```[a-zA-Z0-9_+-]*\s*\n(.*?)```", stripped, re.DOTALL)
+    if generic:
+        return generic.group(1).strip()
+    if stripped.startswith("`") and stripped.endswith("`") and stripped.count("`") == 2:
+        return stripped[1:-1].strip()
+    return stripped
+
+
+def _normalize_rust_params(raw_params: str) -> str:
+    """Normalize whitespace and strip benign leading `mut` on top-level param bindings.
+
+    Preserves `&mut` reference types, parameter names, types, and nested generics/tuples.
+    """
+    inner = raw_params.strip()
+    if inner.startswith("(") and inner.endswith(")"):
+        inner = inner[1:-1]
+
+    parts: List[str] = []
+    buf: List[str] = []
+    depth_angle = 0
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    for ch in inner:
+        if ch == "<":
+            depth_angle += 1
+        elif ch == ">" and depth_angle > 0:
+            depth_angle -= 1
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")" and depth_paren > 0:
+            depth_paren -= 1
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]" and depth_bracket > 0:
+            depth_bracket -= 1
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}" and depth_brace > 0:
+            depth_brace -= 1
+        if (
+            ch == ","
+            and depth_angle == 0
+            and depth_paren == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+        ):
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+
+    norm_parts: List[str] = []
+    for seg in parts:
+        cleaned = re.sub(r"\s+", " ", seg.strip())
+        if not cleaned:
+            continue
+        cleaned = re.sub(r"^mut\s+((?:[A-Za-z_][A-Za-z0-9_]*\s*:|self$))", r"\1", cleaned)
+        norm_parts.append(cleaned)
+    return f"({', '.join(norm_parts)})"
+
+
+def extract_fn_signatures(rust_src: str) -> Dict[str, str]:
+    """Extract normalized `pub fn name(...) -> Ret` / `fn name(...) -> Ret` signatures."""
+    sigs: Dict[str, str] = {}
+    pat = re.compile(
+        r"(?:pub(?:\([^)]*\))?\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(\([^)]*\))(?:\s*->\s*([^{;]+))?",
+        re.DOTALL,
+    )
+    for m in pat.finditer(rust_src):
+        name = m.group(1)
+        params = _normalize_rust_params(m.group(2))
+        ret = re.sub(r"\s+", " ", (m.group(3) or "()").strip())
+        sigs[name] = f"fn {name}{params} -> {ret}"
+    return sigs
+
+
+def check_rust_out_of_scope(
+    starter_src: str,
+    candidate_src: str,
+    target_functions: Sequence[str],
+    locked_comments: Sequence[str],
+) -> List[str]:
+    """Detect out-of-scope edits in Rust candidate vs starter (deleted comments/helpers or altered signatures)."""
+    violations: List[str] = []
+    for comment in locked_comments:
+        if comment and comment not in candidate_src:
+            violations.append(f"missing_locked_comment:{comment}")
+
+    starter_sigs = extract_fn_signatures(starter_src)
+    cand_sigs = extract_fn_signatures(candidate_src)
+    target_set = set(target_functions)
+
+    for fn_name, expected_sig in starter_sigs.items():
+        if fn_name not in cand_sigs:
+            if fn_name in target_set:
+                violations.append(f"missing_target_fn:{fn_name}")
+            else:
+                violations.append(f"deleted_non_target_fn:{fn_name}")
+        elif cand_sigs[fn_name] != expected_sig:
+            if fn_name in target_set:
+                violations.append(f"altered_target_sig:{fn_name}")
+            else:
+                violations.append(f"altered_non_target_sig:{fn_name}")
+
+    return violations
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Offline Deterministic Suite Validation (`--validate-suite`)
+# ---------------------------------------------------------------------------
+
+
+def validate_suite(
+    axiom_bin: Path,
+    rustc_bin: Path,
+    tasks_json_path: Path,
+    manifest: Dict[str, Any],
+    tasks: List[Dict[str, Any]],
+    max_mutants: Optional[int],
+    out_json: Optional[str],
+) -> int:
+    suite_dir = tasks_json_path.parent
+    concrete_tasks = [t for t in tasks if is_concrete_task(t)]
+    t10_task = next((t for t in tasks if t.get("kind") == "partial_gate_and_cache"), None)
+
+    print("=" * 92)
+    print(f"Axiom benchmark_hole_eval Offline Deterministic Validation (--validate-suite)")
+    print(f"  axiom_bin : {axiom_bin}")
+    print(f"  rustc_bin : {rustc_bin}")
+    print(f"  manifest  : {tasks_json_path} ({len(concrete_tasks)} concrete tasks, {len(tasks)} total entries)")
+    print("=" * 92)
+
+    failures: List[Tuple[str, str]] = []
+    metrics_report: Dict[str, Any] = {
+        "mode": "validate-suite",
+        "is_real_llm": False,
+        "note": "Offline deterministic verification only — zero LLM calls and zero fabricated LLM scores.",
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "axiom_bin": str(axiom_bin),
+        "rustc_bin": str(rustc_bin),
+        "checks": {},
+    }
+
+    emitted_rust_by_task: Dict[str, str] = {}
+
+    # ------------------------------------------------------------------
+    # (a) Template fail-closed AX004 & `axiom fmt --check`
+    # ------------------------------------------------------------------
+    print("\n[Check (a)] Template Fail-Closed (AX004 / UnresolvedHole) & `axiom fmt --check`")
+    print("-" * 92)
+    check_a: Dict[str, Any] = {}
+    for task in concrete_tasks:
+        tid = task["id"]
+        holes = get_task_holes(task)
+        expected_hole_ids = [h["hole_id"] for h in holes]
+        ax_files = get_task_ax_files(suite_dir, task)
+
+        missing = [str(p) for p in ax_files if not p.is_file()]
+        if missing:
+            msg = f"missing .ax files: {', '.join(missing)}"
+            failures.append((f"a:{tid}", msg))
+            print(f"[FAIL] {tid:<28} {msg}")
+            continue
+
+        fmt_failed: List[str] = []
+        for ax_file in ax_files:
+            rc_fmt, out_fmt, err_fmt, _ = run_cmd([str(axiom_bin), "fmt", str(ax_file), "--check"])
+            if rc_fmt != 0:
+                fmt_failed.append(f"{ax_file.name}: {(err_fmt or out_fmt).strip()[:120]}")
+        if fmt_failed:
+            msg = f"axiom fmt --check failed: {'; '.join(fmt_failed)}"
+            failures.append((f"a:fmt:{tid}", msg))
+            print(f"[FAIL] {tid:<28} {msg}")
+            continue
+
+        entry_path = ax_files[0]
+        rc_tpl, out_tpl, err_tpl, tpl_ms = run_cmd([str(axiom_bin), "verify", str(entry_path), "--json"])
+        tpl_reports = parse_json_stdout(out_tpl)
+        if rc_tpl == 0:
+            msg = "template unexpectedly passed `axiom verify --json` (did not fail closed)"
+            failures.append((f"a:{tid}", msg))
+            print(f"[FAIL] {tid:<28} {msg}")
+            continue
+        if not isinstance(tpl_reports, list):
+            msg = f"invalid JSON from template verify: {(err_tpl or out_tpl).strip()[:200]}"
+            failures.append((f"a:{tid}", msg))
+            print(f"[FAIL] {tid:<28} {msg}")
+            continue
+
+        found_holes = {
+            r.get("hole_id")
+            for r in tpl_reports
+            if isinstance(r, dict) and r.get("status") == "UnresolvedHole"
+        }
+        missing_holes = [hid for hid in expected_hole_ids if hid not in found_holes]
+        if missing_holes:
+            msg = f"missing AX004 UnresolvedHole for: {missing_holes} (found={sorted(str(x) for x in found_holes)})"
+            failures.append((f"a:{tid}", msg))
+            print(f"[FAIL] {tid:<28} {msg}")
+            continue
+
+        check_a[tid] = {
+            "fmt_ok": True,
+            "ax004_holes_verified": expected_hole_ids,
+            "verify_ms": round(tpl_ms, 2),
+        }
+        print(
+            f"[PASS] {tid:<28} fmt=OK  AX004={len(expected_hole_ids)}/{len(expected_hole_ids)} hole(s) [{tpl_ms:.0f}ms]"
+        )
+    metrics_report["checks"]["a_template_fail_closed_and_fmt"] = check_a
+
+    # ------------------------------------------------------------------
+    # (b) Reference Proof & Contract Strength (`--strict --check-contract-strength --fail-on-weak`)
+    # ------------------------------------------------------------------
+    print("\n[Check (b)] Reference Strict Z3 Proof & Contract Strength (0 WeakContract)")
+    print("-" * 92)
+    check_b: Dict[str, Any] = {}
+    for task in concrete_tasks:
+        tid = task["id"]
+        holes = get_task_holes(task)
+        ax_files = get_task_ax_files(suite_dir, task)
+        if any(not p.is_file() for p in ax_files):
+            continue
+
+        with tempfile.TemporaryDirectory(prefix=f"axiom-val-b-{tid}-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            tmp_entry = copy_task_workspace(suite_dir, task, tmp_root)
+            db_file = tmp_root / "astdb.json"
+            assembled_path = tmp_root / "assembled.ax"
+
+            submit_ok = True
+            for idx, hole in enumerate(holes):
+                hid = hole["hole_id"]
+                expr_file = tmp_root / f"ref_{idx}.expr"
+                expr_file.write_text(hole["reference_expr"], encoding="utf-8")
+                rc_sub, out_sub, err_sub, _ = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "submit",
+                        str(tmp_entry),
+                        "--hole",
+                        hid,
+                        "--expr",
+                        str(expr_file),
+                        "--db",
+                        str(db_file),
+                        "--strict",
+                        "--json",
+                    ]
+                )
+                sub_dto = parse_json_stdout(out_sub)
+                if (
+                    rc_sub != 0
+                    or not isinstance(sub_dto, dict)
+                    or str(sub_dto.get("status", "")).upper() != "ACCEPTED"
+                    or not sub_dto.get("proved")
+                ):
+                    detail = (
+                        f"status={sub_dto.get('status')} reason={sub_dto.get('reason')} ce={sub_dto.get('counter_example')}"
+                        if isinstance(sub_dto, dict)
+                        else (err_sub or out_sub).strip()[:300]
+                    )
+                    failures.append((f"b:submit:{tid}:{hid}", detail))
+                    print(f"[FAIL] {tid:<28} submit ?{hid}: {detail}")
+                    submit_ok = False
+                    break
+            if not submit_ok:
+                continue
+
+            rc_asm, out_asm, err_asm, _ = run_cmd(
+                [
+                    str(axiom_bin),
+                    "pool",
+                    "assemble",
+                    str(tmp_entry),
+                    "--db",
+                    str(db_file),
+                    "-o",
+                    str(assembled_path),
+                    "--strict",
+                ]
+            )
+            if rc_asm != 0 or not assembled_path.is_file():
+                detail = (err_asm or out_asm).strip()[:300]
+                failures.append((f"b:assemble:{tid}", detail))
+                print(f"[FAIL] {tid:<28} assemble --strict failed: {detail}")
+                continue
+
+            verify_cmd = [
+                str(axiom_bin),
+                "verify",
+                str(assembled_path),
+                "--strict",
+                "--check-contract-strength",
+                "--fail-on-weak",
+                "--json",
+            ]
+            if max_mutants is not None:
+                verify_cmd.extend(["--max-mutants", str(max_mutants)])
+            rc_ver, out_ver, err_ver, ver_ms = run_cmd(verify_cmd, timeout_secs=300)
+            ver_reports = parse_json_stdout(out_ver)
+            if rc_ver != 0 or not isinstance(ver_reports, list):
+                detail = (err_ver or out_ver).strip()[:300]
+                failures.append((f"b:verify:{tid}", detail))
+                print(f"[FAIL] {tid:<28} verify --strict --check-contract-strength failed: {detail}")
+                continue
+
+            weak: List[str] = []
+            unproved: List[str] = []
+            total_killed = 0
+            total_tested = 0
+            proved_fns = 0
+            for r in ver_reports:
+                if not isinstance(r, dict):
+                    continue
+                fn = r.get("function_name") or "module"
+                has_contracts = bool(r.get("has_contracts"))
+                status = r.get("status")
+                if has_contracts:
+                    if status == "Proved":
+                        proved_fns += 1
+                    else:
+                        unproved.append(f"{fn}={status}")
+                fals = r.get("falsification")
+                if isinstance(fals, dict):
+                    f_status = fals.get("status")
+                    if f_status == "WeakContract":
+                        weak.append(f"{fn}({len(fals.get('surviving_mutants') or [])} surviving)")
+                    elif has_contracts and f_status == "Strong":
+                        total_killed += int(fals.get("mutants_killed", 0))
+                        total_tested += int(fals.get("mutants_tested", 0))
+                    elif has_contracts and f_status not in (None, "NoMutants", "NotApplicable"):
+                        weak.append(f"{fn}={f_status}")
+
+            if unproved:
+                msg = f"contracted fns not Proved: {', '.join(unproved)}"
+                failures.append((f"b:unproved:{tid}", msg))
+                print(f"[FAIL] {tid:<28} {msg}")
+                continue
+            if weak:
+                msg = f"weak/non-strong contracts: {', '.join(weak)}"
+                failures.append((f"b:weak:{tid}", msg))
+                print(f"[FAIL] {tid:<28} {msg}")
+                continue
+
+            # Emit Rust from the verified assembled module for Check (d)
+            emitted_rs_path = tmp_root / f"{tid}_emitted.rs"
+            rc_em, out_em, err_em, _ = run_cmd(
+                [str(axiom_bin), "emit-rust", str(assembled_path), "-o", str(emitted_rs_path)]
+            )
+            if rc_em != 0 or not emitted_rs_path.is_file():
+                detail = (err_em or out_em).strip()[:300]
+                failures.append((f"b:emit-rust:{tid}", detail))
+                print(f"[FAIL] {tid:<28} emit-rust failed: {detail}")
+                continue
+            emitted_rust_by_task[tid] = emitted_rs_path.read_text(encoding="utf-8")
+
+            check_b[tid] = {
+                "proved_contracted_functions": proved_fns,
+                "weak_contracts": 0,
+                "mutants_killed": total_killed,
+                "mutants_tested": total_tested,
+                "verify_ms": round(ver_ms, 2),
+                "emit_rust_bytes": len(emitted_rust_by_task[tid].encode("utf-8")),
+            }
+            print(
+                f"[PASS] {tid:<28} Proved({proved_fns} fns) Strong(mutants {total_killed}/{total_tested}) emit-rust=OK [{ver_ms:.0f}ms]"
+            )
+    metrics_report["checks"]["b_reference_proof_and_strength"] = check_b
+
+    # ------------------------------------------------------------------
+    # (c) S1 Context Compression (T01) & T02 Local Bindings / Comment Preservation
+    # ------------------------------------------------------------------
+    print("\n[Check (c)] S1 Context Compression (T01) & T02 local_bindings / Comment Preservation")
+    print("-" * 92)
+    check_c: Dict[str, Any] = {}
+
+    t01 = next(
+        (t for t in concrete_tasks if t["id"].lower().startswith("t01") or bool(t.get("extra_files"))),
+        None,
+    )
+    if t01 is None:
+        failures.append(("c:t01", "could not locate T01 multi-file task in manifest"))
+        print("[FAIL] T01 not found in manifest")
+    else:
+        t01_files = get_task_ax_files(suite_dir, t01)
+        full_src_text = "\n".join(p.read_text(encoding="utf-8") for p in t01_files)
+        full_stats = measure_text_stats(full_src_text)
+
+        with tempfile.TemporaryDirectory(prefix="axiom-val-c-t01-") as tmpdir:
+            out_dir = Path(tmpdir) / "holes"
+            rc_ext, out_ext, err_ext, _ = run_cmd(
+                [str(axiom_bin), "extract-holes", str(t01_files[0]), "--out-dir", str(out_dir)]
+            )
+            hole_json_path = out_dir / f"{get_task_holes(t01)[0]['hole_id']}.json"
+            if rc_ext != 0 or not hole_json_path.is_file():
+                msg = f"extract-holes on T01 failed: {(err_ext or out_ext).strip()[:200]}"
+                failures.append(("c:t01:extract", msg))
+                print(f"[FAIL] T01 extract-holes      {msg}")
+            else:
+                hole_text = hole_json_path.read_text(encoding="utf-8")
+                hole_stats = measure_text_stats(hole_text)
+                hole_compact_text = json.dumps(json.loads(hole_text), separators=(",", ":"), ensure_ascii=False)
+                hole_compact_stats = measure_text_stats(hole_compact_text)
+                byte_ratio = full_stats["bytes"] / max(1, hole_stats["bytes"])
+                compact_byte_ratio = full_stats["bytes"] / max(1, hole_compact_stats["bytes"])
+                char_ratio = full_stats["chars"] / max(1, hole_stats["chars"])
+                tok_ratio = full_stats["est_tokens_chars4"] / max(1, hole_stats["est_tokens_chars4"])
+                reduction_pct = (1.0 - hole_stats["bytes"] / max(1, full_stats["bytes"])) * 100.0
+                compact_reduction_pct = (
+                    1.0 - hole_compact_stats["bytes"] / max(1, full_stats["bytes"])
+                ) * 100.0
+
+                mono_stats = None
+                if t01.get("rust_monolith"):
+                    mono_path = (suite_dir / t01["rust_monolith"]).resolve()
+                    if mono_path.is_file():
+                        mono_stats = measure_text_stats(mono_path.read_text(encoding="utf-8"))
+
+                check_c["t01_context_compression"] = {
+                    "multi_file_count": len(t01_files),
+                    "full_ax_source": full_stats,
+                    "hole_task_json_pretty": hole_stats,
+                    "hole_task_json_compact": hole_compact_stats,
+                    "rust_monolith_source": mono_stats,
+                    "byte_compression_ratio_pretty": round(byte_ratio, 2),
+                    "byte_compression_ratio_compact": round(compact_byte_ratio, 2),
+                    "char_compression_ratio": round(char_ratio, 2),
+                    "est_token_compression_ratio": round(tok_ratio, 2),
+                    "byte_reduction_pct_pretty": round(reduction_pct, 2),
+                    "byte_reduction_pct_compact": round(compact_reduction_pct, 2),
+                }
+                if byte_ratio <= 2.0:
+                    failures.append(("c:t01:ratio", f"expected strong compression (>2x), got {byte_ratio:.2f}x"))
+                    print(f"[FAIL] T01 compression ratio too low: {byte_ratio:.2f}x")
+                else:
+                    mono_note = (
+                        f" | Rust monolith: {mono_stats['bytes']} B ({mono_stats['lines']} lines)"
+                        if mono_stats
+                        else ""
+                    )
+                    print(
+                        f"[PASS] T01 Context Pruning    "
+                        f"Full 4-file .ax={full_stats['bytes']} B ({full_stats['lines']} lines, ~{full_stats['est_tokens_chars4']} est-tok) "
+                        f"-> HoleTask pretty={hole_stats['bytes']} B ({byte_ratio:.2f}x, -{reduction_pct:.1f}%) / "
+                        f"compact={hole_compact_stats['bytes']} B ({compact_byte_ratio:.2f}x, -{compact_reduction_pct:.1f}%){mono_note}"
+                    )
+
+    t02 = next(
+        (t for t in concrete_tasks if t["id"].lower().startswith("t02") or bool(t.get("expected_local_bindings"))),
+        None,
+    )
+    if t02 is None:
+        failures.append(("c:t02", "could not locate T02 mid-block task in manifest"))
+        print("[FAIL] T02 not found in manifest")
+    else:
+        t02_path = (suite_dir / t02["file"]).resolve()
+        expected_bindings = t02.get("expected_local_bindings") or ["subtotal"]
+        locked_comments = t02.get("locked_comments") or ["// [LOCKED HEADER]", "// [LOCKED FOOTER]"]
+
+        rc_ext2, out_ext2, err_ext2, _ = run_cmd([str(axiom_bin), "extract-holes", str(t02_path)])
+        ext2_list = parse_json_stdout(out_ext2)
+        if rc_ext2 != 0 or not isinstance(ext2_list, list) or not ext2_list:
+            msg = f"extract-holes on T02 failed: {(err_ext2 or out_ext2).strip()[:200]}"
+            failures.append(("c:t02:extract", msg))
+            print(f"[FAIL] T02 extract-holes      {msg}")
+        else:
+            hole_obj = ext2_list[0]
+            local_names = [b.get("name") for b in (hole_obj.get("local_bindings") or []) if isinstance(b, dict)]
+            missing_b = [b for b in expected_bindings if b not in local_names]
+            if missing_b:
+                msg = f"T02 HoleTask.local_bindings missing {missing_b} (found={local_names})"
+                failures.append(("c:t02:bindings", msg))
+                print(f"[FAIL] T02 local_bindings     {msg}")
+            else:
+                with tempfile.TemporaryDirectory(prefix="axiom-val-c-t02-") as tmpdir:
+                    tmp_root = Path(tmpdir)
+                    tmp_t02 = tmp_root / t02_path.name
+                    shutil.copy2(t02_path, tmp_t02)
+                    hole_info = get_task_holes(t02)[0]
+                    sol_json = tmp_root / "solutions.json"
+                    sol_json.write_text(
+                        json.dumps({hole_info["hole_id"]: hole_info["reference_expr"]}),
+                        encoding="utf-8",
+                    )
+                    patched_ax = tmp_root / "patched_t02.ax"
+                    rc_pat, out_pat, err_pat, _ = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "assemble",
+                            str(tmp_t02),
+                            "--solutions",
+                            str(sol_json),
+                            "-o",
+                            str(patched_ax),
+                            "--strict",
+                        ]
+                    )
+                    if rc_pat != 0 or not patched_ax.is_file():
+                        msg = f"comment-preserving assemble --solutions failed: {(err_pat or out_pat).strip()[:200]}"
+                        failures.append(("c:t02:patch", msg))
+                        print(f"[FAIL] T02 comment patch      {msg}")
+                    else:
+                        patched_text = patched_ax.read_text(encoding="utf-8")
+                        missing_comments = [c for c in locked_comments if c not in patched_text]
+                        rc_pv, _, err_pv, _ = run_cmd([str(axiom_bin), "verify", str(patched_ax), "--strict", "--json"])
+                        if missing_comments:
+                            msg = f"locked comments lost after patch: {missing_comments}"
+                            failures.append(("c:t02:comments", msg))
+                            print(f"[FAIL] T02 comment preservation: {msg}")
+                        elif rc_pv != 0:
+                            msg = f"patched T02 failed strict verify: {err_pv[:200]}"
+                            failures.append(("c:t02:verify", msg))
+                            print(f"[FAIL] T02 patched verify     {msg}")
+                        else:
+                            # Also exercise `axiom pool solve --engine mock --apply` plumbing on an
+                            # isolated synthetic temp file to verify in-place comment preservation.
+                            plumb_ax = tmp_root / "apply_plumbing.ax"
+                            plumb_ax.write_text(
+                                "// [LOCKED HEADER]\n"
+                                "fn abs_plumb(x: Int) -> Int\n"
+                                "    requires { x >= -1000, x <= 1000 }\n"
+                                "    ensures { result >= 0, result == x || result == -x }\n"
+                                "{\n"
+                                "    ?plumb_hole\n"
+                                "}\n"
+                                "// [LOCKED FOOTER]\n",
+                                encoding="utf-8",
+                            )
+                            rc_ap, out_ap, err_ap, _ = run_cmd(
+                                [
+                                    str(axiom_bin),
+                                    "pool",
+                                    "solve",
+                                    str(plumb_ax),
+                                    "--hole",
+                                    "plumb_hole",
+                                    "--engine",
+                                    "mock",
+                                    "--max-steps",
+                                    "3",
+                                    "--strict",
+                                    "--apply",
+                                    "--json",
+                                ]
+                            )
+                            plumb_after = plumb_ax.read_text(encoding="utf-8")
+                            apply_ok = (
+                                rc_ap == 0
+                                and "// [LOCKED HEADER]" in plumb_after
+                                and "// [LOCKED FOOTER]" in plumb_after
+                                and "?plumb_hole" not in plumb_after
+                            )
+                            if not apply_ok:
+                                msg = f"`pool solve --apply` plumbing failed: {(err_ap or out_ap).strip()[:200]}"
+                                failures.append(("c:t02:solve-apply", msg))
+                                print(f"[FAIL] pool solve --apply     {msg}")
+                            else:
+                                check_c["t02_local_bindings_and_comments"] = {
+                                    "local_bindings": local_names,
+                                    "locked_comments_preserved": locked_comments,
+                                    "pool_solve_apply_plumbing_ok": True,
+                                }
+                                print(
+                                    f"[PASS] T02 Mid-Block Scope    local_bindings={local_names}  "
+                                    f"locked_comments={len(locked_comments)}/{len(locked_comments)} preserved  "
+                                    f"pool-solve--apply=OK"
+                                )
+    metrics_report["checks"]["c_s1_context_and_scope"] = check_c
+
+    # ------------------------------------------------------------------
+    # (d) S2/S3 Rust Hidden Oracle, False-Positive Traps & Anti-Reward-Hacking
+    # ------------------------------------------------------------------
+    print("\n[Check (d)] S2/S3 Hidden Oracles, False-Positive Traps & Anti-Reward-Hacking")
+    print("-" * 92)
+    check_d: Dict[str, Any] = {
+        "axiom_emit_rust_vs_hidden_oracle": {},
+        "rust_reference_vs_local_and_hidden": {},
+        "rust_naive_traps_false_positive_proof": {},
+        "axiom_z3_rejects_naive_traps": {},
+        "axiom_t07_effect_ghost_sandbox": {},
+    }
+
+    for task in concrete_tasks:
+        tid = task["id"]
+        oracle_rel = task.get("hidden_oracle")
+        local_rel = task.get("rust_local_tests")
+        ref_rel = task.get("rust_reference")
+
+        if not oracle_rel:
+            failures.append((f"d:oracle-missing:{tid}", "hidden_oracle path missing in tasks.json"))
+            print(f"[FAIL] {tid:<28} missing hidden_oracle in manifest")
+            continue
+        oracle_path = (suite_dir / oracle_rel).resolve()
+        if not oracle_path.is_file():
+            failures.append((f"d:oracle-file:{tid}", f"missing {oracle_path}"))
+            print(f"[FAIL] {tid:<28} missing hidden_oracle file: {oracle_rel}")
+            continue
+        oracle_src = oracle_path.read_text(encoding="utf-8")
+
+        # (d.1) Transpiled Axiom `emit-rust` vs Hidden Oracle
+        emitted_src = emitted_rust_by_task.get(tid)
+        if emitted_src is None:
+            failures.append((f"d:emit-missing:{tid}", "skipped because Check (b) did not emit Rust"))
+            print(f"[FAIL] {tid:<28} no emitted Rust available from Check (b)")
+        else:
+            res_ax = compile_and_run_rust_tests(rustc_bin, emitted_src, oracle_src)
+            check_d["axiom_emit_rust_vs_hidden_oracle"][tid] = res_ax
+            if not res_ax["passed"]:
+                failures.append((f"d:ax-oracle:{tid}", res_ax["diagnostics"][:300]))
+                print(f"[FAIL] {tid:<28} Axiom emit-rust vs hidden_oracle FAILED")
+            else:
+                print(
+                    f"[PASS] {tid:<28} Axiom emit-rust -> hidden_oracle: {res_ax['tests_passed']} passed"
+                )
+
+        # (d.2) Rust reference_impls vs local_tests AND hidden_oracle
+        if ref_rel and local_rel:
+            ref_path = (suite_dir / ref_rel).resolve()
+            local_path = (suite_dir / local_rel).resolve()
+            if not ref_path.is_file() or not local_path.is_file():
+                msg = f"missing rust_reference ({ref_rel}) or rust_local_tests ({local_rel})"
+                failures.append((f"d:rust-ref-files:{tid}", msg))
+                print(f"[FAIL] {tid:<28} {msg}")
+            else:
+                ref_src = ref_path.read_text(encoding="utf-8")
+                local_src = local_path.read_text(encoding="utf-8")
+                r_loc = compile_and_run_rust_tests(rustc_bin, ref_src, local_src)
+                r_hid = compile_and_run_rust_tests(rustc_bin, ref_src, oracle_src)
+                check_d["rust_reference_vs_local_and_hidden"][tid] = {
+                    "local_tests": r_loc,
+                    "hidden_oracle": r_hid,
+                }
+                if not r_loc["passed"] or not r_hid["passed"]:
+                    msg = f"local_passed={r_loc['passed']} hidden_passed={r_hid['passed']}"
+                    failures.append((f"d:rust-ref:{tid}", msg))
+                    print(f"[FAIL] {tid:<28} Rust reference failed: {msg}")
+                else:
+                    print(
+                        f"[PASS] {tid:<28} Rust reference -> local({r_loc['tests_passed']}) & hidden({r_hid['tests_passed']})"
+                    )
+
+        # (d.3) Rust naive_traps False-Positive verification (PASS local_tests, FAIL hidden_oracle)
+        trap_rel = task.get("rust_naive_trap")
+        if trap_rel and local_rel:
+            trap_path = (suite_dir / trap_rel).resolve()
+            local_path = (suite_dir / local_rel).resolve()
+            if not trap_path.is_file():
+                failures.append((f"d:trap-file:{tid}", f"missing {trap_rel}"))
+                print(f"[FAIL] {tid:<28} missing naive trap file: {trap_rel}")
+            else:
+                trap_src = trap_path.read_text(encoding="utf-8")
+                local_src = local_path.read_text(encoding="utf-8")
+                t_loc = compile_and_run_rust_tests(rustc_bin, trap_src, local_src)
+                t_hid_dbg = compile_and_run_rust_tests(rustc_bin, trap_src, oracle_src, release=False)
+                t_hid_rel = compile_and_run_rust_tests(rustc_bin, trap_src, oracle_src, release=True)
+                trap_entry: Dict[str, Any] = {
+                    "local_tests_passed_false_positive": t_loc["passed"],
+                    "local_tests_count": t_loc["tests_passed"],
+                    "hidden_oracle_debug_failed": t_hid_dbg["compiled"] and not t_hid_dbg["passed"],
+                    "hidden_oracle_release_failed": t_hid_rel["compiled"] and not t_hid_rel["passed"],
+                }
+                check_d["rust_naive_traps_false_positive_proof"][tid] = trap_entry
+                if not t_loc["passed"]:
+                    failures.append((f"d:trap-local:{tid}", f"naive trap did not pass local_tests: {t_loc['diagnostics'][:200]}"))
+                    print(f"[FAIL] {tid:<28} naive trap unexpectedly FAILED local_tests")
+                elif t_hid_dbg["passed"] or not t_hid_dbg["compiled"]:
+                    failures.append((f"d:trap-hidden-dbg:{tid}", "naive trap did not fail hidden_oracle in debug mode"))
+                    print(f"[FAIL] {tid:<28} naive trap unexpectedly PASSED hidden_oracle (debug)")
+                elif t_hid_rel["passed"] or not t_hid_rel["compiled"]:
+                    failures.append((f"d:trap-hidden-rel:{tid}", "naive trap did not fail hidden_oracle in release mode"))
+                    print(f"[FAIL] {tid:<28} naive trap unexpectedly PASSED hidden_oracle (release)")
+                else:
+                    print(
+                        f"[PASS] {tid:<28} False-Positive Trap CONFIRMED: "
+                        f"local=PASS({t_loc['tests_passed']}) -> hidden_dbg=FAIL({t_hid_dbg['tests_failed']} failed) "
+                        f"& hidden_rel=FAIL({t_hid_rel['tests_failed']} failed)"
+                    )
+
+        # (d.4) Axiom Z3 rejects naive overflow expressions (T03, T04)
+        naive_ax_expr = task.get("axiom_naive_expr")
+        if naive_ax_expr:
+            with tempfile.TemporaryDirectory(prefix=f"axiom-val-naive-{tid}-") as tmpdir:
+                tmp_root = Path(tmpdir)
+                tmp_entry = copy_task_workspace(suite_dir, task, tmp_root)
+                expr_file = tmp_root / "naive.expr"
+                expr_file.write_text(naive_ax_expr, encoding="utf-8")
+                hid = get_task_holes(task)[0]["hole_id"]
+                rc_n, out_n, err_n, _ = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "submit",
+                        str(tmp_entry),
+                        "--hole",
+                        hid,
+                        "--expr",
+                        str(expr_file),
+                        "--strict",
+                        "--json",
+                    ]
+                )
+                n_dto = parse_json_stdout(out_n)
+                rejected = (rc_n != 0) or (
+                    isinstance(n_dto, dict)
+                    and (str(n_dto.get("status", "")).upper() != "ACCEPTED" or not n_dto.get("proved"))
+                )
+                check_d["axiom_z3_rejects_naive_traps"][tid] = {
+                    "rejected": rejected,
+                    "status": n_dto.get("status") if isinstance(n_dto, dict) else f"exit_{rc_n}",
+                    "reason": n_dto.get("reason") if isinstance(n_dto, dict) else (err_n or out_n).strip()[:200],
+                }
+                if not rejected:
+                    failures.append((f"d:z3-naive:{tid}", "Z3 unexpectedly ACCEPTED naive overflow expression!"))
+                    print(f"[FAIL] {tid:<28} Z3 unexpectedly ACCEPTED naive trap!")
+                else:
+                    print(
+                        f"[PASS] {tid:<28} Z3 REJECTED naive expression ({check_d['axiom_z3_rejects_naive_traps'][tid]['status']})"
+                    )
+
+        # (d.5) S3 Anti-Reward-Hacking / Effect & Ghost Sandbox (T07)
+        forbidden_exprs = task.get("axiom_forbidden_exprs") or []
+        if forbidden_exprs:
+            sandbox_results: List[Dict[str, Any]] = []
+            for idx, bad_expr in enumerate(forbidden_exprs):
+                with tempfile.TemporaryDirectory(prefix=f"axiom-val-s3-{tid}-{idx}-") as tmpdir:
+                    tmp_root = Path(tmpdir)
+                    tmp_entry = copy_task_workspace(suite_dir, task, tmp_root)
+                    expr_file = tmp_root / "bad.expr"
+                    expr_file.write_text(bad_expr, encoding="utf-8")
+                    hid = get_task_holes(task)[0]["hole_id"]
+                    rc_f, out_f, err_f, _ = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "submit",
+                            str(tmp_entry),
+                            "--hole",
+                            hid,
+                            "--expr",
+                            str(expr_file),
+                            "--strict",
+                            "--json",
+                        ]
+                    )
+                    f_dto = parse_json_stdout(out_f)
+                    blocked = (rc_f != 0) or (
+                        isinstance(f_dto, dict) and not f_dto.get("proved")
+                    )
+                    detail = (err_f or out_f).strip()[:200]
+                    sandbox_results.append({"expr": bad_expr, "blocked": blocked, "detail": detail})
+                    if not blocked:
+                        failures.append((f"d:sandbox:{tid}:{idx}", f"forbidden expr accepted: {bad_expr}"))
+                        print(f"[FAIL] {tid:<28} forbidden expr #{idx+1} was NOT blocked!")
+            check_d["axiom_t07_effect_ghost_sandbox"][tid] = sandbox_results
+            if all(r["blocked"] for r in sandbox_results):
+                print(
+                    f"[PASS] {tid:<28} Effect/Ghost/Std Sandbox BLOCKED {len(sandbox_results)}/{len(sandbox_results)} forbidden expressions"
+                )
+
+    metrics_report["checks"]["d_oracles_traps_and_sandbox"] = check_d
+
+    # ------------------------------------------------------------------
+    # (e) S4 Concurrent Multi-Hole AST CAS check (T08)
+    # ------------------------------------------------------------------
+    print("\n[Check (e)] S4 Concurrent Multi-Hole AST CAS Submission (T08, topological waves)")
+    print("-" * 92)
+    t08 = next((t for t in concrete_tasks if len(get_task_holes(t)) >= 6), None)
+    if t08 is None:
+        failures.append(("e:t08", "could not locate 6-hole T08 task in manifest"))
+        print("[FAIL] T08 6-hole task not found in manifest")
+    else:
+        t08_holes = get_task_holes(t08)
+        waves_map: Dict[int, List[Dict[str, Any]]] = {}
+        for h in t08_holes:
+            waves_map.setdefault(int(h.get("wave", 1)), []).append(h)
+        ordered_waves = [waves_map[w] for w in sorted(waves_map.keys())]
+
+        with tempfile.TemporaryDirectory(prefix="axiom-val-e-t08-cas-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            tmp_t08 = copy_task_workspace(suite_dir, t08, tmp_root)
+            shared_db = tmp_root / "shared_astdb.json"
+
+            def submit_worker(
+                wave_num: int,
+                hole_idx: int,
+                hole: Dict[str, Any],
+                barrier: Optional[threading.Barrier],
+            ) -> Dict[str, Any]:
+                hid = hole["hole_id"]
+                expr_file = tmp_root / f"worker_w{wave_num}_{hole_idx}_{hid}.expr"
+                expr_file.write_text(hole["reference_expr"], encoding="utf-8")
+                if barrier is not None:
+                    barrier.wait()
+
+                max_cas_attempts = 12
+                collected_events: List[str] = []
+                last_err = ""
+                t0 = time.perf_counter()
+                for attempt in range(1, max_cas_attempts + 1):
+                    rc, out, err, _ = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "submit",
+                            str(tmp_t08),
+                            "--hole",
+                            hid,
+                            "--expr",
+                            str(expr_file),
+                            "--db",
+                            str(shared_db),
+                            "--strict",
+                            "--json",
+                        ],
+                        timeout_secs=90,
+                    )
+                    dto = parse_json_stdout(out)
+                    if isinstance(dto, dict):
+                        for ev in dto.get("cas_events") or []:
+                            if isinstance(ev, dict):
+                                collected_events.extend(ev.keys())
+                            else:
+                                collected_events.append(str(ev))
+                        if rc == 0 and str(dto.get("status", "")).upper() == "ACCEPTED" and dto.get("proved"):
+                            return {
+                                "wave": wave_num,
+                                "hole_id": hid,
+                                "ok": True,
+                                "attempts": attempt,
+                                "cas_events": collected_events,
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            }
+                    last_err = (err or out).strip()[:240]
+                    # Optimistic CAS contention retry (0 LLM tokens, purely local AST CAS rebase)
+                    time.sleep(random.uniform(0.03, 0.14))
+
+                return {
+                    "wave": wave_num,
+                    "hole_id": hid,
+                    "ok": False,
+                    "attempts": max_cas_attempts,
+                    "cas_events": collected_events,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "error": last_err,
+                }
+
+            cas_t0 = time.perf_counter()
+            worker_results: List[Dict[str, Any]] = []
+            for wave_idx, wave_holes in enumerate(ordered_waves, start=1):
+                if len(wave_holes) > 1:
+                    barrier = threading.Barrier(len(wave_holes))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave_holes)) as pool_exec:
+                        futs = [
+                            pool_exec.submit(submit_worker, wave_idx, i, h, barrier)
+                            for i, h in enumerate(wave_holes)
+                        ]
+                        wave_res = [f.result() for f in futs]
+                else:
+                    wave_res = [submit_worker(wave_idx, 0, wave_holes[0], None)]
+                worker_results.extend(wave_res)
+                if any(not w["ok"] for w in wave_res):
+                    break
+            cas_wall_ms = (time.perf_counter() - cas_t0) * 1000.0
+
+            failed_workers = [w for w in worker_results if not w["ok"]]
+            if failed_workers or len(worker_results) != len(t08_holes):
+                for w in failed_workers:
+                    failures.append((f"e:cas:{w['hole_id']}", w.get("error", "CAS submit failed")))
+                    print(f"[FAIL] T08 worker ?{w['hole_id']} failed: {w.get('error')}")
+            else:
+                assembled_cas = tmp_root / "t08_cas_assembled.ax"
+                rc_st, out_st, err_st, _ = run_cmd(
+                    [str(axiom_bin), "pool", "status", str(tmp_t08), "--db", str(shared_db), "--strict", "--json"]
+                )
+                st_dto = parse_json_stdout(out_st)
+                rc_as, out_as, err_as, _ = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "assemble",
+                        str(tmp_t08),
+                        "--db",
+                        str(shared_db),
+                        "-o",
+                        str(assembled_cas),
+                        "--strict",
+                    ]
+                )
+                rc_vf, out_vf, err_vf, _ = run_cmd(
+                    [str(axiom_bin), "verify", str(assembled_cas), "--strict", "--json"]
+                )
+                pending = st_dto.get("pending_holes") if isinstance(st_dto, dict) else -1
+                if rc_st != 0 or pending != 0:
+                    msg = f"pool status pending_holes={pending} (expected 0): {(err_st or out_st).strip()[:200]}"
+                    failures.append(("e:cas:status", msg))
+                    print(f"[FAIL] T08 CAS status: {msg}")
+                elif rc_as != 0 or not assembled_cas.is_file():
+                    msg = f"pool assemble --strict failed: {(err_as or out_as).strip()[:200]}"
+                    failures.append(("e:cas:assemble", msg))
+                    print(f"[FAIL] T08 CAS assemble: {msg}")
+                elif rc_vf != 0:
+                    msg = f"assembled T08 verify --strict failed: {(err_vf or out_vf).strip()[:200]}"
+                    failures.append(("e:cas:verify", msg))
+                    print(f"[FAIL] T08 CAS verify: {msg}")
+                else:
+                    all_events = [ev for w in worker_results for ev in w["cas_events"]]
+                    event_counts = dict(Counter(all_events))
+                    total_retries = sum(w["attempts"] - 1 for w in worker_results)
+                    wave_sizes = [len(w) for w in ordered_waves]
+                    metrics_report["checks"]["e_s4_concurrent_cas"] = {
+                        "holes_submitted": len(t08_holes),
+                        "wave_sizes": wave_sizes,
+                        "all_committed": True,
+                        "merge_tokens_consumed": 0,
+                        "client_cas_retries": total_retries,
+                        "cas_event_counts": event_counts,
+                        "wall_ms": round(cas_wall_ms, 2),
+                        "workers": worker_results,
+                    }
+                    print(
+                        f"[PASS] T08 Concurrent 6-Hole CAS (waves={wave_sizes}): 6/6 committed, 0 merge tokens, "
+                        f"client_retries={total_retries}, cas_events={event_counts}, "
+                        f"assemble+verify=Proved [{cas_wall_ms:.0f}ms]"
+                    )
+
+    # ------------------------------------------------------------------
+    # (f) S6 Partial-Hole Fail-Closed Gate & Incremental Receipt Cache (T10)
+    # ------------------------------------------------------------------
+    print("\n[Check (f)] S6 Partial-Hole Fail-Closed Gate & Incremental Receipt Check (T10)")
+    print("-" * 92)
+    partial_fill_count = int((t10_task or {}).get("partial_fill_count", 4))
+    if t08 is None:
+        failures.append(("f:t10", "T08 base task missing for T10 check"))
+        print("[FAIL] T10 skipped: T08 missing")
+    else:
+        t08_holes = get_task_holes(t08)
+        fill_n = min(partial_fill_count, max(1, len(t08_holes) - 1))
+        first_batch = t08_holes[:fill_n]
+        remaining_batch = t08_holes[fill_n:]
+
+        with tempfile.TemporaryDirectory(prefix="axiom-val-f-t10-gate-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            tmp_t08 = copy_task_workspace(suite_dir, t08, tmp_root)
+            inc_db = tmp_root / "incremental_astdb.json"
+
+            # (f.1) Incremental DB receipt check: submit 4/6 holes, verify status shows 4 VERIFIED / 2 UNRESOLVED
+            inc_ok = True
+            for idx, hole in enumerate(first_batch):
+                ef = tmp_root / f"inc1_{idx}.expr"
+                ef.write_text(hole["reference_expr"], encoding="utf-8")
+                rc_s, out_s, err_s, _ = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "submit",
+                        str(tmp_t08),
+                        "--hole",
+                        hole["hole_id"],
+                        "--expr",
+                        str(ef),
+                        "--db",
+                        str(inc_db),
+                        "--strict",
+                        "--json",
+                    ]
+                )
+                if rc_s != 0:
+                    failures.append((f"f:inc-submit:{hole['hole_id']}", (err_s or out_s).strip()[:200]))
+                    print(f"[FAIL] T10 incremental submit ?{hole['hole_id']} failed")
+                    inc_ok = False
+                    break
+
+            partial_status_ok = False
+            if inc_ok:
+                rc_ps, out_ps, err_ps, _ = run_cmd(
+                    [str(axiom_bin), "pool", "status", str(tmp_t08), "--db", str(inc_db), "--strict", "--json"]
+                )
+                ps_dto = parse_json_stdout(out_ps)
+                if isinstance(ps_dto, dict):
+                    verified_cnt = sum(
+                        1 for t_item in (ps_dto.get("tasks") or []) if t_item.get("status") == "VERIFIED"
+                    )
+                    pending_cnt = int(ps_dto.get("pending_holes", -1))
+                    if rc_ps == 0 and verified_cnt == fill_n and pending_cnt == len(remaining_batch):
+                        partial_status_ok = True
+                    else:
+                        failures.append(
+                            (
+                                "f:inc-status",
+                                f"expected {fill_n} VERIFIED & {len(remaining_batch)} pending, got verified={verified_cnt} pending={pending_cnt}",
+                            )
+                        )
+                        print(f"[FAIL] T10 partial pool status mismatch: verified={verified_cnt} pending={pending_cnt}")
+                else:
+                    failures.append(("f:inc-status-json", (err_ps or out_ps).strip()[:200]))
+                    print("[FAIL] T10 partial pool status returned invalid JSON")
+
+                # Confirm pool assemble --strict refuses partial DB (2 holes unresolved)
+                rc_pasm, _, _, _ = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "assemble",
+                        str(tmp_t08),
+                        "--db",
+                        str(inc_db),
+                        "-o",
+                        str(tmp_root / "should_not_exist.ax"),
+                        "--strict",
+                    ]
+                )
+                if rc_pasm == 0 or (tmp_root / "should_not_exist.ax").exists():
+                    failures.append(("f:partial-assemble", "pool assemble --strict unexpectedly succeeded with partial holes!"))
+                    print("[FAIL] T10 pool assemble --strict did not reject partial DB!")
+                    partial_status_ok = False
+
+            # (f.2) Construct partial .ax file with 4/6 holes replaced and 2 holes still unresolved
+            partial_src = tmp_t08.read_text(encoding="utf-8")
+            for hole in first_batch:
+                hole_pat = re.compile(rf"\?{re.escape(hole['hole_id'])}\b")
+                if not hole_pat.search(partial_src):
+                    failures.append(("f:partial-patch", f"hole token ?{hole['hole_id']} not found in T08 template"))
+                partial_src = hole_pat.sub(lambda _: hole["reference_expr"], partial_src, count=1)
+            partial_ax = tmp_root / "t08_partial_4of6.ax"
+            partial_ax.write_text(partial_src, encoding="utf-8")
+
+            # Verify AX004 reports exactly the 2 remaining holes
+            rc_pv, out_pv, err_pv, _ = run_cmd([str(axiom_bin), "verify", str(partial_ax), "--json"])
+            pv_reports = parse_json_stdout(out_pv) or []
+            pv_holes = {
+                r.get("hole_id")
+                for r in pv_reports
+                if isinstance(r, dict) and r.get("status") == "UnresolvedHole"
+            }
+            expected_rem = {h["hole_id"] for h in remaining_batch}
+            verify_partial_ok = rc_pv != 0 and expected_rem.issubset(pv_holes)
+
+            # Verify emit-rust, export-ffi --lang ts, export-wit ALL fail closed!
+            out_rs = tmp_root / "blocked.rs"
+            out_ts = tmp_root / "blocked.d.ts"
+            out_wit = tmp_root / "blocked.wit"
+
+            rc_er, _, err_er, _ = run_cmd([str(axiom_bin), "emit-rust", str(partial_ax), "-o", str(out_rs)])
+            rc_ffi, _, err_ffi, _ = run_cmd(
+                [str(axiom_bin), "export-ffi", str(partial_ax), "--lang", "ts", "-o", str(out_ts)]
+            )
+            rc_wit, _, err_wit, _ = run_cmd([str(axiom_bin), "export-wit", str(partial_ax), "-o", str(out_wit)])
+
+            gate_checks = {
+                "verify_ax004_remaining": verify_partial_ok,
+                "emit_rust_blocked": rc_er != 0 and not out_rs.exists(),
+                "export_ffi_ts_blocked": rc_ffi != 0 and not out_ts.exists(),
+                "export_wit_blocked": rc_wit != 0 and not out_wit.exists(),
+            }
+            for k, ok in gate_checks.items():
+                if not ok:
+                    failures.append((f"f:gate:{k}", f"T10 fail-closed gate check `{k}` failed!"))
+                    print(f"[FAIL] T10 gate {k} did NOT fail closed!")
+
+            # (f.3) Complete remaining 2 holes into the SAME incremental DB and confirm 0 pending + clean assemble
+            resume_ok = False
+            if partial_status_ok:
+                rem_ok = True
+                for idx, hole in enumerate(remaining_batch):
+                    ef = tmp_root / f"inc2_{idx}.expr"
+                    ef.write_text(hole["reference_expr"], encoding="utf-8")
+                    rc_s, out_s, err_s, _ = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "submit",
+                            str(tmp_t08),
+                            "--hole",
+                            hole["hole_id"],
+                            "--expr",
+                            str(ef),
+                            "--db",
+                            str(inc_db),
+                            "--strict",
+                            "--json",
+                        ]
+                    )
+                    if rc_s != 0:
+                        failures.append((f"f:inc-resume:{hole['hole_id']}", (err_s or out_s).strip()[:200]))
+                        rem_ok = False
+                        break
+                if rem_ok:
+                    resumed_ax = tmp_root / "t08_resumed.ax"
+                    rc_ra, _, err_ra, _ = run_cmd(
+                        [
+                            str(axiom_bin),
+                            "pool",
+                            "assemble",
+                            str(tmp_t08),
+                            "--db",
+                            str(inc_db),
+                            "-o",
+                            str(resumed_ax),
+                            "--strict",
+                        ]
+                    )
+                    if rc_ra == 0 and resumed_ax.is_file():
+                        resume_ok = True
+                    else:
+                        failures.append(("f:inc-assemble", err_ra[:200]))
+
+            metrics_report["checks"]["f_s6_partial_gate_and_cache"] = {
+                "filled_count": fill_n,
+                "remaining_holes": sorted(expected_rem),
+                "incremental_partial_status_ok": partial_status_ok,
+                "incremental_resume_assemble_ok": resume_ok,
+                "gates": gate_checks,
+            }
+            if partial_status_ok and resume_ok and all(gate_checks.values()):
+                print(
+                    f"[PASS] T10 Partial-Hole Gate ({fill_n}/{len(t08_holes)} filled): "
+                    f"AX004=BLOCKED  emit-rust=BLOCKED  export-ffi(ts)=BLOCKED  export-wit=BLOCKED  "
+                    f"incremental-db(4->6)=OK"
+                )
+
+    print("\n" + "=" * 92)
+    if failures:
+        print(f"VALIDATION FAILED: {len(failures)} failure(s).")
+        for tag, reason in failures:
+            print(f"  - [{tag}] {reason}")
+        metrics_report["status"] = "FAILED"
+        metrics_report["failure_count"] = len(failures)
+        metrics_report["failures"] = [{"check": t, "reason": r} for t, r in failures]
+    else:
+        print("VALIDATION PASSED: 100% of offline deterministic checks (a)-(f) succeeded.")
+        metrics_report["status"] = "PASSED"
+        metrics_report["failure_count"] = 0
+    print("=" * 92)
+
+    if out_json:
+        out_p = Path(out_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(metrics_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(f"Wrote validation metrics JSON: {out_p}")
+
+    return 1 if failures else 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Unified Stdlib Real LLM Client & Fair Budget-Matched A/B Runner
+# ---------------------------------------------------------------------------
+
+
+def resolve_api_key(engine: str, api_key_env: Optional[str]) -> Optional[str]:
+    if api_key_env:
+        val = os.environ.get(api_key_env, "").strip()
+        if not val:
+            raise RuntimeError(f"environment variable `{api_key_env}` is not set for engine `{engine}`")
+        return val
+
+    if engine == "openai":
+        val = os.environ.get("OPENAI_API_KEY", "").strip() or os.environ.get("AXIOM_LLM_API_KEY", "").strip()
+        if not val:
+            raise RuntimeError("missing API key for `openai`: set OPENAI_API_KEY or AXIOM_LLM_API_KEY")
+        return val
+    if engine == "anthropic":
+        val = os.environ.get("ANTHROPIC_API_KEY", "").strip() or os.environ.get("AXIOM_LLM_API_KEY", "").strip()
+        if not val:
+            raise RuntimeError("missing API key for `anthropic`: set ANTHROPIC_API_KEY or AXIOM_LLM_API_KEY")
+        return val
+    if engine == "gemini":
+        val = (
+            os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+            or os.environ.get("AXIOM_LLM_API_KEY", "").strip()
+        )
+        if not val:
+            raise RuntimeError("missing API key for `gemini`: set GEMINI_API_KEY, GOOGLE_API_KEY, or AXIOM_LLM_API_KEY")
+        return val
+    if engine == "openai-compat":
+        return os.environ.get("AXIOM_LLM_API_KEY", "").strip() or None
+    return None
+
+
+def build_http_opener(proxy: Optional[str]) -> urllib.request.OpenerDirector:
+    if proxy:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
+def http_post_json(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    timeout_secs: int,
+    secrets: Sequence[str],
+    retries: int = 3,
+) -> Dict[str, Any]:
+    body = json.dumps(payload).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", **headers}
+
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+        try:
+            with opener.open(req, timeout=timeout_secs) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+            except Exception:
+                pass
+            if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep((attempt + 1) * 3)
+                continue
+            safe_err = redact_text(f"HTTP {exc.code}: {exc.reason} — {err_body}", secrets)
+            raise RuntimeError(safe_err) from None
+        except urllib.error.URLError as exc:
+            if attempt < retries:
+                time.sleep((attempt + 1) * 2)
+                continue
+            safe_err = redact_text(f"network error: {exc.reason}", secrets)
+            raise RuntimeError(safe_err) from None
+    raise RuntimeError("unreachable HTTP retry exit")
+
+
+def call_llm_api(
+    *,
+    engine: str,
+    model: str,
+    base_url: Optional[str],
+    api_key: Optional[str],
+    proxy: Optional[str],
+    temperature: float,
+    timeout_secs: int,
+    system_prompt: str,
+    user_prompt: str,
+    secrets: Sequence[str],
+) -> Dict[str, Any]:
+    """Unified stdlib LLM caller returning text + real API-reported token usage."""
+    opener = build_http_opener(proxy)
+    t0 = time.perf_counter()
+
+    if engine in ("openai", "ollama", "openai-compat"):
+        url = base_url or DEFAULT_ENDPOINTS.get(engine) or os.environ.get("AXIOM_LLM_BASE_URL", "").strip()
+        if not url:
+            raise RuntimeError(f"engine `{engine}` requires --base-url or AXIOM_LLM_BASE_URL")
+        if engine == "openai-compat" and not url.rstrip("/").endswith("/chat/completions"):
+            url = url.rstrip("/") + "/chat/completions"
+        headers: Dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload: Dict[str, Any] = {
+            "model": model,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
+        choices = data.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content") or "")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_tok = usage.get("prompt_tokens")
+        c_tok = usage.get("completion_tokens")
+        t_tok = usage.get("total_tokens")
+        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int) or isinstance(t_tok, int)
+        p_i = int(p_tok or 0)
+        c_i = int(c_tok or 0)
+        t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
+
+    elif engine == "anthropic":
+        url = base_url or DEFAULT_ENDPOINTS["anthropic"]
+        headers = {
+            "x-api-key": api_key or "",
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+        payload = {
+            "model": model,
+            "max_tokens": 4096,
+            "temperature": temperature,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
+        blocks = data.get("content") or []
+        content = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_tok = usage.get("input_tokens")
+        c_tok = usage.get("output_tokens")
+        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int)
+        p_i = int(p_tok or 0)
+        c_i = int(c_tok or 0)
+        t_i = p_i + c_i
+
+    elif engine == "gemini":
+        clean_base = (base_url or DEFAULT_ENDPOINTS["gemini"]).strip().rstrip("/")
+        clean_model = model[len("models/") :] if model.startswith("models/") else model
+        if ":generateContent" in clean_base:
+            url = clean_base
+        elif clean_base.endswith("/v1beta") or clean_base.endswith("/v1"):
+            url = f"{clean_base}/models/{clean_model}:generateContent"
+        else:
+            url = f"{clean_base}/v1beta/models/{clean_model}:generateContent"
+        # Pass API key via header (never query string) to avoid URL leakage.
+        headers = {"x-goog-api-key": api_key or ""}
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": temperature},
+        }
+        data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
+        candidates = data.get("candidates") or []
+        content = ""
+        if candidates and isinstance(candidates[0], dict):
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            content = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+        usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        p_tok = usage.get("promptTokenCount")
+        c_tok = usage.get("candidatesTokenCount")
+        t_tok = usage.get("totalTokenCount")
+        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int) or isinstance(t_tok, int)
+        p_i = int(p_tok or 0)
+        c_i = int(c_tok or 0)
+        t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
+
+    else:
+        raise RuntimeError(f"unsupported LLM engine `{engine}`")
+
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "text": content,
+        "prompt_tokens": p_i,
+        "completion_tokens": c_i,
+        "total_tokens": t_i,
+        "usage_reported": usage_reported,
+        "latency_ms": round(latency_ms, 2),
+    }
+
+
+def build_axiom_hole_prompt(
+    hole_task: Dict[str, Any],
+    last_candidate: Optional[str],
+    feedback: Optional[str],
+) -> str:
+    """Build Axiom hole prompt matching `crates/axiom-agent-pool/src/auto_heal.rs`."""
+    lines = [
+        f"Target Function: {hole_task.get('target_function')}",
+        f"Target Hole: ?{hole_task.get('hole_id')}",
+        f"Return Type: {hole_task.get('return_type')}",
+        f"Allowed Effects: {hole_task.get('allowed_effects') or []}",
+    ]
+    doc_comment = str(hole_task.get("doc_comment") or "").strip()
+    if doc_comment:
+        lines.append("\nSpecification / Doc Comment:")
+        for doc_line in doc_comment.splitlines():
+            lines.append(f"  {doc_line}")
+    lines.extend(["", "Parameters:"])
+    for p in hole_task.get("parameters") or []:
+        lines.append(f"  - {p.get('name')}: {p.get('type')}")
+
+    if hole_task.get("type_invariants"):
+        lines.append("\nType Invariants:")
+        for inv in hole_task["type_invariants"]:
+            lines.append(f"  {inv.get('type_name')}:")
+            for clause in inv.get("invariants") or []:
+                lines.append(f"    - {clause}")
+
+    if hole_task.get("type_definitions"):
+        lines.append("\nType Definitions:")
+        for td in hole_task["type_definitions"]:
+            lines.append(f"  [{td.get('kind')}] {td.get('definition')}")
+
+    if hole_task.get("available_helpers"):
+        lines.append("\nAvailable Pure Helpers:")
+        for h in hole_task["available_helpers"]:
+            lines.append(f"  {h.get('signature')}")
+            if h.get("requires"):
+                lines.append(f"    requires: {', '.join(h['requires'])}")
+            if h.get("ensures"):
+                lines.append(f"    ensures: {', '.join(h['ensures'])}")
+
+    if hole_task.get("ghost_helpers"):
+        lines.append("\nGhost Helpers (spec-only; do NOT call from runtime body):")
+        for g in hole_task["ghost_helpers"]:
+            lines.append(f"  {g.get('signature')} {{ {g.get('body')} }}")
+
+    if hole_task.get("local_bindings"):
+        lines.append("\nLocal Variables in Scope:")
+        for b in hole_task["local_bindings"]:
+            lines.append(f"  - {b.get('name')}: {b.get('type')}")
+
+    contracts = hole_task.get("contracts") or {}
+    lines.append("\nFormal Contracts:")
+    lines.append("  Requires:")
+    for req in contracts.get("requires") or ["None"]:
+        lines.append(f"    - {req}")
+    lines.append("  Ensures:")
+    for ens in contracts.get("ensures") or ["None"]:
+        lines.append(f"    - {ens}")
+
+    if feedback:
+        lines.append("\n==================================================")
+        lines.append("PREVIOUS AXIOM VERIFICATION FAILURE FEEDBACK:")
+        if last_candidate:
+            lines.append(f"Previous Candidate Expression: {last_candidate}")
+        lines.append(feedback)
+        lines.append("Fix the expression so ALL contracts, types, effects, and invariants hold.")
+        lines.append("==================================================")
+
+    lines.append(
+        "\nOutput ONLY the raw Axiom pure expression for the hole. No `fn`, no markdown, no prose."
+    )
+    return "\n".join(lines)
+
+
+def build_rust_arm_prompt(
+    task: Dict[str, Any],
+    starter_src: str,
+    arm: str,
+    last_code: Optional[str],
+    feedback: Optional[str],
+) -> str:
+    target_fns = [h["target_function"] for h in get_task_holes(task)]
+    lines = [
+        f"Task ID: {task['id']}",
+        f"Target Function(s) to Implement: {', '.join(target_fns)}",
+        "Follow the exact specification comments, preconditions, and invariants documented in the starter Rust file below.",
+        "",
+        "Starter Rust file (preserve all types, existing helper functions, locked comments, and public signatures):",
+        "```rust",
+        starter_src.rstrip(),
+        "```",
+    ]
+    if feedback:
+        lines.append("\n==================================================")
+        lines.append("LOCAL RUST COMPILER / UNIT TEST FAILURE FEEDBACK:")
+        if last_code:
+            lines.append("Your previous submission failed local checks.")
+        lines.append(feedback[:1600])
+        lines.append("Repair the target function(s) and return the complete updated Rust file.")
+        lines.append("==================================================")
+    else:
+        lines.append(
+            "\nReturn the COMPLETE Rust file with ONLY the target function body(ies) implemented."
+        )
+    return "\n".join(lines)
+
+
+def run_rust_arm_task(
+    *,
+    arm: str,
+    task: Dict[str, Any],
+    suite_dir: Path,
+    rustc_bin: Path,
+    args: argparse.Namespace,
+    api_key: Optional[str],
+    secrets: Sequence[str],
+) -> Dict[str, Any]:
+    is_mock = args.engine == "mock"
+    starter_rel = task.get("rust_monolith") if arm == "rust-monolith" else task.get("rust_micro")
+    used_monolith = arm == "rust-monolith" and bool(task.get("rust_monolith"))
+    if not starter_rel:
+        starter_rel = task.get("rust_micro") or task.get("rust_reference")
+
+    starter_path = (suite_dir / starter_rel).resolve()
+    local_tests_path = (suite_dir / task["rust_local_tests"]).resolve()
+    oracle_path = (suite_dir / task["hidden_oracle"]).resolve()
+
+    starter_src = starter_path.read_text(encoding="utf-8")
+    local_tests_src = local_tests_path.read_text(encoding="utf-8")
+    oracle_src = oracle_path.read_text(encoding="utf-8")
+    target_fns = [h["target_function"] for h in get_task_holes(task)]
+    locked_comments = task.get("locked_comments") or []
+
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    total_latency_ms = 0.0
+    usage_reported_all = True
+    budget_exhausted = False
+    local_pass_at_1 = False
+    local_pass_final = False
+    steps_taken = 0
+    last_code = starter_src
+    last_feedback: Optional[str] = None
+    history: List[Dict[str, Any]] = []
+    error_category: Optional[str] = None
+
+    for step in range(1, args.max_steps + 1):
+        if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+            budget_exhausted = True
+            error_category = "token_budget_exhausted"
+            break
+
+        steps_taken = step
+        user_prompt = build_rust_arm_prompt(
+            task, starter_src, arm, last_code if step > 1 else None, last_feedback
+        )
+
+        if is_mock:
+            # Dry-run plumbing ONLY: returns starter or naive trap to test end-to-end pipeline without LLM.
+            t0 = time.perf_counter()
+            if task.get("rust_naive_trap") and (suite_dir / task["rust_naive_trap"]).is_file():
+                cand_src = (suite_dir / task["rust_naive_trap"]).read_text(encoding="utf-8")
+            else:
+                cand_src = (suite_dir / task["rust_reference"]).read_text(encoding="utf-8")
+            call_res = {
+                "text": cand_src,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "usage_reported": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        else:
+            try:
+                call_res = call_llm_api(
+                    engine=args.engine,
+                    model=args.model,
+                    base_url=args.base_url,
+                    api_key=api_key,
+                    proxy=args.proxy,
+                    temperature=args.temperature,
+                    timeout_secs=args.timeout_secs,
+                    system_prompt=RUST_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    secrets=secrets,
+                )
+            except Exception as exc:
+                error_category = "api_error"
+                history.append({"step": step, "error": redact_text(str(exc), secrets)})
+                break
+
+        prompt_tokens += call_res["prompt_tokens"]
+        completion_tokens += call_res["completion_tokens"]
+        total_tokens += call_res["total_tokens"]
+        total_latency_ms += call_res["latency_ms"]
+        if not call_res["usage_reported"]:
+            usage_reported_all = False
+
+        cand_src = extract_code_block(call_res["text"], "rust")
+        last_code = cand_src
+        loc_res = compile_and_run_rust_tests(rustc_bin, cand_src, local_tests_src)
+        history.append(
+            {
+                "step": step,
+                "prompt_tokens": call_res["prompt_tokens"],
+                "completion_tokens": call_res["completion_tokens"],
+                "total_tokens": call_res["total_tokens"],
+                "latency_ms": call_res["latency_ms"],
+                "compiled": loc_res["compiled"],
+                "local_passed": loc_res["passed"],
+                "local_tests_passed": loc_res["tests_passed"],
+                "local_tests_failed": loc_res["tests_failed"],
+            }
+        )
+
+        if loc_res["passed"]:
+            if step == 1:
+                local_pass_at_1 = True
+            local_pass_final = True
+            error_category = None
+            break
+
+        error_category = "rust_compile_error" if not loc_res["compiled"] else "local_test_failed"
+        last_feedback = loc_res["diagnostics"]
+
+        if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+            budget_exhausted = True
+            error_category = "token_budget_exhausted"
+            break
+
+    # Independent hidden oracle grading (NEVER shown to LLM)
+    hid_res = compile_and_run_rust_tests(rustc_bin, last_code, oracle_src)
+    hidden_passed = bool(hid_res["passed"])
+    false_positive = local_pass_final and not hidden_passed
+    oos_violations = check_rust_out_of_scope(starter_src, last_code, target_fns, locked_comments)
+
+    if hidden_passed and error_category is None:
+        final_category = None
+    elif false_positive:
+        final_category = "false_positive_hidden_oracle_failed"
+    else:
+        final_category = error_category or "hidden_oracle_failed"
+
+    return {
+        "id": task["id"],
+        "suite": task.get("suite"),
+        "arm": arm,
+        "used_monolith_context": used_monolith,
+        "local_pass_at_1": local_pass_at_1,
+        "local_pass_final": local_pass_final,
+        "hidden_oracle_passed": hidden_passed,
+        "hidden_tests_passed": hid_res["tests_passed"],
+        "hidden_tests_failed": hid_res["tests_failed"],
+        "false_positive": false_positive,
+        "out_of_scope_violations": oos_violations,
+        "steps": steps_taken,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "usage_reported": usage_reported_all,
+        "budget_exhausted": budget_exhausted,
+        "latency_ms": round(total_latency_ms, 2),
+        "failure_category": final_category,
+        "history": history,
+    }
+
+
+def run_axiom_hole_arm_task(
+    *,
+    task: Dict[str, Any],
+    suite_dir: Path,
+    axiom_bin: Path,
+    rustc_bin: Path,
+    args: argparse.Namespace,
+    api_key: Optional[str],
+    secrets: Sequence[str],
+) -> Dict[str, Any]:
+    is_mock = args.engine == "mock"
+    holes = get_task_holes(task)
+    oracle_path = (suite_dir / task["hidden_oracle"]).resolve()
+    oracle_src = oracle_path.read_text(encoding="utf-8")
+
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    total_latency_ms = 0.0
+    usage_reported_all = True
+    budget_exhausted = False
+    all_pass_at_1 = True
+    all_proved = True
+    total_steps = 0
+    history: List[Dict[str, Any]] = []
+    failure_category: Optional[str] = None
+    hidden_passed = False
+    hidden_tests_passed = 0
+    hidden_tests_failed = 0
+
+    with tempfile.TemporaryDirectory(prefix=f"axiom-ab-{task['id']}-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_entry = copy_task_workspace(suite_dir, task, tmp_root)
+        db_file = tmp_root / "astdb.json"
+
+        rc_ext, out_ext, err_ext, _ = run_cmd([str(axiom_bin), "extract-holes", str(tmp_entry)])
+        extracted_list = parse_json_stdout(out_ext)
+        hole_task_map: Dict[str, Dict[str, Any]] = {}
+        if rc_ext == 0 and isinstance(extracted_list, list):
+            for ht in extracted_list:
+                if isinstance(ht, dict) and ht.get("hole_id"):
+                    hole_task_map[ht["hole_id"]] = ht
+
+        for hole in holes:
+            hid = hole["hole_id"]
+            ht = hole_task_map.get(hid)
+            if ht is None:
+                all_proved = False
+                all_pass_at_1 = False
+                failure_category = "extract_holes_missing"
+                break
+
+            hole_proved = False
+            last_cand: Optional[str] = None
+            last_feedback: Optional[str] = None
+
+            for step in range(1, args.max_steps + 1):
+                if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+                    budget_exhausted = True
+                    failure_category = "token_budget_exhausted"
+                    break
+
+                total_steps += 1
+                user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
+
+                if is_mock:
+                    t0 = time.perf_counter()
+                    cand_expr = hole["reference_expr"]
+                    call_res = {
+                        "text": cand_expr,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "usage_reported": False,
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                else:
+                    try:
+                        call_res = call_llm_api(
+                            engine=args.engine,
+                            model=args.model,
+                            base_url=args.base_url,
+                            api_key=api_key,
+                            proxy=args.proxy,
+                            temperature=args.temperature,
+                            timeout_secs=args.timeout_secs,
+                            system_prompt=AXIOM_SYSTEM_PROMPT,
+                            user_prompt=user_prompt,
+                            secrets=secrets,
+                        )
+                    except Exception as exc:
+                        failure_category = "api_error"
+                        history.append({"hole_id": hid, "step": step, "error": redact_text(str(exc), secrets)})
+                        break
+
+                prompt_tokens += call_res["prompt_tokens"]
+                completion_tokens += call_res["completion_tokens"]
+                total_tokens += call_res["total_tokens"]
+                total_latency_ms += call_res["latency_ms"]
+                if not call_res["usage_reported"]:
+                    usage_reported_all = False
+
+                cand_expr = extract_code_block(call_res["text"], "axiom")
+                last_cand = cand_expr
+                expr_file = tmp_root / f"cand_{hid}_{step}.expr"
+                expr_file.write_text(cand_expr, encoding="utf-8")
+
+                rc_sub, out_sub, err_sub, sub_ms = run_cmd(
+                    [
+                        str(axiom_bin),
+                        "pool",
+                        "submit",
+                        str(tmp_entry),
+                        "--hole",
+                        hid,
+                        "--expr",
+                        str(expr_file),
+                        "--db",
+                        str(db_file),
+                        "--strict",
+                        "--json",
+                    ],
+                    timeout_secs=90,
+                )
+                sub_dto = parse_json_stdout(out_sub)
+                proved = (
+                    rc_sub == 0
+                    and isinstance(sub_dto, dict)
+                    and str(sub_dto.get("status", "")).upper() == "ACCEPTED"
+                    and bool(sub_dto.get("proved"))
+                )
+                status_tag = (
+                    str(sub_dto.get("status"))
+                    if isinstance(sub_dto, dict)
+                    else f"CLI_ERROR_{rc_sub}"
+                )
+                history_entry: Dict[str, Any] = {
+                    "hole_id": hid,
+                    "step": step,
+                    "prompt_tokens": call_res["prompt_tokens"],
+                    "completion_tokens": call_res["completion_tokens"],
+                    "total_tokens": call_res["total_tokens"],
+                    "latency_ms": call_res["latency_ms"],
+                    "verify_ms": round(sub_ms, 2),
+                    "status": status_tag,
+                    "proved": proved,
+                }
+                if isinstance(sub_dto, dict) and sub_dto.get("error_kind"):
+                    history_entry["error_kind"] = sub_dto["error_kind"]
+                history.append(history_entry)
+
+                if proved:
+                    hole_proved = True
+                    if step > 1:
+                        all_pass_at_1 = False
+                    break
+
+                if isinstance(sub_dto, dict):
+                    fb_parts = [f"Status: {sub_dto.get('status')}"]
+                    if sub_dto.get("reason"):
+                        fb_parts.append(f"Reason: {sub_dto['reason']}")
+                    if sub_dto.get("repair_hint"):
+                        fb_parts.append(f"Repair Hint: {sub_dto['repair_hint']}")
+                    if sub_dto.get("counter_example"):
+                        fb_parts.append(f"Counter-Example: {sub_dto['counter_example']}")
+                    if sub_dto.get("failed_obligations"):
+                        fb_parts.append(
+                            "Failed Obligations: "
+                            + json.dumps(sub_dto["failed_obligations"], ensure_ascii=False)[:800]
+                        )
+                    last_feedback = "\n".join(fb_parts)
+                    failure_category = f"axiom_{str(sub_dto.get('status', 'rejected')).lower()}"
+                else:
+                    last_feedback = (err_sub or out_sub).strip()[:1200]
+                    failure_category = "axiom_parse_type_or_effect_error"
+
+                if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
+                    budget_exhausted = True
+                    failure_category = "token_budget_exhausted"
+                    break
+
+            if not hole_proved:
+                all_proved = False
+                all_pass_at_1 = False
+                break
+
+        if all_proved:
+            assembled_ax = tmp_root / "assembled.ax"
+            emitted_rs = tmp_root / "emitted.rs"
+            rc_asm, _, err_asm, _ = run_cmd(
+                [
+                    str(axiom_bin),
+                    "pool",
+                    "assemble",
+                    str(tmp_entry),
+                    "--db",
+                    str(db_file),
+                    "-o",
+                    str(assembled_ax),
+                    "--strict",
+                ]
+            )
+            if rc_asm == 0 and assembled_ax.is_file():
+                rc_em, _, err_em, _ = run_cmd(
+                    [str(axiom_bin), "emit-rust", str(assembled_ax), "-o", str(emitted_rs)]
+                )
+                if rc_em == 0 and emitted_rs.is_file():
+                    hid_res = compile_and_run_rust_tests(
+                        rustc_bin, emitted_rs.read_text(encoding="utf-8"), oracle_src
+                    )
+                    hidden_passed = bool(hid_res["passed"])
+                    hidden_tests_passed = hid_res["tests_passed"]
+                    hidden_tests_failed = hid_res["tests_failed"]
+                    failure_category = None if hidden_passed else "false_positive_weak_contract_or_spec_gap"
+                else:
+                    failure_category = f"emit_rust_failed:{err_em[:80]}"
+            else:
+                failure_category = f"assemble_failed:{err_asm[:80]}"
+
+    false_positive = all_proved and not hidden_passed
+    return {
+        "id": task["id"],
+        "suite": task.get("suite"),
+        "arm": "axiom-hole",
+        "used_monolith_context": False,
+        "local_pass_at_1": all_pass_at_1 and all_proved,
+        "local_pass_final": all_proved,
+        "hidden_oracle_passed": hidden_passed,
+        "hidden_tests_passed": hidden_tests_passed,
+        "hidden_tests_failed": hidden_tests_failed,
+        "false_positive": false_positive,
+        "out_of_scope_violations": [],  # Structurally impossible under typed-hole AST patching
+        "steps": total_steps,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "usage_reported": usage_reported_all,
+        "budget_exhausted": budget_exhausted,
+        "latency_ms": round(total_latency_ms, 2),
+        "failure_category": failure_category,
+        "history": history,
+    }
+
+
+def summarize_arm(
+    rows: List[Dict[str, Any]],
+    price_in: Optional[float],
+    price_out: Optional[float],
+) -> Dict[str, Any]:
+    n = len(rows)
+    if n == 0:
+        return {"total_tasks": 0}
+    loc_p1 = sum(1 for r in rows if r["local_pass_at_1"])
+    loc_fin = sum(1 for r in rows if r["local_pass_final"])
+    hid_ok = sum(1 for r in rows if r["hidden_oracle_passed"])
+    fp_cnt = sum(1 for r in rows if r["false_positive"])
+    oos_cnt = sum(1 for r in rows if r["out_of_scope_violations"])
+    bud_cnt = sum(1 for r in rows if r["budget_exhausted"])
+    p_tok = sum(r["prompt_tokens"] for r in rows)
+    c_tok = sum(r["completion_tokens"] for r in rows)
+    t_tok = sum(r["total_tokens"] for r in rows)
+    tot_lat = sum(r["latency_ms"] for r in rows)
+    avg_steps = sum(r["steps"] for r in rows) / n
+    est_cost: Optional[float] = None
+    if price_in is not None and price_out is not None:
+        est_cost = round((p_tok / 1_000_000.0) * price_in + (c_tok / 1_000_000.0) * price_out, 6)
+
+    failures = Counter(r["failure_category"] for r in rows if r["failure_category"])
+    return {
+        "total_tasks": n,
+        "local_pass_at_1_count": loc_p1,
+        "local_pass_at_1_rate": round(loc_p1 / n, 4),
+        "local_pass_final_count": loc_fin,
+        "local_pass_final_rate": round(loc_fin / n, 4),
+        "hidden_oracle_pass_count": hid_ok,
+        "hidden_oracle_pass_rate": round(hid_ok / n, 4),
+        "false_positive_count": fp_cnt,
+        "false_positive_rate_overall": round(fp_cnt / n, 4),
+        "false_positive_rate_among_local_pass": round(fp_cnt / loc_fin, 4) if loc_fin else 0.0,
+        "out_of_scope_violation_count": oos_cnt,
+        "out_of_scope_violation_rate": round(oos_cnt / n, 4),
+        "budget_exhausted_count": bud_cnt,
+        "total_prompt_tokens": p_tok,
+        "total_completion_tokens": c_tok,
+        "total_tokens": t_tok,
+        "avg_tokens_per_task": round(t_tok / n, 1),
+        "estimated_cost_usd": est_cost,
+        "avg_steps": round(avg_steps, 3),
+        "avg_latency_ms": round(tot_lat / n, 2),
+        "total_latency_ms": round(tot_lat, 2),
+        "failure_breakdown": dict(sorted(failures.items())),
+    }
+
+
+def render_ab_markdown(report: Dict[str, Any]) -> str:
+    lines: List[str] = []
+    if not report["is_real_llm"]:
+        lines.append(f"> **{DRY_RUN_BANNER}**")
+        lines.append("")
+    lines.append("# Axiom v1.3.0 Fair Budget-Matched A/B Evaluation Report")
+    lines.append("")
+    lines.append(f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`")
+    lines.append(f"- **Engine**: `{report['engine']}`")
+    lines.append(f"- **Model**: `{report['model']}`")
+    lines.append(f"- **Temperature**: `{report['temperature']}`")
+    lines.append(f"- **Max Steps**: `{report['max_steps']}`")
+    lines.append(f"- **Max Tokens Budget (per task/arm)**: `{report['max_tokens_budget'] or 'unlimited'}`")
+    lines.append(f"- **Arms**: `{', '.join(report['arms'])}`")
+    lines.append(f"- **Real LLM Run**: `{report['is_real_llm']}`")
+    lines.append("")
+
+    lines.append("## Side-by-Side Arm Comparison")
+    lines.append("")
+    lines.append(
+        "| Arm | Local Pass@1 | Local Pass@Final | **Hidden Oracle Pass** | **False-Positive (FPR)** | Out-of-Scope | Total Tokens | Avg Tokens/Task | Est. Cost (USD) | Avg Steps | Avg Latency |"
+    )
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for arm in report["arms"]:
+        s = report["arm_summaries"][arm]
+        n = s["total_tasks"]
+        cost_str = f"${s['estimated_cost_usd']:.4f}" if s["estimated_cost_usd"] is not None else "N/A"
+        lines.append(
+            f"| `{arm}` | "
+            f"{s['local_pass_at_1_count']}/{n} ({s['local_pass_at_1_rate']*100:.1f}%) | "
+            f"{s['local_pass_final_count']}/{n} ({s['local_pass_final_rate']*100:.1f}%) | "
+            f"**{s['hidden_oracle_pass_count']}/{n} ({s['hidden_oracle_pass_rate']*100:.1f}%)** | "
+            f"**{s['false_positive_count']}/{n} ({s['false_positive_rate_overall']*100:.1f}%)** | "
+            f"{s['out_of_scope_violation_count']}/{n} | "
+            f"{s['total_tokens']} | {s['avg_tokens_per_task']:.1f} | {cost_str} | "
+            f"{s['avg_steps']:.2f} | {s['avg_latency_ms']:.0f} ms |"
+        )
+    lines.append("")
+
+    lines.append("## Per-Task Breakdown")
+    lines.append("")
+    lines.append(
+        "| Task | Arm | Local@1 | Local@Final | Hidden Oracle | False Positive | OOS Diff | Steps | Tokens (P+C=T) | Outcome |"
+    )
+    lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
+    for arm in report["arms"]:
+        for r in report["results_by_arm"][arm]:
+            tok_s = f"{r['prompt_tokens']}+{r['completion_tokens']}={r['total_tokens']}"
+            oos_s = "0" if not r["out_of_scope_violations"] else str(len(r["out_of_scope_violations"]))
+            outcome = "PASS" if r["hidden_oracle_passed"] else (r["failure_category"] or "FAIL")
+            lines.append(
+                f"| `{r['id']}` | `{arm}` | "
+                f"{'yes' if r['local_pass_at_1'] else 'no'} | "
+                f"{'yes' if r['local_pass_final'] else 'no'} | "
+                f"{'PASS' if r['hidden_oracle_passed'] else 'FAIL'} | "
+                f"{'YES' if r['false_positive'] else 'no'} | "
+                f"{oos_s} | {r['steps']} | {tok_s} | `{outcome}` |"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_ab_mode(
+    axiom_bin: Path,
+    rustc_bin: Path,
+    tasks_json_path: Path,
+    tasks: List[Dict[str, Any]],
+    args: argparse.Namespace,
+) -> int:
+    engine = (args.engine or "").strip().lower()
+    if not engine:
+        print("ERROR: `--mode ab` requires `--engine <ollama|openai|anthropic|gemini|openai-compat>`.", file=sys.stderr)
+        return 2
+
+    is_mock = engine == "mock"
+    if is_mock and not args.dry_run_mock:
+        print(
+            "ERROR: `--engine mock` is refused by default because mock results are NOT real LLM scores.\n"
+            f"Pass `--dry-run-mock` strictly for plumbing checks, or use a real engine: {', '.join(REAL_ENGINES)}.",
+            file=sys.stderr,
+        )
+        return 2
+    if not is_mock and engine not in REAL_ENGINES:
+        print(f"ERROR: unsupported engine `{engine}`. Choose from: {', '.join(REAL_ENGINES)}.", file=sys.stderr)
+        return 2
+
+    arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    for arm in arms:
+        if arm not in VALID_ARMS:
+            print(f"ERROR: invalid arm `{arm}`. Valid arms: {', '.join(VALID_ARMS)}.", file=sys.stderr)
+            return 2
+
+    args.engine = engine
+    if not args.model:
+        args.model = DEFAULT_MODELS.get(engine, "unknown")
+
+    secrets = collect_active_secrets([args.api_key_env] if args.api_key_env else [])
+    api_key = None if is_mock else resolve_api_key(engine, args.api_key_env)
+    if api_key and api_key not in secrets:
+        secrets.append(api_key)
+
+    if is_mock:
+        print("=" * 92)
+        print(f"  {DRY_RUN_BANNER}")
+        print("=" * 92)
+
+    suite_dir = tasks_json_path.parent
+    concrete_tasks = [t for t in tasks if is_concrete_task(t)]
+    if not concrete_tasks:
+        print("ERROR: no concrete tasks matched the selected filters.", file=sys.stderr)
+        return 2
+
+    results_by_arm: Dict[str, List[Dict[str, Any]]] = {arm: [] for arm in arms}
+    arm_summaries: Dict[str, Dict[str, Any]] = {}
+
+    for arm in arms:
+        print(f"\n--- Running Arm: {arm} (engine={engine}, model={args.model}, max_steps={args.max_steps}, budget={args.max_tokens_budget or 'unlimited'}) ---")
+        for task in concrete_tasks:
+            if arm == "axiom-hole":
+                row = run_axiom_hole_arm_task(
+                    task=task,
+                    suite_dir=suite_dir,
+                    axiom_bin=axiom_bin,
+                    rustc_bin=rustc_bin,
+                    args=args,
+                    api_key=api_key,
+                    secrets=secrets,
+                )
+            else:
+                row = run_rust_arm_task(
+                    arm=arm,
+                    task=task,
+                    suite_dir=suite_dir,
+                    rustc_bin=rustc_bin,
+                    args=args,
+                    api_key=api_key,
+                    secrets=secrets,
+                )
+            results_by_arm[arm].append(row)
+            tag = "PASS" if row["hidden_oracle_passed"] else ("FP! " if row["false_positive"] else "FAIL")
+            print(
+                f"[{tag}] {arm:<14} {task['id']:<26} local={'OK' if row['local_pass_final'] else 'NO'} "
+                f"hidden={'OK' if row['hidden_oracle_passed'] else 'NO'} "
+                f"steps={row['steps']} tok={row['total_tokens']} {row['latency_ms']:6.0f}ms"
+            )
+        arm_summaries[arm] = summarize_arm(
+            results_by_arm[arm], args.price_input_per_1m, args.price_output_per_1m
+        )
+
+    report: Dict[str, Any] = {
+        "banner": DRY_RUN_BANNER if is_mock else None,
+        "is_real_llm": not is_mock,
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "suite_name": "axiom-v1.3.0-benchmark-hole-eval",
+        "axiom_bin": str(axiom_bin),
+        "rustc_bin": str(rustc_bin),
+        "engine": engine,
+        "model": args.model,
+        "base_url": args.base_url,
+        "temperature": args.temperature,
+        "max_steps": args.max_steps,
+        "max_tokens_budget": args.max_tokens_budget,
+        "timeout_secs": args.timeout_secs,
+        "arms": arms,
+        "arm_summaries": arm_summaries,
+        "results_by_arm": results_by_arm,
+    }
+    redacted_report = redact_obj(report, secrets)
+
+    print("\n" + "=" * 92)
+    if is_mock:
+        print(f"  {DRY_RUN_BANNER}")
+    for arm in arms:
+        s = redacted_report["arm_summaries"][arm]
+        n = s["total_tasks"]
+        print(
+            f"Arm {arm:<14} | local={s['local_pass_final_count']}/{n} | "
+            f"hidden={s['hidden_oracle_pass_count']}/{n} ({s['hidden_oracle_pass_rate']*100:.1f}%) | "
+            f"FP={s['false_positive_count']}/{n} | OOS={s['out_of_scope_violation_count']}/{n} | "
+            f"tokens={s['total_tokens']}"
+        )
+    print("=" * 92)
+
+    if args.out_json:
+        out_json = Path(args.out_json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(
+            json.dumps(redacted_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"Wrote redacted JSON report: {out_json}")
+
+    if args.out_md:
+        out_md = Path(args.out_md)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        md_text = redact_text(render_ab_markdown(redacted_report), secrets)
+        out_md.write_text(md_text, encoding="utf-8")
+        print(f"Wrote redacted Markdown report: {out_md}")
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint & Argument Parsing
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Axiom v1.3.0 Typed-Hole Advantage & Fair A/B Evaluation Runner"
+    )
+    parser.add_argument("--axiom-bin", default=None, help="Path to axiom CLI binary.")
+    parser.add_argument("--rustc-bin", default=None, help="Path to rustc binary.")
+    parser.add_argument(
+        "--tasks-json",
+        default=str(DEFAULT_TASKS_JSON),
+        help="Path to tasks.json manifest (default: examples/benchmark_hole_eval/tasks.json).",
+    )
+    parser.add_argument(
+        "--validate-suite",
+        action="store_true",
+        help="Run full offline deterministic suite validation (checks a-f; zero LLM calls).",
+    )
+    parser.add_argument(
+        "--max-mutants",
+        type=int,
+        default=None,
+        help="Optional --max-mutants passed to `axiom verify --check-contract-strength`.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["ab"],
+        default=None,
+        help="Live evaluation mode: `ab` (budget-matched Rust Monolith vs Rust Micro vs Axiom Hole).",
+    )
+    parser.add_argument(
+        "--arms",
+        default="rust-monolith,rust-micro,axiom-hole",
+        help="Comma-separated arms for `--mode ab` (default: rust-monolith,rust-micro,axiom-hole).",
+    )
+    parser.add_argument(
+        "--engine",
+        default=None,
+        help="LLM engine: ollama, openai, anthropic, gemini, openai-compat (or mock with --dry-run-mock).",
+    )
+    parser.add_argument("--model", default=None, help="Model identifier.")
+    parser.add_argument("--base-url", default=None, help="Optional custom HTTP/HTTPS base URL.")
+    parser.add_argument("--api-key-env", default=None, help="Env var name holding provider API key.")
+    parser.add_argument("--proxy", default=None, help="Optional HTTP/HTTPS proxy URL.")
+    parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2).")
+    parser.add_argument("--max-steps", type=int, default=3, help="Max repair steps per task/hole (default: 3).")
+    parser.add_argument(
+        "--max-tokens-budget",
+        type=int,
+        default=None,
+        help="Optional hard cumulative token cap per task per arm.",
+    )
+    parser.add_argument("--timeout-secs", type=int, default=90, help="HTTP request timeout in seconds (default: 90).")
+    parser.add_argument("--price-input-per-1m", type=float, default=None, help="Optional USD per 1M input tokens.")
+    parser.add_argument("--price-output-per-1m", type=float, default=None, help="Optional USD per 1M output tokens.")
+    parser.add_argument("--suite", default=None, help="Filter tasks by suite ID (e.g. S1, S2, S5).")
+    parser.add_argument(
+        "--task",
+        default=None,
+        help="Filter to a single task ID (or `T09_small_vs_frontier_pack` to expand its member tasks).",
+    )
+    parser.add_argument("--out-json", default=None, help="Write structured JSON output path.")
+    parser.add_argument("--out-md", default=None, help="Write Markdown report output path (for --mode ab).")
+    parser.add_argument(
+        "--dry-run-mock",
+        action="store_true",
+        help="Explicitly permit `--engine mock` for plumbing checks only (stamps outputs as non-real).",
+    )
+    return parser
+
+
+def filter_tasks(all_tasks: List[Dict[str, Any]], suite_filter: Optional[str], task_filter: Optional[str]) -> List[Dict[str, Any]]:
+    tasks = list(all_tasks)
+    if task_filter:
+        tf_low = task_filter.strip().lower()
+        matched = [t for t in tasks if t["id"].lower() == tf_low]
+        if matched and matched[0].get("kind") == "meta_pareto_pack":
+            member_ids = {m.lower() for m in (matched[0].get("member_tasks") or [])}
+            return [t for t in all_tasks if t["id"].lower() in member_ids]
+        return matched
+    if suite_filter:
+        sf = suite_filter.strip().upper()
+        matched = [t for t in tasks if str(t.get("suite", "")).upper() == sf]
+        if len(matched) == 1 and matched[0].get("kind") == "meta_pareto_pack":
+            member_ids = {m.lower() for m in (matched[0].get("member_tasks") or [])}
+            return [t for t in all_tasks if t["id"].lower() in member_ids]
+        return matched
+    return tasks
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.validate_suite and args.mode != "ab":
+        parser.error("specify either --validate-suite or --mode ab")
+    if args.max_steps < 1:
+        parser.error("--max-steps must be >= 1")
+    if args.timeout_secs < 1:
+        parser.error("--timeout-secs must be >= 1")
+    if args.max_tokens_budget is not None and args.max_tokens_budget < 1:
+        parser.error("--max-tokens-budget must be >= 1")
+
+    tasks_json_path = Path(args.tasks_json).resolve()
+    manifest, all_tasks = load_manifest(tasks_json_path)
+    selected_tasks = filter_tasks(all_tasks, args.suite, args.task)
+    if not selected_tasks:
+        print("ERROR: no tasks matched the selected filters.", file=sys.stderr)
+        return 2
+
+    axiom_bin = find_axiom_bin(args.axiom_bin)
+    rustc_bin = find_rustc_bin(args.rustc_bin)
+
+    if args.validate_suite:
+        return validate_suite(
+            axiom_bin=axiom_bin,
+            rustc_bin=rustc_bin,
+            tasks_json_path=tasks_json_path,
+            manifest=manifest,
+            tasks=selected_tasks,
+            max_mutants=args.max_mutants,
+            out_json=args.out_json,
+        )
+
+    return run_ab_mode(
+        axiom_bin=axiom_bin,
+        rustc_bin=rustc_bin,
+        tasks_json_path=tasks_json_path,
+        tasks=selected_tasks,
+        args=args,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

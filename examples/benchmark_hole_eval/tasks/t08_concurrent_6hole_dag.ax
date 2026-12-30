@@ -1,0 +1,131 @@
+// Benchmark Task T08 (Suite S4: Concurrent 6-Hole 3-Layer DAG)
+// Single-file 3-layer dependency DAG with exactly 1 typed hole per function,
+// designed to test concurrent multi-agent AST CAS submission, cascade
+// verification, and partial-hole fail-closed gating.
+//
+// Layer 1 (3 independent pure functions):
+//   - calc_base_fee(?t08_h1_base_fee)
+//   - calc_vip_discount(?t08_h2_vip_discount)
+//   - validate_quota(?t08_h3_quota)
+// Layer 2 (2 functions composing Layer 1):
+//   - quote_net_charge(?t08_h4_quote) -> calls calc_base_fee, calc_vip_discount
+//   - apply_order_debit(?t08_h5_debit) -> calls validate_quota, quote_net_charge
+// Layer 3 (1 function composing Layer 2 over List<OrderRecord> with forall):
+//   - batch_orders_valid(?t08_h6_batch) -> calls validate_quota, quote_net_charge
+
+type CustomerTier =
+    | Standard
+    | Vip
+
+type OrderError =
+    | QuotaExceeded
+    | InsufficientBalance
+
+type OrderRecord = {
+    order_id: Int,
+    subtotal: Decimal,
+    tier: CustomerTier,
+    used_today: Int,
+    daily_quota: Int,
+} invariant {
+    order_id > 0,
+    subtotal >= 0.0d,
+    subtotal <= 1000000.0d,
+    used_today >= 0,
+    daily_quota > 0,
+    daily_quota <= 10000,
+}
+
+type Wallet = {
+    id: Int,
+    balance: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+}
+
+// Layer 1a: Tiered base service fee (0.0d when subtotal == 0, 4.0d below 100.0d, 5% at or above 100.0d).
+fn calc_base_fee(subtotal: Decimal) -> Decimal
+    requires {
+        subtotal >= 0.0d,
+        subtotal <= 1000000.0d,
+    }
+    ensures {
+        result >= 0.0d,
+        (subtotal == 0.0d) => (result == 0.0d),
+        (subtotal > 0.0d && subtotal < 100.0d) => (result == 4.0d),
+        (subtotal >= 100.0d) => (result == subtotal / 20),
+    }
+{
+    ?t08_h1_base_fee
+}
+
+// Layer 1b: VIP tier receives a 50% fee discount; Standard tier receives 0.0d.
+fn calc_vip_discount(fee: Decimal, tier: CustomerTier) -> Decimal
+    requires {
+        fee >= 0.0d,
+        fee <= 50000.0d,
+    }
+    ensures {
+        result >= 0.0d,
+        result <= fee,
+        (tier == CustomerTier.Vip) => (result == fee / 2),
+        (tier == CustomerTier.Standard) => (result == 0.0d),
+    }
+{
+    ?t08_h2_vip_discount
+}
+
+// Layer 1c: Strict daily order quota check.
+fn validate_quota(used_today: Int, daily_quota: Int) -> Bool
+    requires {
+        used_today >= 0,
+        daily_quota > 0,
+        daily_quota <= 10000,
+    }
+    ensures {
+        result == (used_today < daily_quota),
+    }
+{
+    ?t08_h3_quota
+}
+
+// Layer 2a: Net order charge combining base fee and VIP discount.
+fn quote_net_charge(subtotal: Decimal, tier: CustomerTier) -> Decimal
+    requires {
+        subtotal >= 0.0d,
+        subtotal <= 1000000.0d,
+    }
+    ensures {
+        result >= subtotal,
+        result <= subtotal + calc_base_fee(subtotal),
+        result == subtotal + calc_base_fee(subtotal) - calc_vip_discount(calc_base_fee(subtotal), tier),
+    }
+{
+    ?t08_h4_quote
+}
+
+// Layer 2b: Apply a single order debit against a wallet, checking quota before balance.
+fn apply_order_debit(wallet: Wallet, order: OrderRecord) -> Result<Wallet, OrderError>
+    ensures {
+        (!validate_quota(order.used_today, order.daily_quota)) => (result == Err(OrderError.QuotaExceeded)),
+        (validate_quota(order.used_today, order.daily_quota) && quote_net_charge(order.subtotal, order.tier) > wallet.balance) => (result == Err(OrderError.InsufficientBalance)),
+        (validate_quota(order.used_today, order.daily_quota) && quote_net_charge(order.subtotal, order.tier) <= wallet.balance) => (result is Ok && match result {
+            Ok(next) => next.id == wallet.id && next.balance == wallet.balance - quote_net_charge(order.subtotal, order.tier),
+            Err(_) => false,
+        }),
+    }
+{
+    ?t08_h5_debit
+}
+
+// Layer 3: Verify that every order in a batch satisfies its daily quota
+// and its quoted net charge does not exceed `wallet.balance`.
+fn batch_orders_valid(wallet: Wallet, orders: List<OrderRecord>) -> Bool
+    ensures {
+        result == (forall i in 0..len(orders) { validate_quota(orders[i].used_today, orders[i].daily_quota) && quote_net_charge(orders[i].subtotal, orders[i].tier) <= wallet.balance }),
+    }
+{
+    ?t08_h6_batch
+}

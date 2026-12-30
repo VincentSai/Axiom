@@ -1,0 +1,452 @@
+// ============================================================================
+// Institutional Settlement Migration Suite — Shared Common Definitions (T01)
+// ============================================================================
+// Defines cross-version error types, clearing calendars, fee schedules,
+// risk tiers, FX quote metadata, compliance statuses, and shared telemetry
+// effects consumed by both Legacy V1 (`legacy_v1.ax`) and Core V2 (`core_v2.ax`).
+//
+// Invariant conventions:
+//   - Monetary values use exact fixed-point `Decimal` (micro-unit scale 10^-6).
+//   - Upper bounds are capped at 1,000,000,000.0d to guarantee overflow-free
+//     signed 64-bit arithmetic across all settlement formulas.
+// ============================================================================
+
+// Shared error domain returned when migrating legacy V1 accounts into V2 Core.
+type MigrationError =
+    | InsufficientBalance
+    | ReserveLimitExceeded
+
+// Supported ISO-4217 settlement currencies across institutional books.
+type CurrencyCode =
+    | Usd
+    | Eur
+    | Gbp
+    | Jpy
+    | Chf
+    | Sgd
+
+// Intraday and end-of-day clearing windows supported by the settlement engine.
+type SettlementWindow =
+    | Morning
+    | Intraday
+    | EndOfDay
+    | Overnight
+
+// Compliance screening disposition assigned before any external wire release.
+type ComplianceStatus =
+    | Cleared
+    | HoldManual
+    | SanctionBlock
+    | ExpiredKyc
+
+// External payment rails integrated with institutional clearing adapters.
+type ClearingChannel =
+    | Swift
+    | Fedwire
+    | Sepa
+    | Target2
+    | InternalBook
+
+// Calendar classification governing cutoff extensions and fee waivers.
+type HolidayPolicy =
+    | BusinessDay
+    | HalfDay
+    | BankHoliday
+
+// Institutional fee schedule with fixed base fee, proportional basis-point
+// surcharge, and an upper fee cap per settlement instruction.
+type FeeSchedule = {
+    base_fee: Decimal,
+    bps_rate: Int,
+    cap_fee: Decimal,
+} invariant {
+    base_fee >= 0.0d,
+    base_fee <= 10000.0d,
+    bps_rate >= 0,
+    bps_rate <= 500,
+    cap_fee >= base_fee,
+    cap_fee <= 500000.0d,
+}
+
+// Per-account transfer and daily notional limits enforced during clearing.
+type SettlementLimits = {
+    min_transfer: Decimal,
+    max_transfer: Decimal,
+    daily_cap: Decimal,
+} invariant {
+    min_transfer >= 0.0d,
+    min_transfer <= max_transfer,
+    max_transfer <= daily_cap,
+    daily_cap <= 1000000000.0d,
+}
+
+// Indicative FX quote snapshot with validity horizon and dealer spread.
+type FxQuote = {
+    rate_micros: Int,
+    spread_bps: Int,
+    valid_secs: Int,
+} invariant {
+    rate_micros > 0,
+    rate_micros <= 1000000000,
+    spread_bps >= 0,
+    spread_bps <= 500,
+    valid_secs > 0,
+    valid_secs <= 86400,
+}
+
+// Batch submission envelope metadata for clearing house reconciliation.
+type BatchHeader = {
+    batch_id: Int,
+    item_count: Int,
+    window_slot: Int,
+} invariant {
+    batch_id > 0,
+    item_count >= 0,
+    item_count <= 50000,
+    window_slot >= 1,
+    window_slot <= 24,
+}
+
+// Counterparty risk tier controlling collateral floors and leverage caps.
+type RiskProfile = {
+    tier_code: Int,
+    max_leverage_pct: Int,
+    collateral_floor: Decimal,
+} invariant {
+    tier_code >= 1,
+    tier_code <= 5,
+    max_leverage_pct >= 10,
+    max_leverage_pct <= 100,
+    collateral_floor >= 0.0d,
+    collateral_floor <= 100000000.0d,
+}
+
+// Monotonic audit sequence stamp emitted by clearing nodes.
+type AuditStamp = {
+    seq_no: Int,
+    epoch_sec: Int,
+    node_id: Int,
+} invariant {
+    seq_no > 0,
+    epoch_sec >= 0,
+    node_id > 0,
+    node_id <= 1024,
+}
+
+// Immutable receipt generated after deducting clearing fees from gross volume.
+type ClearingReceipt = {
+    receipt_id: Int,
+    gross_amount: Decimal,
+    fee_paid: Decimal,
+    net_amount: Decimal,
+} invariant {
+    receipt_id > 0,
+    gross_amount >= 0.0d,
+    gross_amount <= 1000000000.0d,
+    fee_paid >= 0.0d,
+    fee_paid <= gross_amount,
+    net_amount == gross_amount - fee_paid,
+}
+
+// Treasury calendar metadata attached to cross-border settlement legs.
+type CalendarSlot = {
+    day_index: Int,
+    cutoff_hour: Int,
+    grace_minutes: Int,
+} invariant {
+    day_index >= 1,
+    day_index <= 366,
+    cutoff_hour >= 0,
+    cutoff_hour <= 23,
+    grace_minutes >= 0,
+    grace_minutes <= 60,
+}
+
+// Correspondent bank routing descriptor used for multi-hop cross-border settlement.
+type CorrespondentBank = {
+    bic_numeric_id: Int,
+    tier_rank: Int,
+    max_single_wire: Decimal,
+    direct_participant: Bool,
+} invariant {
+    bic_numeric_id > 0,
+    tier_rank >= 1,
+    tier_rank <= 4,
+    max_single_wire >= 0.0d,
+    max_single_wire <= 500000000.0d,
+}
+
+// Nostro mirror account metadata maintained for treasury liquidity reconciliation.
+type NostroMeta = {
+    nostro_id: Int,
+    correspondent_id: Int,
+    target_balance: Decimal,
+    warning_floor: Decimal,
+} invariant {
+    nostro_id > 0,
+    correspondent_id > 0,
+    warning_floor >= 0.0d,
+    warning_floor <= target_balance,
+    target_balance <= 500000000.0d,
+}
+
+// Sanctions screening batch envelope capturing automated hit counts.
+type SanctionsScreening = {
+    screen_id: Int,
+    checked_parties: Int,
+    flagged_hits: Int,
+    manual_override: Bool,
+} invariant {
+    screen_id > 0,
+    checked_parties >= 0,
+    checked_parties <= 100000,
+    flagged_hits >= 0,
+    flagged_hits <= checked_parties,
+}
+
+// Collateral haircut rule applied to pledged treasury instruments.
+type CollateralRule = {
+    rule_id: Int,
+    min_haircut_bps: Int,
+    max_haircut_bps: Int,
+    eligible_floor: Decimal,
+} invariant {
+    rule_id > 0,
+    min_haircut_bps >= 0,
+    min_haircut_bps <= max_haircut_bps,
+    max_haircut_bps <= 5000,
+    eligible_floor >= 0.0d,
+    eligible_floor <= 100000000.0d,
+}
+
+// Routing priority classification for institutional payment rails.
+type SettlementRoute =
+    | DirectRtgs
+    | CorrespondentNetted
+    | DeferredBatch
+    | ContingencyRail
+
+// Intraday volume cap tracked per clearing window to prevent liquidity spikes.
+type IntradayWindowCap = {
+    window_id: Int,
+    dispatched_volume: Decimal,
+    window_ceiling: Decimal,
+    throttled: Bool,
+} invariant {
+    window_id >= 1,
+    window_id <= 24,
+    dispatched_volume >= 0.0d,
+    dispatched_volume <= window_ceiling,
+    window_ceiling <= 1000000000.0d,
+}
+
+// Telemetry audit bus shared across V1 and V2 clearing adapters.
+effect CommonAudit {
+    fn emit_metric(metric_code: Int, value: Int): ()
+    fn emit_alert(severity: Int, ref_id: Int): ()
+}
+
+// External monotonic wall clock abstraction for settlement cutoff checks.
+effect CommonClock {
+    fn current_epoch_sec(): Int
+}
+
+// Ghost specification: gross amount reconstructed from a clearing receipt.
+ghost fn receipt_gross(r: ClearingReceipt) -> Decimal {
+    r.net_amount + r.fee_paid
+}
+
+// Ghost specification: remaining daily capacity above a transfer ceiling.
+ghost fn daily_headroom(lim: SettlementLimits) -> Decimal {
+    lim.daily_cap - lim.max_transfer
+}
+
+// Ghost specification: effective FX spread ceiling in basis points.
+ghost fn effective_spread(q: FxQuote) -> Int {
+    q.spread_bps + 5
+}
+
+// Ghost specification: total minutes elapsed before cutoff deadline.
+ghost fn cutoff_deadline_minutes(slot: CalendarSlot) -> Int {
+    slot.cutoff_hour * 60 + slot.grace_minutes
+}
+
+// Ghost specification: remaining intraday volume capacity before window throttle.
+ghost fn window_remaining_volume(cap: IntradayWindowCap) -> Decimal {
+    cap.window_ceiling - cap.dispatched_volume
+}
+
+// Ghost specification: clean non-flagged party count from sanctions screening.
+ghost fn screening_clean_count(s: SanctionsScreening) -> Int {
+    s.checked_parties - s.flagged_hits
+}
+
+// Ghost specification: nostro liquidity cushion above the warning floor.
+ghost fn nostro_cushion(n: NostroMeta) -> Decimal {
+    n.target_balance - n.warning_floor
+}
+
+// Pure helper 1: determine numeric settlement priority for a clearing window.
+// Higher priority integers are dispatched earlier by the netting scheduler.
+fn window_priority_rank(window: SettlementWindow) -> Int
+    ensures {
+        match window {
+            SettlementWindow.Morning => result == 4,
+            SettlementWindow.Intraday => result == 3,
+            SettlementWindow.EndOfDay => result == 2,
+            SettlementWindow.Overnight => result == 1,
+        },
+    }
+{
+    match window {
+        SettlementWindow.Morning => 4,
+        SettlementWindow.Intraday => 3,
+        SettlementWindow.EndOfDay => 2,
+        SettlementWindow.Overnight => 1,
+    }
+}
+
+// Pure helper 2: determine whether a compliance status allows immediate release.
+fn compliance_allows_release(status: ComplianceStatus) -> Bool
+    ensures {
+        result == match status {
+            ComplianceStatus.Cleared => true,
+            ComplianceStatus.HoldManual => false,
+            ComplianceStatus.SanctionBlock => false,
+            ComplianceStatus.ExpiredKyc => false,
+        },
+    }
+{
+    match status {
+        ComplianceStatus.Cleared => true,
+        ComplianceStatus.HoldManual => false,
+        ComplianceStatus.SanctionBlock => false,
+        ComplianceStatus.ExpiredKyc => false,
+    }
+}
+
+// Pure helper 3: compute capped fee for a bounded settlement notional.
+// Combines the fixed base fee with a linear basis-point surcharge and clamps
+// the output at the schedule's configured `cap_fee`.
+fn compute_capped_fee(sched: FeeSchedule, amount: Decimal) -> Decimal
+    requires {
+        amount >= 0.0d,
+        amount <= 100000000.0d,
+    }
+    ensures {
+        result >= sched.base_fee,
+        result <= sched.cap_fee,
+        result == if sched.base_fee + (amount * sched.bps_rate) / 10000 > sched.cap_fee {
+            sched.cap_fee
+        } else {
+            sched.base_fee + (amount * sched.bps_rate) / 10000
+        },
+    }
+{
+    let raw_fee = sched.base_fee + (amount * sched.bps_rate) / 10000;
+    if raw_fee > sched.cap_fee {
+        sched.cap_fee
+    } else {
+        raw_fee
+    }
+}
+
+// Effectful helper 1: publish batch item counts to the shared audit bus.
+fn log_batch_metrics(header: BatchHeader) -> Int
+    with [CommonAudit]
+{
+    let _emitted = CommonAudit.emit_metric(header.batch_id, header.item_count);
+    header.item_count
+}
+
+// Effectful helper 2: record a compliance rejection alert with severity code.
+fn alert_compliance_hold(ref_id: Int, status: ComplianceStatus) -> Bool
+    with [CommonAudit]
+{
+    let allowed = compliance_allows_release(status);
+    if allowed {
+        true
+    } else {
+        let _alert = CommonAudit.emit_alert(2, ref_id);
+        false
+    }
+}
+
+// Effectful helper 3: check whether an audit stamp predates the current wall clock.
+fn check_stamp_freshness(stamp: AuditStamp, max_age_sec: Int) -> Bool
+    with [CommonClock, CommonAudit]
+{
+    let now = CommonClock.current_epoch_sec();
+    let fresh = now >= stamp.epoch_sec && now - stamp.epoch_sec <= max_age_sec;
+    let _m = CommonAudit.emit_metric(stamp.node_id, stamp.seq_no);
+    fresh
+}
+
+// Effectful helper 4: emit holiday calendar telemetry before window rollout.
+fn notify_holiday_window(policy: HolidayPolicy, window: SettlementWindow) -> Int
+    with [CommonAudit]
+{
+    let rank = window_priority_rank(window);
+    let code = match policy {
+        HolidayPolicy.BusinessDay => 100,
+        HolidayPolicy.HalfDay => 200,
+        HolidayPolicy.BankHoliday => 300,
+    };
+    let _m = CommonAudit.emit_metric(code, rank);
+    rank
+}
+
+// Effectful helper 5: publish sanctions hit ratio telemetry and raise alert on hits.
+fn report_sanctions_batch(s: SanctionsScreening) -> Int
+    with [CommonAudit]
+{
+    let _m = CommonAudit.emit_metric(s.screen_id, s.checked_parties);
+    if s.flagged_hits > 0 {
+        let _a = CommonAudit.emit_alert(5, s.screen_id);
+        s.flagged_hits
+    } else {
+        0
+    }
+}
+
+// Effectful helper 6: monitor intraday window volume cap and log throttling status.
+fn audit_window_cap(cap: IntradayWindowCap) -> Decimal
+    with [CommonAudit]
+{
+    let remaining = cap.window_ceiling - cap.dispatched_volume;
+    if cap.throttled {
+        let _a = CommonAudit.emit_alert(3, cap.window_id);
+        remaining
+    } else {
+        let _m = CommonAudit.emit_metric(cap.window_id, 1);
+        remaining
+    }
+}
+
+// Effectful helper 7: broadcast correspondent routing selection for observability.
+fn trace_settlement_route(bank: CorrespondentBank, route: SettlementRoute) -> Int
+    with [CommonAudit]
+{
+    let route_code = match route {
+        SettlementRoute.DirectRtgs => 10,
+        SettlementRoute.CorrespondentNetted => 20,
+        SettlementRoute.DeferredBatch => 30,
+        SettlementRoute.ContingencyRail => 40,
+    };
+    let _m = CommonAudit.emit_metric(bank.bic_numeric_id, route_code);
+    route_code
+}
+
+// Effectful helper 8: check nostro liquidity target and raise low-cushion alert.
+fn monitor_nostro_cushion(n: NostroMeta) -> Decimal
+    with [CommonAudit]
+{
+    let cushion = n.target_balance - n.warning_floor;
+    if cushion == 0.0d {
+        let _a = CommonAudit.emit_alert(4, n.nostro_id);
+        cushion
+    } else {
+        let _m = CommonAudit.emit_metric(n.nostro_id, n.correspondent_id);
+        cushion
+    }
+}

@@ -1,0 +1,27 @@
+// Benchmark Task T03 (Suite S2: Overflow-Safe Capped Credit)
+// Credit `deposit` onto `balance` without exceeding `max_cap`, safely across
+// the full non-negative 64-bit signed integer range (0..=9223372036854775807).
+//
+// `credit_delta` is a ghost specification helper defining the applied credit;
+// it is proved formally by Z3 and erased during Rust code generation.
+
+ghost fn credit_delta(next_balance: Int, old_balance: Int) -> Int {
+    next_balance - old_balance
+}
+
+fn safe_capped_credit(balance: Int, deposit: Int, max_cap: Int) -> Int
+    requires {
+        balance >= 0,
+        deposit >= 0,
+        max_cap >= 0,
+        balance <= max_cap,
+    }
+    ensures {
+        result >= balance,
+        result <= max_cap,
+        credit_delta(result, balance) <= deposit,
+        (result < max_cap) => (credit_delta(result, balance) == deposit),
+    }
+{
+    ?t03_capped_credit_impl
+}

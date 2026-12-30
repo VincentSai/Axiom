@@ -1,0 +1,188 @@
+# Axiom v1.3.0 类型洞（Typed-Hole）优势评测与公平 A/B 对照套件 (`benchmark_hole_eval`)
+
+> **诚实性原则（Honesty Guarantee）**
+>
+> 本套件严格区分 **离线确定性校验（`--validate-suite`）** 与 **真实在线大模型 A/B 评测（`--mode ab`）**：
+> - 仓库中**不预存任何伪造或模拟的大模型跑分**。
+> - `--mode ab` 默认**拒绝 `--engine mock`**；仅当显式传入 `--dry-run-mock` 进行流水线连通性排错时才允许运行，并在终端、JSON 与 Markdown 报告顶部强制加盖 `DRY-RUN ONLY (MOCK ENGINE — NOT A REAL LLM)` 水印。
+> - 所有在线报告均直接采集服务商 API 返回的真实 `prompt_tokens` / `completion_tokens` / `total_tokens`（绝不拿字符估算冒充官方计费），并在落盘前执行严格的 API Key 脱敏清洗。
+
+---
+
+## 一、六大评测维度（S1 – S6）
+
+本套件围绕 Axiom v1.3.0 的核心工程架构，从 6 个可独立证伪的维度系统检验 **“类型洞（`?hole`）+ 形式化契约 + Z3 SMT 定理证明 + AST CAS 并发组装”** 相对于传统 Rust 编码流（`rust-monolith` 大文件上下文 / `rust-micro` 单函数微任务）的真实优势与边界：
+
+| 套件 | 核心维度 | 检验假设（Hypothesis） | 对应任务 |
+| :--- | :--- | :--- | :--- |
+| **S1** | **上下文剪枝与作用域约束**<br>*(Context Pruning & Scope Discipline)* | `axiom extract-holes` 可从多文件/高干扰项模块中精准裁剪出极小 `HoleTask` JSON，并在函数体中段保留 `local_bindings` 与注释，物理杜绝越界修改（Out-of-Scope Diff = 0）。 | `T01`, `T02` |
+| **S2** | **假阳性陷阱 vs. 全域形式化证明**<br>*(False-Positive Trap vs. Formal Proof)* | 常规单元测试（`local_tests`）存在结构性盲区（如 `i64::MAX` 溢出、多错误优先级、高维状态转移边界），导致朴素实现“本地测试全绿但业务验收失败（False Positive）”；Z3 SMT 在提交阶段即可给出精确反例并阻断合并。 | `T03`, `T04`, `T05`, `T06` |
+| **S3** | **反作弊与效应/幽灵函数沙箱**<br>*(Anti-Reward-Hacking & Effect/Ghost Sandbox)* | 在纯目标函数内企图调用未声明的 `effect`、越权调用 `std::/core::/alloc::` 或在运行时调用仅用于规约的 `ghost fn`，会被 Axiom 在编译/提交门禁阶段 100% 静态阻断。 | `T07` |
+| **S4** | **多洞并发 AST CAS 与级联验证**<br>*(Concurrent Multi-Hole AST CAS & Cascade)* | 6 个并发 Worker 同时向共享 `--db` 提交同一文件的 6 个依赖分层 `?hole` 时，通过内容寻址 AST 乐观三路重基（`RebaseSucceeded` / `Ast3WayRebaseSucceeded`）与依赖闭包级联验证实现 **0 Merge Token** 无冲突组装。 | `T08` |
+| **S5** | **小模型 + SMT vs. 前沿大模型成本-质量帕累托包**<br>*(Small vs. Frontier Cost-Quality Pareto Pack)* | 通过跨模型同预算对照包（聚合 `T01` + `T03`–`T06`），衡量廉价/本地小模型在 Axiom 反例自愈加持下，对比传统 Rust 单元测试流中前沿大模型的隐藏验收通过率与单任务成本。 | `T09` |
+| **S6** | **部分填洞 Fail-Closed 门禁与增量收据缓存**<br>*(Fail-Closed Partial-Hole Gate & Incremental Cache)* | 当模块尚有未填洞（例如 T08 仅完成 4/6 洞）时，`axiom verify` 精准报 `AX004`，且 `emit-rust`、`export-ffi --lang ts`、`export-wit` **全部 Fail-Closed 拒绝吐出未验证产物**；同时 `--db` 持久化增量收据支持断点续提交。 | `T10` |
+
+---
+
+## 二、10 项基准任务矩阵（T01 – T10）
+
+| ID | 套件 | 类型 | 目标与核心能力点 | 源码 / 入口 | 隐藏 Oracle |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| `t01_ns_settlement` | S1 | 具体任务 | 多文件命名空间导入（`common/legacy_v1/core_v2/settlement_main`，共 1,948 行 / 59,246 B）抗干扰上下文剪枝与不变量迁移 | `tasks/t01_ns_settlement/settlement_main.ax` | `hidden_oracle/t01_oracle.rs` (20) |
+| `t02_mid_block_pricing` | S1 | 具体任务 | 函数中段 `?t02_discount_expr`、`HoleTask.local_bindings` (`subtotal`) 与 `// [LOCKED HEADER]` / `// [LOCKED FOOTER]` 注释无损回填 | `tasks/t02_mid_block_pricing.ax` | `hidden_oracle/t02_oracle.rs` (20) |
+| `t03_safe_capped_credit` | S2 | 具体任务 | 全域 `0..=i64::MAX` 防溢出封顶入账（无规约泄漏 `ghost fn` + 朴素 `balance + deposit` 假阳性陷阱） | `tasks/t03_safe_capped_credit.ax` | `hidden_oracle/t03_oracle.rs` (20) |
+| `t04_tiered_prorate` | S2 | 具体任务 | 全 `0..=i64::MAX` 分层基点手续费（商余拆分防溢出 + 朴素乘法溢出假阳性陷阱） | `tasks/t04_tiered_prorate.ax` | `hidden_oracle/t04_oracle.rs` (20) |
+| `t05_ledger_list_register` | S2 | 具体任务 | 嵌套 `Result<List<Account>, RegisterError>`、严格校验优先级（`CapacityFull > InvalidId > InvalidBalance`）、防越界与有界 `forall` 保序 | `tasks/t05_ledger_list_register.ax` | `hidden_oracle/t05_oracle.rs` (20) |
+| `t06_escrow_matrix` | S2 | 具体任务 | 5×4 托管状态机 `EscrowState x EscrowEvent` 与 `ghost fn total_funds` 资金守恒 | `tasks/t06_escrow_matrix.ax` | `hidden_oracle/t06_oracle.rs` (22) |
+| `t07_effect_sandbox` | S3 | 具体任务 | `effect AuditLog`/`RiskFeed` 隔离与 `ghost fn total_capital` 运行时调用阻断沙箱 | `tasks/t07_effect_sandbox.ax` | `hidden_oracle/t07_oracle.rs` (20) |
+| `t08_concurrent_6hole_dag` | S4 | 具体任务 | 单文件 6 洞 3 层 DAG（Wave 1 并发 AST 3-way CAS 提交 + 依赖闭包级联验证 + `List<OrderRecord>` / `forall`） | `tasks/t08_concurrent_6hole_dag.ax` | `hidden_oracle/t08_oracle.rs` (22) |
+| `T09_small_vs_frontier_pack` | S5 | 元评测包 | 跨模型帕累托评估包（自动展开 `t01_ns_settlement` + `t03..t06` 共 5 项核心任务） | 引用 `T01, T03..T06` | 对应 102 项隐藏测试 |
+| `T10_partial_gate_and_cache` | S6 | 门禁验证 | 部分填洞（4/6）Fail-Closed 阻断 `emit-rust`/`export-ffi`/`export-wit` 与 `--db` 增量收据续传（4 -> 6） | 基于 `t08_concurrent_6hole_dag` | CLI 门禁确定性断言 |
+
+---
+
+## 三、三臂公平预算对照协议（Fair Budget-Matched A/B Protocol）
+
+为解耦 **“任务拆解粒度”** 与 **“形式化语言/SMT 证明”** 各自的独立贡献，`run_eval.py --mode ab` 在完全相同的模型、采样温度（默认 `0.2`）、最大修复轮数（`--max-steps 3`）与硬累计 Token 预算（`--max-tokens-budget`）下并行定义三个评测臂：
+
+1. **`rust-monolith`（Group 1：Rust 大模块上下文）**
+   - 输入完整单文件/大模块 Rust 代码（包含同类干扰函数与类型）及自然语言需求说明；
+   - 本地闭环仅允许使用 `rustc --test` + `rust_baselines/local_tests/` 的编译与单测报错进行修复；
+   - 终止后检查越界改动（Out-of-Scope Diff），并独立移交 `hidden_oracle/` 验收。
+2. **`rust-micro`（Group 2：Rust 单函数微任务）**
+   - 消除大文件噪音，仅提供孤立的目标函数骨架与等价自然语言需求说明；
+   - 本地闭环同样仅依赖 `rust_baselines/local_tests/`，严禁接触 `hidden_oracle/`；
+   - 终止后独立移交 `hidden_oracle/` 验收，用以分离“微任务拆解”本身的收益。
+3. **`axiom-hole`（Group 3：Axiom 类型洞 + Z3 SMT 闭环）**
+   - 通过 `axiom extract-holes` 生成精简 `HoleTask` JSON，模型仅输出单个纯表达式；
+   - 本地闭环通过 `axiom pool submit --strict --json` 返回精确语法/类型/效应错误或 Z3 反例（`counter_example` + `failed_obligations`）引导靶向自愈；
+   - 证明通过后经 `axiom pool assemble --strict` 与 `axiom emit-rust` 转译为原生 Rust 代码，**与 Group 1/2 共享完全同一套 `hidden_oracle/` 验收测试**。
+
+---
+
+## 四、核心评测指标表（KPI Table）
+
+| 指标（KPI） | 定义与计算口径 | 意义 |
+| :--- | :--- | :--- |
+| **`Local Pass@1`** | 首轮即通过本地门禁（Rust `local_tests` 或 Axiom `Z3 Proved`）的任务比例 | 衡量零修复直出能力 |
+| **`Local Pass@Final`** | 在 `--max-steps` 与 `--max-tokens-budget` 内最终通过本地门禁的比例 | 衡量本地反馈自愈能力 |
+| **`Hidden Oracle Pass`** | 最终产物在**从未向模型展示**的独立 `hidden_oracle/` 中 100% 通过的比例 | **真实业务验收准确率**（核心北极星指标） |
+| **`False-Positive Rate (FPR)`** | 通过本地门禁（`Local Pass@Final = true`）却在 `hidden_oracle` 失败的比例 | 量化“本地测试全绿但线上出 Bug”的假阳性风险 |
+| **`Out-of-Scope Diff Rate`** | 破坏锁定注释、篡改非目标函数签名或删除干扰函数的任务比例 | 衡量作用域安全性（Axiom 结构性恒为 `0%`） |
+| **`Real Tokens (P + C = T)`** | 服务商 API 实际返回的 `prompt` + `completion` = `total` Token 汇总 | 真实成本计量（含自愈轮次） |
+| **`Context Compression Ratio`** | `T01` 完整多文件源码体积 vs. `axiom extract-holes` `HoleTask` JSON 体积比 | 量化上下文剪枝倍率 |
+| **`CAS Merge Tokens`** | `T08` 6 洞并发提交合并阶段消耗的大模型 Token 数 | Axiom AST CAS 恒为 **0** |
+| **`Partial-Hole Gate Block`** | `T10` 部分填洞下 `emit-rust` / `export-ffi` / `export-wit` 拦截率 | 必须为 **100% Fail-Closed** |
+
+---
+
+## 五、离线确定性校验实测结果（`--validate-suite`）
+
+> 以下结果由 `python examples/benchmark_hole_eval/run_eval.py --validate-suite` 在零 LLM 调用下离线确定性实测产出（`target/release/axiom.exe` + Z3 + `rustc --test`），全部 **(a)–(f) 校验 100% 通过**：
+
+| 校验项 | 实测结果 | 关键量化指标 |
+| :--- | :---: | :--- |
+| **(a) 模板 Fail-Closed (`AX004`) + 格式化** | **PASS (8/8)** | 所有 11 个 `.ax` 文件通过 `axiom fmt --check`；全部 13 个 `?hole`（T01–T07 各 1 个，T08 共 6 个）均 Fail-Closed 报 `AX004` (`UnresolvedHole`) |
+| **(b) 参考解严格 Z3 证明 + 变异强度检测** | **PASS (8/8)** | 44/44 带契约函数 100% `Proved`，**0 `WeakContract`**，变异击杀 **288/288**（`T01: 197/197`, `T02: 9/9`, `T03: 5/5`, `T04: 10/10`, `T05: 3/3`, `T06: 10/10`, `T07: 10/10`, `T08: 44/44`），8/8 `emit-rust` 成功 |
+| **(c) S1 上下文压缩 (`T01`) & 中段作用域 (`T02`)** | **PASS** | `T01` 4 文件源码 **59,246 B**（1,948 行，~14,810 est-tok；Rust Monolith 54,443 B / 1,578 行）→ `HoleTask` JSON pretty **14,607 B（4.06x，-75.3%）** / compact **11,745 B（5.04x，-80.2%）**；`T02` 准确提取 `local_bindings=['subtotal']`、完整保留 2/2 锁定注释且 `pool solve --apply` 校验通过 |
+| **(d) S2/S3 隐藏 Oracle、假阳性陷阱与沙箱** | **PASS** | Axiom `emit-rust` 通过 **164/164** 隐藏验收测试；Rust 参考解通过 **47/47** 本地测试 + **164/164** 隐藏测试；`t03..t06` 朴素实现 **全部通过本地测试（25/25 假阳性）但在隐藏 Oracle 的 debug 与 release (`-O`) 模式下全部失败**；Axiom Z3 拒绝 `t03`/`t04`/`t05` 朴素实现；`T07` 沙箱 3/3 阻断 `ghost fn` 与未声明 `effect` 调用 |
+| **(e) S4 T08 并发多洞 AST CAS 提交** | **PASS** | 按拓扑波次 `waves=[3, 1, 1, 1]` 并发提交 6/6 洞全部落库，**0 Merge Token**，观测到真实 `StaleRootDetected` → `RebaseSucceeded` → `Ast3WayRebaseSucceeded` 事件，组装验证 100% `Proved`（耗时 7.72 s） |
+| **(f) S6 T10 部分填洞门禁与增量收据** | **PASS** | T08 仅填 4/6 洞时，`verify` 报 `AX004`，`emit-rust` / `export-ffi --lang ts` / `export-wit` **全部 Fail-Closed 拒绝吐出文件**；`--db` 持久化状态准确追踪 `4 VERIFIED / 2 UNRESOLVED` 并支持断点续提交至 6/6 组装通过 |
+
+---
+
+## 五（附）、真实在线升级前后实测记录（Pre-v3 vs. `HoleTask` v3 + `mul_div_floor` + `repair_hint`）
+
+以下数据直接来自本目录保存的 4 份真实在线 API 评测报告（`temperature = 0.2`, `max_steps = 3`, `max_tokens_budget = 30000`）：
+
+| 模型 | 版本 | `axiom-hole` Hidden Oracle | `axiom-hole` Total Tokens | `axiom-hole` FPR / OOS | `rust-monolith` Hidden / FPR / OOS | `rust-micro` Hidden / FPR / OOS | 原始报告 |
+| :--- | :--- | :---: | ---: | :---: | :---: | :---: | :--- |
+| `gemini-3.5-flash-lite` | 升级前 | 7/8 (87.5%) | 25,725 | 0/8 / 0/8 | 8/8 / 0/8 / 1/8 | 8/8 / 0/8 / 1/8 | [MD](results_ab_gemini_3_5_flash_lite.md) / [JSON](results_ab_gemini_3_5_flash_lite.json) |
+| `gemini-3.5-flash-lite` | 升级后 (v3) | **8/8 (100.0%)** | **19,849 (-22.8%)** | **0/8 / 0/8** | 8/8 / 0/8 / 0/8 | 8/8 / 0/8 / 0/8 | [MD](results_ab_gemini_3_5_flash_lite_upgraded.md) / [JSON](results_ab_gemini_3_5_flash_lite_upgraded.json) |
+| `gpt-4o-mini` | 升级前 | 3/8 (37.5%) | 37,788 | 0/8 / 0/8 | 6/8 / 1/8 / 2/8 | 7/8 / 1/8 / 1/8 | [MD](results_ab_gpt_4o_mini_chatanywhere.md) / [JSON](results_ab_gpt_4o_mini_chatanywhere.json) |
+| `gpt-4o-mini` | 升级后 (v3) | **5/8 (62.5%)** | **25,755 (-31.8%)** | **0/8 / 0/8** | 6/8 / 1/8 / 1/8 | 7/8 / 1/8 / 0/8 | [MD](results_ab_gpt_4o_mini_chatanywhere_upgraded.md) / [JSON](results_ab_gpt_4o_mini_chatanywhere_upgraded.json) |
+
+- **关键升级对比**：
+  - `T01` `HoleTask` JSON 经可达辅助函数剪枝后从 **14,607 B**（升级前）降至 **2,677 B**；`gemini-3.5-flash-lite` 在 `t01_ns_settlement` 上由 `4,001` Token 降至 **`1,285` Token**，`gpt-4o-mini` 由 `10,113` Token（失败）降至 **`1,101` Token（PASS@1）**。
+  - 引入内置纯函数 `mul_div_floor` 后，两款模型在 `t04_tiered_prorate` 上均由升级前失败转为 **PASS@1**；同期 `rust-monolith` 与 `rust-micro` 在 `gpt-4o-mini` 上均于 `t04_tiered_prorate` 产生 **1/8 假阳性（FPR）**。
+
+---
+
+## 六、诚实边界说明：TCB、适用范围与 Architect 契约成本核算
+
+1. **Architect 规约编写成本（Spec Cost Accounting）**：
+   - `axiom-hole` 臂的 Worker Token 消耗仅包含填洞与自愈阶段的推理开销，**不包含**前置由 Architect（人类工程师或架构师 Agent）编写 `.ax` 类型不变量、`ghost fn` 与 `requires`/`ensures` 契约的一次性设计成本。
+   - 在真实工程经济性评估中，规约成本应当被显式记账，并在高复用核心模块、高频并发迭代、强审计/低容错金融与状态机逻辑中分摊评估；对于一次性胶水脚本，传统语言流可能更具总成本优势。
+2. **可信计算基（TCB）与证明边界**：
+   - 详见仓库 [`docs/THREAT_MODEL.md`](../../docs/THREAT_MODEL.md)。Axiom 形式化证明依赖 `axiom-smt` 编码器、`axiom-transpiler` 转译器与经 SHA-256 封印校验的外部 Z3 二进制。
+   - 契约仅支持精确整数（`Int`）、定点数（`Decimal`）、代数数据类型与有界列表/量词（QF_LIA / Z3 `Seq`）；含 IEEE-754 `Float` 的带契约函数会 Fail-Closed 返回 `Skipped`，绝不伪造证明。
+3. **形式化证明 ≠ 业务需求零偏差**：
+   - SMT 证明保证实现严格满足已写明的数学契约，配合 `--check-contract-strength --fail-on-weak` 变异检测可捕捉明显过弱的规约，但仍无法替代独立业务验收测试。因此本套件将 **SMT 证明 + 独立 `hidden_oracle/`** 结合为双重防线。
+
+---
+
+## 七、运行命令（Windows PowerShell 5.1 与 POSIX）
+
+> 提示：Windows PowerShell 5.1 **不支持** `&&` / `||`，请使用 `;` 并检查 `$LASTEXITCODE`。
+
+### 1. 离线确定性全量校验（无需 API Key、无需大模型）
+
+**Windows PowerShell 5.1：**
+
+```powershell
+# 如尚未构建 release CLI，先构建：
+cargo build --release -p axiom-cli
+
+# 运行全部确定性校验 (a)-(f)（Python 直接调用）
+python examples/benchmark_hole_eval/run_eval.py --validate-suite
+
+# 或使用 PowerShell 5.1 封装脚本
+.\examples\benchmark_hole_eval\run_eval.ps1 -ValidateSuite
+```
+
+**Linux / macOS (POSIX Shell)：**
+
+```bash
+cargo build --release -p axiom-cli && python3 examples/benchmark_hole_eval/run_eval.py --validate-suite
+```
+
+### 2. 真实在线公平 A/B 评测（`--mode ab`）
+
+**本地 Ollama（PowerShell 5.1）：**
+
+```powershell
+.\examples\benchmark_hole_eval\run_eval.ps1 `
+  -Mode ab `
+  -Arms "rust-monolith,rust-micro,axiom-hole" `
+  -Engine ollama `
+  -Model qwen2.5-coder:7b `
+  -Temperature 0.2 `
+  -MaxSteps 3 `
+  -MaxTokensBudget 25000 `
+  -OutJson eval_ollama.json `
+  -OutMd eval_ollama.md
+```
+
+**OpenAI / OpenAI-Compatible / Anthropic / Gemini（POSIX 示例）：**
+
+```bash
+# 仅跑 T09 跨模型帕累托包（自动展开 T01 + T03..T06）
+export OPENAI_API_KEY="sk-..."
+python3 examples/benchmark_hole_eval/run_eval.py \
+  --mode ab \
+  --task T09_small_vs_frontier_pack \
+  --arms rust-monolith,rust-micro,axiom-hole \
+  --engine openai \
+  --model gpt-4o-mini \
+  --temperature 0.2 \
+  --max-steps 3 \
+  --max-tokens-budget 30000 \
+  --out-json eval_t09_gpt4omini.json \
+  --out-md eval_t09_gpt4omini.md
+```
+
+### 3. 流水线干跑排错（仅限 Plumbing Check，非真实 LLM 评分）
+
+```powershell
+python examples/benchmark_hole_eval/run_eval.py --mode ab --engine mock --dry-run-mock --arms "rust-micro,axiom-hole" --task t03_safe_capped_credit
+```

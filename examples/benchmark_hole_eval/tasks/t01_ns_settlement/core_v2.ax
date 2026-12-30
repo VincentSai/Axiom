@@ -1,0 +1,531 @@
+// ============================================================================
+// Institutional Settlement Migration Suite — Core V2 Engine (T01)
+// ============================================================================
+// Introduces segregated reserve accounting on `V2.Account` (`id`, `balance`,
+// `reserve`) with formal record invariants and `ghost fn total_equity`.
+// Also defines 10+ V2 domain types and 10+ verified distractor functions to
+// mirror a real multi-module institutional settlement codebase.
+// ============================================================================
+
+import "common.ax" as C;
+
+// Core V2 account model with segregated liquid `balance` and locked `reserve`.
+type Account = {
+    id: Int,
+    balance: Decimal,
+    reserve: Decimal,
+} invariant {
+    id > 0,
+    balance >= 0.0d,
+    balance <= 1000000000.0d,
+    reserve >= 0.0d,
+    reserve <= 100000000.0d,
+}
+
+// Ghost specification helper: total equity conserved across balance and reserve.
+ghost fn total_equity(a: Account) -> Decimal {
+    a.balance + a.reserve
+}
+
+// Reserve ratio policy governing minimum segregated reserve requirements.
+type ReservePolicy = {
+    min_reserve_bps: Int,
+    max_reserve_cap: Decimal,
+    auto_sweep_enabled: Bool,
+} invariant {
+    min_reserve_bps >= 0,
+    min_reserve_bps <= 5000,
+    max_reserve_cap >= 0.0d,
+    max_reserve_cap <= 100000000.0d,
+}
+
+// Segregated V2 escrow vault backing conditional multilateral clearing legs.
+type EscrowVault = {
+    vault_id: Int,
+    deposited: Decimal,
+    committed: Decimal,
+} invariant {
+    vault_id > 0,
+    deposited >= 0.0d,
+    deposited <= 500000000.0d,
+    committed >= 0.0d,
+    committed <= deposited,
+}
+
+// Margin call notification issued when collateral drops below maintenance floor.
+type MarginCallNotice = {
+    notice_id: Int,
+    account_id: Int,
+    required_collateral: Decimal,
+    posted_collateral: Decimal,
+} invariant {
+    notice_id > 0,
+    account_id > 0,
+    required_collateral >= 0.0d,
+    required_collateral <= 500000000.0d,
+    posted_collateral >= 0.0d,
+    posted_collateral <= 500000000.0d,
+}
+
+// Canonical V2 settlement instruction submitted to the netting engine.
+type SettlementInstruction = {
+    instr_id: Int,
+    payer_id: Int,
+    payee_id: Int,
+    amount: Decimal,
+    urgency: Int,
+} invariant {
+    instr_id > 0,
+    payer_id > 0,
+    payee_id > 0,
+    amount > 0.0d,
+    amount <= 100000000.0d,
+    urgency >= 1,
+    urgency <= 5,
+}
+
+// Treasury allocation split between operating cash and central bank reserve.
+type TreasuryAllocation = {
+    desk_id: Int,
+    operating_cash: Decimal,
+    central_reserve: Decimal,
+} invariant {
+    desk_id > 0,
+    operating_cash >= 0.0d,
+    operating_cash <= 500000000.0d,
+    central_reserve >= 0.0d,
+    central_reserve <= 500000000.0d,
+}
+
+// Intraday liquidity bucket tracked per currency corridor.
+type LiquidityBucket = {
+    bucket_id: Int,
+    available_cash: Decimal,
+    target_buffer: Decimal,
+} invariant {
+    bucket_id > 0,
+    available_cash >= 0.0d,
+    available_cash <= 500000000.0d,
+    target_buffer >= 0.0d,
+    target_buffer <= 500000000.0d,
+}
+
+// Clearing guarantee tranche pledged to a central counterparty (CCP).
+type ClearingGuarantee = {
+    ccp_id: Int,
+    pledged_amount: Decimal,
+    haircut_bps: Int,
+} invariant {
+    ccp_id > 0,
+    pledged_amount >= 0.0d,
+    pledged_amount <= 200000000.0d,
+    haircut_bps >= 0,
+    haircut_bps <= 3000,
+}
+
+// Operational override disposition for exception handling in Core V2.
+type ComplianceOverride =
+    | NotRequested
+    | DualSigned
+    | RiskCommitteeApproved
+    | Denied
+
+// Domain event categories published by Core V2 streaming ledger.
+type CoreEventKind =
+    | AccountCreated
+    | ReserveAllocated
+    | ReserveReleased
+    | NettingSettled
+    | MarginDeficitAlert
+
+// Bilateral netting position prior to multilateral compression.
+type NettingPosition = {
+    counterparty_id: Int,
+    receivable: Decimal,
+    payable: Decimal,
+} invariant {
+    counterparty_id > 0,
+    receivable >= 0.0d,
+    receivable <= 500000000.0d,
+    payable >= 0.0d,
+    payable <= 500000000.0d,
+}
+
+// Segregated collateral pool tracking encumbered vs free pledged assets.
+type CollateralPool = {
+    pool_id: Int,
+    total_pledged: Decimal,
+    encumbered: Decimal,
+    active_haircut_bps: Int,
+} invariant {
+    pool_id > 0,
+    total_pledged >= 0.0d,
+    total_pledged <= 500000000.0d,
+    encumbered >= 0.0d,
+    encumbered <= total_pledged,
+    active_haircut_bps >= 0,
+    active_haircut_bps <= 4000,
+}
+
+// Multilateral netting cycle state tracking participant counts and gross volume.
+type NettingCycle = {
+    cycle_id: Int,
+    participants: Int,
+    gross_legs: Decimal,
+    net_settlement: Decimal,
+} invariant {
+    cycle_id > 0,
+    participants >= 2,
+    participants <= 10000,
+    gross_legs >= 0.0d,
+    gross_legs <= 1000000000.0d,
+    net_settlement >= 0.0d,
+    net_settlement <= gross_legs,
+}
+
+// Immutable reserve audit snapshot recorded at every epoch checkpoint.
+type ReserveAuditSnapshot = {
+    snapshot_id: Int,
+    account_id: Int,
+    liquid_snapshot: Decimal,
+    reserve_snapshot: Decimal,
+} invariant {
+    snapshot_id > 0,
+    account_id > 0,
+    liquid_snapshot >= 0.0d,
+    liquid_snapshot <= 1000000000.0d,
+    reserve_snapshot >= 0.0d,
+    reserve_snapshot <= 100000000.0d,
+}
+
+// Central treasury liquidity injection request during stress intervals.
+type LiquidityInjection = {
+    injection_id: Int,
+    target_bucket_id: Int,
+    principal: Decimal,
+    priority_level: Int,
+} invariant {
+    injection_id > 0,
+    target_bucket_id > 0,
+    principal > 0.0d,
+    principal <= 250000000.0d,
+    priority_level >= 1,
+    priority_level <= 5,
+}
+
+// Aggregate counterparty credit exposure tracked by Core V2 risk guards.
+type CounterpartyExposure = {
+    counterparty_id: Int,
+    current_exposure: Decimal,
+    exposure_limit: Decimal,
+    breach_count: Int,
+} invariant {
+    counterparty_id > 0,
+    current_exposure >= 0.0d,
+    current_exposure <= 1000000000.0d,
+    exposure_limit >= 0.0d,
+    exposure_limit <= 1000000000.0d,
+    breach_count >= 0,
+    breach_count <= 10000,
+}
+
+// Core V2 streaming ledger effect interface.
+effect CoreEventStream {
+    fn append_event(account_id: Int, event_code: Int, amount: Decimal): ()
+    fn checkpoint_epoch(epoch_id: Int): ()
+}
+
+// Ghost specification: free uncommitted funds inside an EscrowVault.
+ghost fn vault_free_funds(v: EscrowVault) -> Decimal {
+    v.deposited - v.committed
+}
+
+// Ghost specification: combined treasury capital across operating and reserve pools.
+ghost fn treasury_total(t: TreasuryAllocation) -> Decimal {
+    t.operating_cash + t.central_reserve
+}
+
+// Ghost specification: effective CCP collateral value after haircut.
+ghost fn guarantee_effective_value(g: ClearingGuarantee) -> Decimal {
+    g.pledged_amount - (g.pledged_amount * g.haircut_bps) / 10000
+}
+
+// Ghost specification: signed net exposure of a bilateral netting position.
+ghost fn signed_net_position(pos: NettingPosition) -> Decimal {
+    pos.receivable - pos.payable
+}
+
+// Ghost specification: unencumbered collateral remaining inside a CollateralPool.
+ghost fn pool_free_collateral(pool: CollateralPool) -> Decimal {
+    pool.total_pledged - pool.encumbered
+}
+
+// Ghost specification: liquidity saved by multilateral netting compression.
+ghost fn netting_compression_savings(cycle: NettingCycle) -> Decimal {
+    cycle.gross_legs - cycle.net_settlement
+}
+
+// Ghost specification: combined equity captured inside a ReserveAuditSnapshot.
+ghost fn snapshot_total_equity(snap: ReserveAuditSnapshot) -> Decimal {
+    snap.liquid_snapshot + snap.reserve_snapshot
+}
+
+// Distractor pure function 1: deposit external funds into a V2 Account balance.
+fn v2_deposit_balance(acc: Account, amount: Decimal) -> Account
+    requires {
+        amount > 0.0d,
+        amount <= 1000000000.0d,
+        acc.balance + amount <= 1000000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.reserve == acc.reserve,
+        total_equity(result) == total_equity(acc) + amount,
+    }
+{
+    Account {
+        id: acc.id,
+        balance: acc.balance + amount,
+        reserve: acc.reserve,
+    }
+}
+
+// Distractor pure function 2: move funds from liquid balance into reserve, conserving equity.
+fn v2_top_up_reserve(acc: Account, delta: Decimal) -> Account
+    requires {
+        delta >= 0.0d,
+        delta <= acc.balance,
+        acc.reserve + delta <= 100000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.reserve == acc.reserve + delta,
+        total_equity(result) == total_equity(acc),
+    }
+{
+    Account {
+        id: acc.id,
+        balance: acc.balance - delta,
+        reserve: acc.reserve + delta,
+    }
+}
+
+// Distractor pure function 3: release segregated reserve back into liquid balance.
+fn v2_release_reserve(acc: Account, delta: Decimal) -> Account
+    requires {
+        delta >= 0.0d,
+        delta <= acc.reserve,
+        acc.balance + delta <= 1000000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        result.reserve == acc.reserve - delta,
+        total_equity(result) == total_equity(acc),
+    }
+{
+    Account {
+        id: acc.id,
+        balance: acc.balance + delta,
+        reserve: acc.reserve - delta,
+    }
+}
+
+// Distractor pure function 4: sweep reserve above a target ceiling back to liquid balance.
+fn v2_sweep_excess_reserve(acc: Account, target_cap: Decimal) -> Account
+    requires {
+        target_cap >= 0.0d,
+        target_cap <= 100000000.0d,
+        acc.balance + acc.reserve <= 1000000000.0d,
+    }
+    ensures {
+        result.id == acc.id,
+        total_equity(result) == total_equity(acc),
+        (acc.reserve > target_cap) => (result.reserve == target_cap),
+        (acc.reserve <= target_cap) => (result.reserve == acc.reserve),
+    }
+{
+    if acc.reserve > target_cap {
+        let excess = acc.reserve - target_cap;
+        Account {
+            id: acc.id,
+            balance: acc.balance + excess,
+            reserve: target_cap,
+        }
+    } else {
+        acc
+    }
+}
+
+// Distractor pure function 5: check whether a V2 Account satisfies minimum reserve bps.
+fn v2_reserve_ratio_ok(acc: Account, policy: ReservePolicy) -> Bool
+    ensures {
+        result == (acc.reserve * 10000 >= total_equity(acc) * policy.min_reserve_bps),
+    }
+{
+    acc.reserve * 10000 >= (acc.balance + acc.reserve) * policy.min_reserve_bps
+}
+
+// Distractor pure function 6: compute margin collateral deficit (0 when adequately covered).
+fn v2_margin_deficit(notice: MarginCallNotice) -> Decimal
+    ensures {
+        result >= 0.0d,
+        (notice.required_collateral > notice.posted_collateral) => (result == notice.required_collateral - notice.posted_collateral),
+        (notice.required_collateral <= notice.posted_collateral) => (result == 0.0d),
+    }
+{
+    if notice.required_collateral > notice.posted_collateral {
+        notice.required_collateral - notice.posted_collateral
+    } else {
+        0.0d
+    }
+}
+
+// Distractor pure function 7: compute liquidity surplus above target buffer (floored at 0).
+fn v2_liquidity_surplus(bucket: LiquidityBucket) -> Decimal
+    ensures {
+        result >= 0.0d,
+        (bucket.available_cash > bucket.target_buffer) => (result == bucket.available_cash - bucket.target_buffer),
+        (bucket.available_cash <= bucket.target_buffer) => (result == 0.0d),
+    }
+{
+    if bucket.available_cash > bucket.target_buffer {
+        bucket.available_cash - bucket.target_buffer
+    } else {
+        0.0d
+    }
+}
+
+// Distractor pure function 8: compute post-haircut effective CCP clearing guarantee.
+fn v2_effective_guarantee(g: ClearingGuarantee) -> Decimal
+    ensures {
+        result >= 0.0d,
+        result <= g.pledged_amount,
+        result == guarantee_effective_value(g),
+    }
+{
+    g.pledged_amount - (g.pledged_amount * g.haircut_bps) / 10000
+}
+
+// Distractor pure function 9: compute net obligation magnitude for bilateral netting.
+fn v2_netting_abs_delta(pos: NettingPosition) -> Decimal
+    ensures {
+        result >= 0.0d,
+        (pos.receivable >= pos.payable) => (result == signed_net_position(pos)),
+        (pos.receivable < pos.payable) => (result == pos.payable - pos.receivable),
+    }
+{
+    if pos.receivable >= pos.payable {
+        pos.receivable - pos.payable
+    } else {
+        pos.payable - pos.receivable
+    }
+}
+
+// Distractor pure function 10: map CoreEventKind to canonical numeric wire code.
+fn v2_event_wire_code(kind: CoreEventKind) -> Int
+    ensures {
+        match kind {
+            CoreEventKind.AccountCreated => result == 10,
+            CoreEventKind.ReserveAllocated => result == 20,
+            CoreEventKind.ReserveReleased => result == 30,
+            CoreEventKind.NettingSettled => result == 40,
+            CoreEventKind.MarginDeficitAlert => result == 50,
+        },
+    }
+{
+    match kind {
+        CoreEventKind.AccountCreated => 10,
+        CoreEventKind.ReserveAllocated => 20,
+        CoreEventKind.ReserveReleased => 30,
+        CoreEventKind.NettingSettled => 40,
+        CoreEventKind.MarginDeficitAlert => 50,
+    }
+}
+
+// Effectful V2 helper 1: append a reserve allocation event onto CoreEventStream.
+fn v2_stream_reserve_event(acc: Account, kind: CoreEventKind, amount: Decimal) -> Int
+    with [CoreEventStream]
+{
+    let code = v2_event_wire_code(kind);
+    let _app = CoreEventStream.append_event(acc.id, code, amount);
+    code
+}
+
+// Effectful V2 helper 2: broadcast margin deficit alert if collateral is short.
+fn v2_emit_margin_alert(notice: MarginCallNotice) -> Decimal
+    with [CoreEventStream, C.CommonAudit]
+{
+    let deficit = v2_margin_deficit(notice);
+    if deficit > 0.0d {
+        let code = v2_event_wire_code(CoreEventKind.MarginDeficitAlert);
+        let _app = CoreEventStream.append_event(notice.account_id, code, deficit);
+        let _al = C.CommonAudit.emit_alert(4, notice.notice_id);
+        deficit
+    } else {
+        0.0d
+    }
+}
+
+// Effectful V2 helper 3: checkpoint a netting epoch on CoreEventStream.
+fn v2_finalize_epoch(header: C.BatchHeader) -> Int
+    with [CoreEventStream, C.CommonAudit]
+{
+    let _cp = CoreEventStream.checkpoint_epoch(header.batch_id);
+    let _m = C.CommonAudit.emit_metric(header.batch_id, header.item_count);
+    header.batch_id
+}
+
+// Effectful V2 helper 4: log treasury allocation health metrics.
+fn v2_report_treasury_health(alloc: TreasuryAllocation) -> Decimal
+    with [C.CommonAudit]
+{
+    let total = alloc.operating_cash + alloc.central_reserve;
+    let _m = C.CommonAudit.emit_metric(alloc.desk_id, 1);
+    total
+}
+
+// Effectful V2 helper 5: stream collateral pool headroom after haircut adjustment.
+fn v2_audit_collateral_pool(pool: CollateralPool) -> Decimal
+    with [CoreEventStream, C.CommonAudit]
+{
+    let free = pool.total_pledged - pool.encumbered;
+    let code = v2_event_wire_code(CoreEventKind.ReserveAllocated);
+    let _app = CoreEventStream.append_event(pool.pool_id, code, free);
+    let _m = C.CommonAudit.emit_metric(pool.pool_id, pool.active_haircut_bps);
+    free
+}
+
+// Effectful V2 helper 6: publish netting cycle compression efficiency telemetry.
+fn v2_publish_netting_cycle(cycle: NettingCycle) -> Decimal
+    with [CoreEventStream, C.CommonAudit]
+{
+    let savings = cycle.gross_legs - cycle.net_settlement;
+    let code = v2_event_wire_code(CoreEventKind.NettingSettled);
+    let _app = CoreEventStream.append_event(cycle.cycle_id, code, cycle.net_settlement);
+    let _cp = CoreEventStream.checkpoint_epoch(cycle.cycle_id);
+    let _m = C.CommonAudit.emit_metric(cycle.cycle_id, cycle.participants);
+    savings
+}
+
+// Effectful V2 helper 7: dispatch emergency liquidity injection event for treasury.
+fn v2_dispatch_liquidity_injection(inj: LiquidityInjection) -> Int
+    with [CoreEventStream, C.CommonAudit]
+{
+    let code = v2_event_wire_code(CoreEventKind.ReserveAllocated);
+    let _app = CoreEventStream.append_event(inj.target_bucket_id, code, inj.principal);
+    let _al = C.CommonAudit.emit_alert(inj.priority_level, inj.injection_id);
+    inj.priority_level
+}
+
+// Effectful V2 helper 8: evaluate counterparty exposure breach and emit risk alert.
+fn v2_monitor_counterparty_exposure(exp: CounterpartyExposure) -> Bool
+    with [C.CommonAudit]
+{
+    if exp.current_exposure > exp.exposure_limit {
+        let _al = C.CommonAudit.emit_alert(5, exp.counterparty_id);
+        true
+    } else {
+        let _m = C.CommonAudit.emit_metric(exp.counterparty_id, exp.breach_count);
+        false
+    }
+}

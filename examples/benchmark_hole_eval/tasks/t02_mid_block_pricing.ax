@@ -1,0 +1,68 @@
+// [LOCKED HEADER] Pricing Quote Engine — Mid-Block Hole & Comment Preservation Benchmark
+// Evaluates HoleTask.local_bindings extraction (`subtotal`) and lossless comment preservation
+// when filling a mid-block typed hole inside a multi-statement function body.
+
+type Tier =
+    | Standard
+    | Silver
+    | Gold
+    | Enterprise
+
+type Quote = {
+    subtotal: Decimal,
+    discount: Decimal,
+    final_due: Decimal,
+} invariant {
+    subtotal >= 0.0d,
+    discount >= 0.0d,
+    discount <= subtotal,
+    final_due == subtotal - discount,
+}
+
+// Specification helper defining tiered discount rates in basis points (100 bps = 1%).
+// Erased in transpiled Rust output; cannot be called directly from non-ghost function bodies.
+ghost fn tier_rate_bps(tier: Tier, subtotal: Decimal) -> Int {
+    match tier {
+        Tier.Standard => 0,
+        Tier.Silver => 500,
+        Tier.Gold => if subtotal >= 1000.0d {
+            1500
+        } else {
+            1000
+        },
+        Tier.Enterprise => if subtotal >= 5000.0d {
+            2500
+        } else {
+            1500
+        },
+    }
+}
+
+// Build a verified customer quote from unit price, quantity, and membership tier.
+// The mid-block hole computes the exact discount Decimal using the local `subtotal` binding
+// and `tier` parameter according to the tiered basis-point policy.
+fn build_quote(unit_price: Decimal, qty: Int, tier: Tier) -> Quote
+    requires {
+        unit_price >= 0.0d,
+        unit_price <= 100000.0d,
+        qty >= 0,
+        qty <= 1000,
+    }
+    ensures {
+        result.subtotal == unit_price * qty,
+        result.discount >= 0.0d,
+        result.discount <= result.subtotal,
+        result.final_due == result.subtotal - result.discount,
+        result.discount == (result.subtotal * tier_rate_bps(tier, result.subtotal)) / 10000,
+    }
+{
+    let subtotal = unit_price * qty;
+    let discount = ?t02_discount_expr;
+    Quote {
+        subtotal: subtotal,
+        discount: discount,
+        final_due: subtotal - discount,
+    }
+}
+
+// [LOCKED FOOTER] End of Pricing Quote Engine — Do not alter locked header/footer annotations.
