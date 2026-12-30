@@ -25,6 +25,7 @@ use axiom_smt::cascade::verify_dependent_closure;
 pub mod auto_heal;
 pub mod llm;
 
+pub use auto_heal::{classify_healing_kind, HealFailureKind, HealingKind};
 pub use llm::{solve_and_heal_with_config, LlmProvider, SolveConfig};
 
 /// Detailed status tag of submitting a hole solution.

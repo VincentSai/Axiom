@@ -1,6 +1,6 @@
 # Axiom v1.3.0 Real LLM Self-Healing Benchmark Suite
 
-A validated **15-task tiered typed-hole (`?hole`) benchmark suite** and **stdlib-only cross-platform runner** designed to measure real LLM code synthesis and Z3 counterexample-guided self-healing (`pass@1`, `healed_pass@k`, `healing_lift`).
+A validated **15-task tiered typed-hole (`?hole`) benchmark suite** and **stdlib-only cross-platform runner** designed to measure real LLM code synthesis and multi-step self-healing (`pass@1`, `healed_pass@k`, `healing_lift`, decomposed into **`syntax_or_type` repair** vs. **`smt_counterexample` repair**).
 
 > **Honesty Guarantee — Real Live Results Only**
 >
@@ -8,21 +8,28 @@ A validated **15-task tiered typed-hole (`?hole`) benchmark suite** and **stdlib
 
 ## Recorded Live Benchmark Runs (2026-12-27, commit `d42e3a1`)
 
-| Engine | Model | `pass@1` | `healed_pass@3` | `healing_lift` | Avg Steps | Avg Latency | Reports |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `gemini` | `gemini-3.5-flash-lite` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 1.00 | 2335 ms | [MD](./results_gemini_3_5_flash_lite.md) / [JSON](./results_gemini_3_5_flash_lite.json) |
-| `openai-compat` (ChatAnywhere) | `gpt-5.4-mini` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 1.00 | 3048 ms | [MD](./results_gpt_5_4_mini_chatanywhere.md) / [JSON](./results_gpt_5_4_mini_chatanywhere.json) |
-| `openai-compat` (ChatAnywhere) | `deepseek-chat` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 1.00 | 4060 ms | [MD](./results_deepseek_chat_chatanywhere.md) / [JSON](./results_deepseek_chat_chatanywhere.json) |
-| `openai-compat` (ChatAnywhere) | `gpt-4o-mini` | 13/15 (86.7%) | **14/15 (93.3%)** | +1 (+6.7 pp) | 1.27 | 3631 ms | [MD](./results_gpt_4o_mini_chatanywhere.md) / [JSON](./results_gpt_4o_mini_chatanywhere.json) |
-| `openai-compat` (ChatAnywhere) | `gpt-4.1-mini` | 12/15 (80.0%) | 13/15 (86.7%) | +1 (+6.7 pp) | 1.33 | 3958 ms | [MD](./results_gpt_4_1_mini_chatanywhere.md) / [JSON](./results_gpt_4_1_mini_chatanywhere.json) |
+| Engine | Model | `pass@1` | `healed_pass@3` | `healing_lift` | Healing Breakdown | Avg Steps | Avg Latency | Reports |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `gemini` | `gemini-3.5-flash-lite` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 0 syntax, 0 SMT | 1.00 | 2335 ms | [MD](./results_gemini_3_5_flash_lite.md) / [JSON](./results_gemini_3_5_flash_lite.json) |
+| `openai-compat` (ChatAnywhere) | `gpt-5.4-mini` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 0 syntax, 0 SMT | 1.00 | 3048 ms | [MD](./results_gpt_5_4_mini_chatanywhere.md) / [JSON](./results_gpt_5_4_mini_chatanywhere.json) |
+| `openai-compat` (ChatAnywhere) | `deepseek-chat` | **15/15 (100.0%)** | **15/15 (100.0%)** | +0 (+0.0 pp) | 0 syntax, 0 SMT | 1.00 | 4060 ms | [MD](./results_deepseek_chat_chatanywhere.md) / [JSON](./results_deepseek_chat_chatanywhere.json) |
+| `openai-compat` (ChatAnywhere) | `gpt-4o-mini` | 13/15 (86.7%) | **14/15 (93.3%)** | +1 (+6.7 pp) | +1 syntax, 0 SMT | 1.27 | 3631 ms | [MD](./results_gpt_4o_mini_chatanywhere.md) / [JSON](./results_gpt_4o_mini_chatanywhere.json) |
+| `openai-compat` (ChatAnywhere) | `gpt-4.1-mini` | 12/15 (80.0%) | 13/15 (86.7%) | +1 (+6.7 pp) | +1 syntax, 0 SMT | 1.33 | 3958 ms | [MD](./results_gpt_4_1_mini_chatanywhere.md) / [JSON](./results_gpt_4_1_mini_chatanywhere.json) |
 
 ### Key DX Impact & Self-Healing Observations
+- **Honest healing decomposition on `d42e3a1`**: Both recorded `healing_lift` recoveries on `d42e3a1` were **syntax repairs**, *not* SMT counterexamples:
+  - `gpt-4o-mini` recovered `07_account_deposit` on step 3 after two **syntax parse errors** (Rust-style `match` guards `amount if ... =>` / `_ if ... =>`).
+  - `gpt-4.1-mini` recovered `08_account_transfer_fee` on step 2 after a **syntax parse error** (field shorthand `fee` → `fee: fee`).
+- **Legacy JSON note**: Reports generated before the `failure_kind` / `healing_kind` split stored parse-error text inside `"counter_example"`. New runs of `axiom pool solve --json` and `run_benchmark.py` keep `"counter_example": null` for syntax/type/effect rejections and emit explicit `failure_kind` (`parse_error`, `type_error`, `smt_counterexample`, etc.) and `healing_kind` (`syntax_or_type`, `smt_counterexample`, `mixed`).
 - **Before vs. After `d42e3a1`** (added `Type { ...base, field: val }`, actionable `match` record-pattern/tuple diagnostics, and updated prompt guidance):
   - `gemini-3.5-flash-lite` improved from `13/15 (86.7%)` → **`15/15 (100.0%)` `pass@1`** (`avg_steps` `1.13` → `1.00`).
   - `gpt-4o-mini` flipped both `10_ghost_spec_balance` (previously exhausted trying record destructuring) and `11_enum_state_transition` (previously hit tuple-match syntax error on step 1) to **`pass@1`** (`12/15` → `13/15` `pass@1`, `14/15` `healed_pass@3`).
-- **`gpt-4o-mini` remaining friction**: Tried Rust-style `match` guards (`v if ... => ...`); self-healed `07_account_deposit` on step 3, exhausted 3 steps on `15_piecewise_tax_bracket`.
-- **`gpt-4.1-mini` remaining friction**: Self-healed `08_account_transfer_fee` on step 2 (from field shorthand `fee` to `fee: fee`), exhausted 3 steps on `03_safe_divide` (single `=` instead of `==`) and `06_decimal_discount` (non-existent `::Decimal` / `` `as` Decimal `` cast syntax).
-- **Prior baseline run (commit `d7714e5`)**: `gemini-3.5-flash-lite` scored `13/15` `pass@1` / `15/15` `healed_pass@3`; `gpt-4o-mini` scored `12/15` `pass@1` / `14/15` `healed_pass@3` (including Z3 counterexample-guided healing on `14_overflow_safe_midpoint` where `safe_midpoint::ensures_2` caught an off-by-one `+ 1` at `lo=0, hi=1`).
+- **`gpt-4o-mini` remaining friction**: Tried Rust-style `match` guards (`v if ... => ...`); self-healed `07_account_deposit` on step 3 (syntax repair), exhausted 3 steps on `15_piecewise_tax_bracket`.
+- **`gpt-4.1-mini` remaining friction**: Self-healed `08_account_transfer_fee` on step 2 (syntax repair: field shorthand `fee` → `fee: fee`), exhausted 3 steps on `03_safe_divide` (single `=` instead of `==`) and `06_decimal_discount` (non-existent `::Decimal` / `` `as` Decimal `` cast syntax).
+- **Genuine SMT counterexample self-healing evidence**:
+  - Historical live LLM run (`d7714e5`): `gpt-4o-mini` healed `14_overflow_safe_midpoint` after Z3 refuted an off-by-one `+ 1` on `safe_midpoint::ensures_2` with concrete counterexample `lo=0, hi=1`.
+  - Deterministic CLI reproduction: run `axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --strict --json` (step 0 parses & typechecks cleanly as `x`, Z3 emits `"failure_kind": "smt_counterexample"` with a concrete negative `x` counterexample, step 1 repairs to the guarded branch and returns `"healing_kind": "smt_counterexample"`).
+  - Automated regression test: `crates/axiom-agent-pool/tests/auto_heal_test.rs::auto_heal_distinguishes_syntax_repair_from_smt_counterexample_repair`.
 
 ## Files
 
@@ -160,6 +167,9 @@ python examples/benchmark_llm/run_benchmark.py `
 ### Metrics Reported
 
 - `pass@1` — Fraction of tasks proved on step 0 (`history[0].status == "ACCEPTED"` and `history[0].proved == true`).
-- `healed_pass@k` — Fraction of tasks proved within `--max-steps k` via SMT counterexample-guided self-healing.
-- `healing_lift` — Improvement from self-healing (`healed_pass@k - pass@1`, both count and percentage points).
+- `healed_pass@k` — Fraction of tasks proved within `--max-steps k` across all repair classes.
+- `healing_lift` — Improvement from self-healing (`healed_pass@k - pass@1`, both count and percentage points), explicitly broken down into:
+  - `smt_counterexample_healed_count` — Recoveries where at least one prior attempt parsed & typechecked cleanly and was refuted by Z3 with a concrete counterexample (and no syntax/type errors).
+  - `syntax_or_type_healed_count` — Recoveries where prior attempts failed only due to parse, type, effect, or unresolved-hole errors.
+  - `mixed_healed_count` — Recoveries involving both syntax/type failures and at least one SMT counterexample.
 - Per-tier breakdown (`tier_1`, `tier_2`, `tier_3`), average healing steps, latency in ms, and categorized failure breakdown.

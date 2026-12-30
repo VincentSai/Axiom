@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auto_heal::{
-    build_hole_prompt_with_obligations, clean_expression_output, format_rejection_feedback,
+    build_hole_prompt_with_obligations, classify_healing_kind, classify_pool_error_kind,
+    classify_smt_failure_kind, clean_expression_output, format_rejection_feedback,
     solve_and_heal_codex, solve_and_heal_mock, AutoHealOutcome, HealStepRecord,
 };
 use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
@@ -260,7 +261,7 @@ fn solve_and_heal_llm(
     let resolved = resolve_provider_config(provider, config)?;
 
     let mut history = Vec::new();
-    let mut last_counter_example: Option<String> = None;
+    let mut last_feedback: Option<String> = None;
     let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
     let mut last_cand: Option<String> = None;
     let mut final_solution = None;
@@ -272,7 +273,7 @@ fn solve_and_heal_llm(
         let user_prompt = build_hole_prompt_with_obligations(
             task,
             last_cand.as_deref(),
-            last_counter_example.as_deref(),
+            last_feedback.as_deref(),
             &last_failed_obligations,
         );
 
@@ -291,6 +292,11 @@ fn solve_and_heal_llm(
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
+                let failure_kind = if is_verified {
+                    None
+                } else {
+                    Some(classify_smt_failure_kind(&outcome.smt_result))
+                };
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
@@ -298,6 +304,7 @@ fn solve_and_heal_llm(
                     counter_example: dto.counter_example.clone(),
                     reason: dto.reason.clone(),
                     proved: dto.proved,
+                    failure_kind,
                     failed_obligations: dto.failed_obligations.clone(),
                 };
                 history.push(record);
@@ -308,7 +315,7 @@ fn solve_and_heal_llm(
                     break;
                 }
 
-                last_counter_example = dto.counter_example;
+                last_feedback = dto.counter_example.or(dto.reason);
                 last_failed_obligations = dto.failed_obligations;
             }
             Err(
@@ -317,17 +324,18 @@ fn solve_and_heal_llm(
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (ce, reason) = format_rejection_feedback(&err, &candidate);
+                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(ce),
+                    counter_example: None,
                     reason: Some(reason),
                     proved: false,
+                    failure_kind: Some(classify_pool_error_kind(&err)),
                     failed_obligations: Vec::new(),
                 };
-                last_counter_example = record.counter_example.clone();
+                last_feedback = Some(feedback);
                 last_failed_obligations.clear();
                 history.push(record);
             }
@@ -337,11 +345,13 @@ fn solve_and_heal_llm(
         }
     }
 
+    let healing_kind = classify_healing_kind(&history, success);
     Ok(AutoHealOutcome {
         hole_id: hole_id.to_string(),
         success,
         final_solution,
         total_steps,
+        healing_kind,
         history,
     })
 }

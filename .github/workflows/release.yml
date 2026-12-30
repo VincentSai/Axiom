@@ -112,13 +112,15 @@ jobs:
           target/debug/axiom export-ffi examples/escrow_ledger.ax --lang c --self-contained -o /tmp/axiom_ffi_smoke.h
           cc -fsyntax-only -x c /tmp/axiom_ffi_smoke.h
 
-      - name: Create GitHub Release and upload proof certificate
-        uses: softprops/action-gh-release@v2
+      - name: Upload proof certificate artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: release-cert
+          path: |
             release_gate.cert.json
             release_gate.cert.json.sha256
-          generate_release_notes: true
+          if-no-files-found: error
+          retention-days: 1
 
   build-and-release:
     name: Build on ${{ matrix.target }}
@@ -194,12 +196,15 @@ jobs:
             shasum -a 256 "${{ matrix.asset_name }}" > "${{ matrix.asset_name }}.sha256"
           fi
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload platform archive artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: release-bin-${{ matrix.target }}
+          path: |
             ${{ matrix.asset_name }}
             ${{ matrix.asset_name }}.sha256
+          if-no-files-found: error
+          retention-days: 1
 
   package-skills:
     name: Package Standalone Agent Skills
@@ -214,9 +219,119 @@ jobs:
           zip -r "axiom-skills-${{ github.ref_name }}.zip" skills/
           sha256sum "axiom-skills-${{ github.ref_name }}.zip" > "axiom-skills-${{ github.ref_name }}.zip.sha256"
 
-      - name: Upload Standalone Skills to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload standalone skills artifact
+        uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: release-skills
+          path: |
             axiom-skills-${{ github.ref_name }}.zip
             axiom-skills-${{ github.ref_name }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Publish Atomic GitHub Release
+    needs: [verify-before-release, build-and-release, package-skills]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify all 12 release assets and SHA-256 checksums
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import pathlib
+          import sys
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          assets_dir = pathlib.Path("release-assets")
+          expected_payloads = [
+              "release_gate.cert.json",
+              f"axiom-skills-{tag}.zip",
+              f"axiom-{tag}-x86_64-pc-windows-msvc.zip",
+              f"axiom-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+              f"axiom-{tag}-aarch64-apple-darwin.tar.gz",
+              f"axiom-{tag}-x86_64-apple-darwin.tar.gz",
+          ]
+          expected_files = set()
+          for name in expected_payloads:
+              expected_files.add(name)
+              expected_files.add(f"{name}.sha256")
+
+          actual_files = {p.name for p in assets_dir.iterdir() if p.is_file()}
+          missing = sorted(expected_files - actual_files)
+          extra = sorted(actual_files - expected_files)
+          if missing or extra or len(actual_files) != 12:
+              print(
+                  f"Release asset completeness check FAILED: expected 12 files, "
+                  f"got {len(actual_files)}, missing={missing}, extra={extra}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          for name in expected_payloads:
+              payload_path = assets_dir / name
+              sha_path = assets_dir / f"{name}.sha256"
+              if payload_path.stat().st_size == 0 or sha_path.stat().st_size == 0:
+                  print(f"Release asset is empty: {name} or {name}.sha256", file=sys.stderr)
+                  sys.exit(1)
+              sha_text = sha_path.read_text(encoding="ascii").strip()
+              expected_hex = sha_text.split()[0].lstrip("*").lower()
+              digest = hashlib.sha256(payload_path.read_bytes()).hexdigest().lower()
+              if digest != expected_hex:
+                  print(
+                      f"SHA-256 mismatch for {name}: expected {expected_hex}, got {digest}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"[OK] {name} ({payload_path.stat().st_size} bytes) sha256={digest}")
+
+          print(f"All {len(actual_files)} release assets present and SHA-256 verified.")
+          PY
+
+      - name: Create GitHub Release with all 12 assets atomically
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+
+  verify-published-action:
+    name: Verify Published Action Install (${{ matrix.os }})
+    needs: publish-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run official Axiom GitHub Action against published release
+        id: action-smoke
+        uses: ./
+        with:
+          paths: examples/escrow_ledger.ax examples/multi_file_ledger/ledger.ax
+          version: ${{ github.ref_name }}
+          repository: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          install-z3: 'true'
+          strict: 'true'
+          check-contract-strength: 'true'
+          fail-on-weak: 'true'
+          emit-cert: action_smoke.cert.json
+          audit-cert: 'true'
+
+      - name: Confirm action outputs and certificate
+        shell: bash
+        run: |
+          test "${{ steps.action-smoke.outputs.status }}" = "passed"
+          test -n "${{ steps.action-smoke.outputs.axiom-bin }}"
+          test -s action_smoke.cert.json
+          echo "Verified published Action install for ${{ github.ref_name }} on ${{ matrix.os }}."

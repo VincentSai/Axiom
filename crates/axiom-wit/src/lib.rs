@@ -124,6 +124,7 @@ pub fn generate_wit_guest_rust_glue(
         .unwrap_or(("axiom", world_name.as_str()));
     let ns_snake = wit_rust_snake_identifier(namespace);
     let pkg_snake = wit_rust_snake_identifier(&world_name);
+    let types_prefix = format!("{ns_snake}::{pkg_snake}::types");
     let type_names: Vec<&str> = module.types.iter().map(type_definition_name).collect();
 
     let mut output = format!(
@@ -136,22 +137,10 @@ pub fn generate_wit_guest_rust_glue(
          }});\n\n"
     );
 
-    if !module.types.is_empty() {
-        let imported_types = module
-            .types
-            .iter()
-            .map(|definition| wit_rust_pascal_identifier(type_definition_name(definition)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        output.push_str(&format!(
-            "use exports::{ns_snake}::{pkg_snake}::types::{{{imported_types}}};\n\n"
-        ));
-    }
-
     output.push_str("struct AxiomGuest;\n\n");
 
     for definition in &module.types {
-        render_guest_type_conversions(&mut output, definition, &type_names)?;
+        render_guest_type_conversions(&mut output, definition, &type_names, &types_prefix)?;
         output.push('\n');
     }
 
@@ -165,12 +154,12 @@ pub fn generate_wit_guest_rust_glue(
                 Ok(format!(
                     "{}: {}",
                     wit_rust_snake_identifier(&p.name),
-                    render_wit_bindgen_rust_type(&p.ty)?
+                    render_wit_bindgen_rust_type(&p.ty, &types_prefix)?
                 ))
             })
             .collect::<Result<Vec<_>, WitError>>()?
             .join(", ");
-        let ret = render_wit_bindgen_rust_type(&function.return_type)?;
+        let ret = render_wit_bindgen_rust_type(&function.return_type, &types_prefix)?;
         if !function.effects.is_empty() {
             if ret == "()" {
                 output.push_str(&format!("    fn {rust_fn_name}({params}) {{\n"));
@@ -524,18 +513,18 @@ fn wit_rust_pascal_identifier(name: &str) -> String {
         .collect()
 }
 
-fn render_wit_bindgen_rust_type(ty: &Type) -> Result<String, WitError> {
+fn render_wit_bindgen_rust_type(ty: &Type, types_prefix: &str) -> Result<String, WitError> {
     match ty {
         Type::Int | Type::Decimal => Ok("i64".into()),
         Type::Float => Ok("f64".into()),
         Type::String => Ok("String".into()),
         Type::Bool => Ok("bool".into()),
         Type::Unit => Ok("()".into()),
-        Type::Custom(name) => render_wit_bindgen_custom_type(name),
+        Type::Custom(name) => render_wit_bindgen_custom_type(name, types_prefix),
     }
 }
 
-fn render_wit_bindgen_custom_type(name: &str) -> Result<String, WitError> {
+fn render_wit_bindgen_custom_type(name: &str, types_prefix: &str) -> Result<String, WitError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(WitError::UnsupportedType(name.into()));
@@ -547,7 +536,7 @@ fn render_wit_bindgen_custom_type(name: &str) -> Result<String, WitError> {
             "String" => "String".into(),
             "Bool" => "bool".into(),
             "Unit" | "()" => "()".into(),
-            custom => wit_rust_pascal_identifier(custom),
+            custom => format!("{types_prefix}::{}", wit_rust_pascal_identifier(custom)),
         });
     };
     if !name.ends_with('>') {
@@ -557,7 +546,7 @@ fn render_wit_bindgen_custom_type(name: &str) -> Result<String, WitError> {
     let arguments = split_type_arguments(&name[open + 1..name.len() - 1])?;
     let rendered = arguments
         .iter()
-        .map(|arg| render_wit_bindgen_custom_type(arg))
+        .map(|arg| render_wit_bindgen_custom_type(arg, types_prefix))
         .collect::<Result<Vec<_>, _>>()?;
     match (constructor, rendered.as_slice()) {
         ("List", [elem]) => Ok(format!("Vec<{elem}>")),
@@ -673,9 +662,10 @@ fn render_guest_type_conversions(
     output: &mut String,
     definition: &TypeDef,
     custom_types: &[&str],
+    types_prefix: &str,
 ) -> Result<(), WitError> {
     let name = type_definition_name(definition);
-    let wit_type = wit_rust_pascal_identifier(name);
+    let wit_type = format!("{types_prefix}::{}", wit_rust_pascal_identifier(name));
     let snake = wit_rust_snake_identifier(name);
     match definition {
         TypeDef::Record { fields, .. } => {

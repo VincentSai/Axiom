@@ -163,7 +163,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | [`examples/option_result_demo.ax`](examples/option_result_demo.ax) | 安全除法与钱包操作 | 原生单态化 `Option<T>` / `Result<T, E>`、`Unit ()` 载荷、`Option<Wallet>` 不变式、`is Some`/`is Ok` |
 | [`examples/list_quantifier_demo.ax`](examples/list_quantifier_demo.ax) | 有界列表与量词 | Z3 `Seq` `List<T>`、`len`/`push`/`concat`、`forall`/`exists`、`IndexOutOfBounds`、`List<Account>` 不变式 |
 | [`examples/namespaced_demo/main.ax`](examples/namespaced_demo/main.ax) | 别名多文件模块 | `import "v1.ax" as V1;`、`import "v2.ax" as V2;`、两阶段词法降级、限定类型/枚举/效应 |
-| [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md) | 15 题真实 LLM 基准 | 5 模型实测 `pass@1` 与 Z3 自愈榜单（`gemini-3.5-flash-lite` 15/15、`gpt-5.4-mini` 15/15、`deepseek-chat` 15/15、`gpt-4o-mini` 14/15、`gpt-4.1-mini` 13/15） |
+| [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md) | 15 题真实 LLM 基准 | 5 模型实测 `pass@1` 与修复分类（`gemini-3.5-flash-lite` 15/15、`gpt-5.4-mini` 15/15、`deepseek-chat` 15/15、`gpt-4o-mini` 14/15 [+1 语法修复]、`gpt-4.1-mini` 13/15 [+1 语法修复]） |
 | [`examples/benchmark_ab_v13/REPORT.md`](examples/benchmark_ab_v13/REPORT.md) | 公平 A/B 评测（`Rust + tests` vs. `Axiom + SMT`） | 等预算 8 题 `v1.3` 套件与独立隐藏验收测试（`gemini-3.5-flash-lite` 8/8 vs. 8/8；`gpt-4o-mini` 3/8 含 4 FP vs. 7/8 零 FP） |
 | [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | 金融托管账本 | `Decimal`、Record `invariant`、`Enum`、`ghost fn`、`if / else` |
 | [`examples/multi_file_ledger/ledger.ax`](examples/multi_file_ledger/ledger.ax) | 多文件账本 | `import "types.ax";`、嵌套 Record 不变式、`Enum(Decimal)`、`Record == Record`、条件翻转变异 |
@@ -173,6 +173,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | 自举门禁策略 | 11 变体 `GateStatus`，Z3 证明 + 变异检验 |
 | [`examples/transfer.ax`](examples/transfer.ax) | 账户转账服务 | Z3 证明核心 `compute_transfer` + 效应外壳 `execute_transfer`（`Database`、`Clock`、`AuditLog`，零 `Expr::Raw`） |
 | [`examples/game_loop.ax`](examples/game_loop.ax) | 单帧游戏主循环 | 不可变状态更新 + `Render` / `Input` 效应 |
+| [`examples/wasm_ts_demo/`](examples/wasm_ts_demo/README.md) | 纯函数 Wasm Component → TypeScript | 可运行 `escrow_ledger.ax`（`axiom export-wit --guest-rust` + `wasm32-wasip2` + `jco` + `node --test`） |
 | [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15 函数游戏内核 + 零 GC 双缓冲 C# 桥接（[说明](examples/game_survivor/README.md)） |
 | [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | 历史压力测试夹具 | v11/v12 前采样阶段的 171 样板 + 29 独立公式夹具（[准确性说明](examples/benchmark_200/Benchmark_ax.md)） |
 

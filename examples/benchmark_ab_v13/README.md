@@ -13,6 +13,9 @@
 - `validate_pack.py` — stdlib-only validator checking fail-closed templates, strict + contract-strength Axiom verification, Rust transpilation, and hidden acceptance pass rates.
 - `run_ab.py` — stdlib-only fair budget-matched A/B evaluation runner comparing Rust + local tests vs. Axiom + SMT under identical model, temperature, spec, retry steps, and hard cumulative total-token budgets.
 - `test_run_ab.py` — unit and integration test suite for `run_ab.py` (provider token parsing, secret redaction, budget cutoff, false-positive detection, multi-file grading, and SMT obligation feedback).
+- `compare_v2_v3_offline.py` — zero-API-cost offline comparator measuring exact full-file (`run_ab.py`) vs. reconstructed `HoleTask` v2 vs. actual `HoleTask` v3 prompt sizes, helper pruning, and `axiom pool submit --json` `repair_hint` output (report: [`OFFLINE_V2_V3_PROMPT_COMPARISON.md`](OFFLINE_V2_V3_PROMPT_COMPARISON.md)).
+
+> **Methodological Note:** `run_ab.py` currently feeds full `.ax` files and calls `axiom verify --strict --json` directly, so re-running it on `v1.3.2` does not measure `HoleTask` v3 context pruning or `pool submit` `repair_hint`s. Run `python examples/benchmark_ab_v13/compare_v2_v3_offline.py --pack all --write-report` first with zero API spend.
 
 ## Validation
 

@@ -11,7 +11,33 @@ use serde::{Deserialize, Serialize};
 pub use crate::llm::{solve_and_heal_with_config, LlmProvider, SolveConfig};
 use crate::{diagnose_pool_error_hint, AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 use axiom_hole_extractor::HoleTask;
-use axiom_smt::{ObligationOutcome, ObligationReport};
+use axiom_smt::{ObligationOutcome, ObligationReport, SmtResult};
+
+/// Granular classification of why an individual auto-heal attempt did not verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealFailureKind {
+    ParseError,
+    TypeError,
+    EffectViolation,
+    UnresolvedHole,
+    SmtCounterexample,
+    VacuousContract,
+    SolverUnknown,
+    SolverSkipped,
+    InsufficientEvidence,
+    Other,
+}
+
+/// Summary classification of how a multi-step auto-heal loop recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealingKind {
+    SmtCounterexample,
+    SyntaxOrType,
+    Mixed,
+    Other,
+}
 
 /// Record of a single attempt and verification outcome during an auto-heal loop.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,6 +48,8 @@ pub struct HealStepRecord {
     pub counter_example: Option<String>,
     pub reason: Option<String>,
     pub proved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<HealFailureKind>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_obligations: Vec<ObligationReport>,
 }
@@ -33,7 +61,59 @@ pub struct AutoHealOutcome {
     pub success: bool,
     pub final_solution: Option<String>,
     pub total_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healing_kind: Option<HealingKind>,
     pub history: Vec<HealStepRecord>,
+}
+
+pub(crate) fn classify_pool_error_kind(err: &PoolError) -> HealFailureKind {
+    match err {
+        PoolError::Parse(_) => HealFailureKind::ParseError,
+        PoolError::TypeError(_) => HealFailureKind::TypeError,
+        PoolError::EffectViolation(_) => HealFailureKind::EffectViolation,
+        PoolError::CandidateContainsHole(_) => HealFailureKind::UnresolvedHole,
+        _ => HealFailureKind::Other,
+    }
+}
+
+pub(crate) fn classify_smt_failure_kind(res: &SmtResult) -> HealFailureKind {
+    match res {
+        SmtResult::CounterExample(_) => HealFailureKind::SmtCounterexample,
+        SmtResult::VacuousContract { .. } => HealFailureKind::VacuousContract,
+        SmtResult::Unknown(_) => HealFailureKind::SolverUnknown,
+        SmtResult::Skipped(_) => HealFailureKind::SolverSkipped,
+        SmtResult::Sampled { .. } => HealFailureKind::InsufficientEvidence,
+        SmtResult::Proved { .. } => HealFailureKind::Other,
+    }
+}
+
+/// Classify how a multi-step auto-heal loop succeeded based on prior step failure kinds.
+/// Returns `None` when the loop failed or succeeded on the first attempt (`pass@1`).
+pub fn classify_healing_kind(history: &[HealStepRecord], success: bool) -> Option<HealingKind> {
+    if !success || history.len() <= 1 {
+        return None;
+    }
+    let prior = &history[..history.len() - 1];
+    let has_smt = prior
+        .iter()
+        .any(|s| s.failure_kind == Some(HealFailureKind::SmtCounterexample));
+    let has_syntax_or_type = prior.iter().any(|s| {
+        matches!(
+            s.failure_kind,
+            Some(
+                HealFailureKind::ParseError
+                    | HealFailureKind::TypeError
+                    | HealFailureKind::EffectViolation
+                    | HealFailureKind::UnresolvedHole
+            )
+        )
+    });
+    match (has_smt, has_syntax_or_type) {
+        (true, true) => Some(HealingKind::Mixed),
+        (true, false) => Some(HealingKind::SmtCounterexample),
+        (false, true) => Some(HealingKind::SyntaxOrType),
+        (false, false) => Some(HealingKind::Other),
+    }
 }
 
 pub(crate) fn format_rejection_feedback(err: &PoolError, candidate: &str) -> (String, String) {
@@ -81,20 +161,25 @@ where
     }
 
     let mut history = Vec::new();
-    let mut last_counter_example: Option<String> = None;
+    let mut last_feedback: Option<String> = None;
     let mut final_solution = None;
     let mut success = false;
     let mut total_steps = 0;
 
     for step in 0..max_steps {
         total_steps += 1;
-        let candidate = strategy(step, last_counter_example.as_deref());
+        let candidate = strategy(step, last_feedback.as_deref());
 
         match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
             Ok(outcome) => {
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
+                let failure_kind = if is_verified {
+                    None
+                } else {
+                    Some(classify_smt_failure_kind(&outcome.smt_result))
+                };
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
@@ -102,6 +187,7 @@ where
                     counter_example: dto.counter_example.clone(),
                     reason: dto.reason.clone(),
                     proved: dto.proved,
+                    failure_kind,
                     failed_obligations: dto.failed_obligations,
                 };
                 history.push(record);
@@ -112,7 +198,7 @@ where
                     break;
                 }
 
-                last_counter_example = dto.counter_example;
+                last_feedback = dto.counter_example.or(dto.reason);
             }
             Err(
                 err @ (PoolError::Parse(_)
@@ -120,17 +206,18 @@ where
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (ce, reason) = format_rejection_feedback(&err, &candidate);
+                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(ce),
+                    counter_example: None,
                     reason: Some(reason),
                     proved: false,
+                    failure_kind: Some(classify_pool_error_kind(&err)),
                     failed_obligations: Vec::new(),
                 };
-                last_counter_example = record.counter_example.clone();
+                last_feedback = Some(feedback);
                 history.push(record);
             }
             Err(other_err) => {
@@ -139,11 +226,13 @@ where
         }
     }
 
+    let healing_kind = classify_healing_kind(&history, success);
     Ok(AutoHealOutcome {
         hole_id: hole_id.to_string(),
         success,
         final_solution,
         total_steps,
+        healing_kind,
         history,
     })
 }
@@ -523,6 +612,11 @@ pub(crate) fn solve_and_heal_codex(
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
+                let failure_kind = if is_verified {
+                    None
+                } else {
+                    Some(classify_smt_failure_kind(&outcome.smt_result))
+                };
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
@@ -530,6 +624,7 @@ pub(crate) fn solve_and_heal_codex(
                     counter_example: dto.counter_example.clone(),
                     reason: dto.reason.clone(),
                     proved: dto.proved,
+                    failure_kind,
                     failed_obligations: dto.failed_obligations.clone(),
                 };
                 history.push(record);
@@ -540,7 +635,7 @@ pub(crate) fn solve_and_heal_codex(
                     break;
                 }
 
-                last_counter_example = dto.counter_example;
+                last_counter_example = dto.counter_example.or(dto.reason);
                 last_failed_obligations = dto.failed_obligations;
             }
             Err(
@@ -549,17 +644,18 @@ pub(crate) fn solve_and_heal_codex(
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (ce, reason) = format_rejection_feedback(&err, &candidate);
+                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
                 let record = HealStepRecord {
                     step,
                     candidate_solution: candidate.clone(),
                     status: SubmitStatus::Rejected,
-                    counter_example: Some(ce),
+                    counter_example: None,
                     reason: Some(reason),
                     proved: false,
+                    failure_kind: Some(classify_pool_error_kind(&err)),
                     failed_obligations: Vec::new(),
                 };
-                last_counter_example = record.counter_example.clone();
+                last_counter_example = Some(feedback);
                 last_failed_obligations.clear();
                 history.push(record);
             }
@@ -569,11 +665,13 @@ pub(crate) fn solve_and_heal_codex(
         }
     }
 
+    let healing_kind = classify_healing_kind(&history, success);
     Ok(AutoHealOutcome {
         hole_id: hole_id.to_string(),
         success,
         final_solution,
         total_steps,
+        healing_kind,
         history,
     })
 }

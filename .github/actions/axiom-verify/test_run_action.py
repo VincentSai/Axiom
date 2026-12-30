@@ -348,5 +348,49 @@ class TestRunActionLiveE2E(unittest.TestCase):
             self.assertIn("Axiom Verification: FAILED", summary)
 
 
+    def test_release_workflow_is_atomic_12_assets_with_action_smoke_job(self) -> None:
+        workflow_path = (
+            pathlib.Path(__file__).resolve().parents[2] / "workflows" / "release.yml"
+        )
+        text = workflow_path.read_text(encoding="utf-8")
+
+        # Exactly one GitHub Release publish step (atomic, only in publish-release).
+        self.assertEqual(
+            text.count("softprops/action-gh-release@v2"),
+            1,
+            "release.yml must publish atomically from a single softprops/action-gh-release@v2 step",
+        )
+        self.assertEqual(text.count("actions/upload-artifact@v4"), 3)
+        self.assertIn("actions/download-artifact@v4", text)
+
+        publish_idx = text.index("  publish-release:")
+        verify_action_idx = text.index("  verify-published-action:")
+        publish_block = text[publish_idx:verify_action_idx]
+        verify_action_block = text[verify_action_idx:]
+
+        self.assertIn(
+            "needs: [verify-before-release, build-and-release, package-skills]",
+            publish_block,
+        )
+        self.assertIn("softprops/action-gh-release@v2", publish_block)
+        for expected_snippet in [
+            "release_gate.cert.json",
+            "axiom-skills-{tag}.zip",
+            "axiom-{tag}-x86_64-pc-windows-msvc.zip",
+            "axiom-{tag}-x86_64-unknown-linux-gnu.tar.gz",
+            "axiom-{tag}-aarch64-apple-darwin.tar.gz",
+            "axiom-{tag}-x86_64-apple-darwin.tar.gz",
+            "len(actual_files) != 12",
+        ]:
+            self.assertIn(expected_snippet, publish_block)
+
+        self.assertIn("needs: publish-release", verify_action_block)
+        self.assertIn("ubuntu-latest", verify_action_block)
+        self.assertIn("windows-latest", verify_action_block)
+        self.assertIn("uses: ./", verify_action_block)
+        self.assertIn("version: ${{ github.ref_name }}", verify_action_block)
+        self.assertNotIn("axiom-bin:", verify_action_block)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

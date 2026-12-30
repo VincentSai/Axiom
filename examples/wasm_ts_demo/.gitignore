@@ -1,0 +1,8 @@
+node_modules/
+dist/
+generated/
+wasm-guest/target/
+wasm-guest/Cargo.lock
+wasm-guest/src/axiom_core.rs
+wasm-guest/src/wit_guest.rs
+wasm-guest/wit/

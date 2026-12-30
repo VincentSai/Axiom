@@ -164,7 +164,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | [`examples/option_result_demo.ax`](examples/option_result_demo.ax) | Safe division & wallet ops | Native monomorphized `Option<T>` / `Result<T, E>`, `Unit ()` payloads, `Option<Wallet>` invariants, `is Some`/`is Ok` |
 | [`examples/list_quantifier_demo.ax`](examples/list_quantifier_demo.ax) | Bounded lists & quantifiers | Z3 `Seq` `List<T>`, `len`/`push`/`concat`, `forall`/`exists`, `IndexOutOfBounds`, `List<Account>` invariants |
 | [`examples/namespaced_demo/main.ax`](examples/namespaced_demo/main.ax) | Aliased multi-file modules | `import "v1.ax" as V1;`, `import "v2.ax" as V2;`, 2-pass lexical lowering, qualified types/enums/effects |
-| [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md) | 15-task real LLM benchmark | Live 5-model `pass@1` & Z3 self-healing leaderboard (`gemini-3.5-flash-lite` 15/15, `gpt-5.4-mini` 15/15, `deepseek-chat` 15/15, `gpt-4o-mini` 14/15, `gpt-4.1-mini` 13/15) |
+| [`examples/benchmark_llm/README.md`](examples/benchmark_llm/README.md) | 15-task real LLM benchmark | Live 5-model `pass@1` & healing breakdown (`gemini-3.5-flash-lite` 15/15, `gpt-5.4-mini` 15/15, `deepseek-chat` 15/15, `gpt-4o-mini` 14/15 [+1 syntax], `gpt-4.1-mini` 13/15 [+1 syntax]) |
 | [`examples/benchmark_ab_v13/REPORT.md`](examples/benchmark_ab_v13/REPORT.md) | Fair A/B eval (`Rust + tests` vs. `Axiom + SMT`) | Budget-matched 8-task `v1.3` suite with independent hidden acceptance tests (`gemini-3.5-flash-lite` 8/8 vs. 8/8; `gpt-4o-mini` 3/8 with 4 FP vs. 7/8 with 0 FP) |
 | [`examples/escrow_ledger.ax`](examples/escrow_ledger.ax) | Financial escrow | `Decimal`, Record `invariant`, `Enum`, `ghost fn`, `if / else` |
 | [`examples/multi_file_ledger/ledger.ax`](examples/multi_file_ledger/ledger.ax) | Multi-file ledger | `import "types.ax";`, nested Record invariants, `Enum(Decimal)`, `Record == Record`, condition flips |
@@ -174,6 +174,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 | [`crates/axiom-diagnostics/ax/gate_policy.ax`](crates/axiom-diagnostics/ax/gate_policy.ax) | Self-hosted gate policy | 11-variant `GateStatus`, proved + mutation-tested compiler gate |
 | [`examples/transfer.ax`](examples/transfer.ax) | Account transfer service | Z3-proved `compute_transfer` core + effectful `execute_transfer` shell (`Database`, `Clock`, `AuditLog`, zero `Expr::Raw`) |
 | [`examples/game_loop.ax`](examples/game_loop.ax) | Frame-stepping game loop | Immutable state updates + `Render` / `Input` effects |
+| [`examples/wasm_ts_demo/`](examples/wasm_ts_demo/README.md) | Pure Wasm Component → TypeScript | Runnable `escrow_ledger.ax` via `axiom export-wit --guest-rust` + `wasm32-wasip2` + `jco` (`node --test`) |
 | [`examples/game_survivor/ax/survivor_core.ax`](examples/game_survivor/ax/survivor_core.ax) | Axiom Survivors (Unity) | 15-function game core + zero-GC double-buffer C# bridge ([README](examples/game_survivor/README.md)) |
 | [`examples/benchmark_200/ax/engine_200.ax`](examples/benchmark_200/ax/engine_200.ax) | Historical stress fixture | 171 boilerplate + 29 distinct RPG formulas from pre-v11/v12 sampling ([accuracy notice](examples/benchmark_200/Benchmark_ax.md)) |
 

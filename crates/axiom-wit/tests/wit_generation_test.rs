@@ -203,10 +203,15 @@ fn test_generates_wit_guest_rust_glue() {
 
     assert!(glue.contains("wit_bindgen::generate!({"));
     assert!(glue.contains("world: \"billing\","));
-    assert!(glue.contains("use exports::acme::billing::types::{Invoice, Status};"));
+    assert!(
+        !glue.contains("use exports::acme::billing::types::"),
+        "must not emit colliding root-level type imports:\n{glue}"
+    );
     assert!(glue.contains("struct AxiomGuest;"));
     assert!(glue.contains("impl Guest for AxiomGuest {"));
-    assert!(glue.contains("fn settle_invoice(inv: Invoice) -> Status {"));
+    assert!(glue.contains(
+        "fn settle_invoice(inv: acme::billing::types::Invoice) -> acme::billing::types::Status {"
+    ));
     assert!(glue.contains("status_from_core(axiom_core::settle_invoice(invoice_to_core(inv)))"));
     assert!(glue.contains("fn stamp_now() -> i64 {"));
     assert!(
@@ -266,18 +271,26 @@ fn guest_rust_glue_compiles_with_rustc_and_transpiler() {
     let glue = generate_wit_guest_rust_glue(&module, "acme:http-service")
         .expect("guest glue should generate");
 
+    assert!(!glue.contains("use exports::acme::http_service::types::"));
     assert!(glue.contains(
-        "use exports::acme::http_service::types::{HttpServer, ServerConfig, HealthState, ProbeOutcome};"
+        "fn http_server_to_core(value: acme::http_service::types::HttpServer) -> axiom_core::HTTPServer"
     ));
-    assert!(glue.contains("fn http_server_to_core(value: HttpServer) -> axiom_core::HTTPServer"));
-    assert!(glue.contains("fn http_server_from_core(value: axiom_core::HTTPServer) -> HttpServer"));
-    assert!(glue.contains("HealthState::Ok => axiom_core::HealthState::OK,"));
-    assert!(glue.contains("HealthState::HttpTimeout => axiom_core::HealthState::HTTPTimeout,"));
-    assert!(glue.contains("fn log_status(server: HttpServer, code: i64) -> bool {"));
+    assert!(glue.contains(
+        "fn http_server_from_core(value: axiom_core::HTTPServer) -> acme::http_service::types::HttpServer"
+    ));
+    assert!(
+        glue.contains("acme::http_service::types::HealthState::Ok => axiom_core::HealthState::OK,")
+    );
+    assert!(glue.contains(
+        "acme::http_service::types::HealthState::HttpTimeout => axiom_core::HealthState::HTTPTimeout,"
+    ));
+    assert!(glue.contains(
+        "fn log_status(server: acme::http_service::types::HttpServer, code: i64) -> bool {"
+    ));
     assert!(
         glue.contains("todo!(\"wire effectful host handler for `log_status` (effects: Logger)\")")
     );
-    assert!(glue.contains("fn notify(state: HealthState) {"));
+    assert!(glue.contains("fn notify(state: acme::http_service::types::HealthState) {"));
     assert!(glue.contains("todo!(\"wire effectful host handler for `notify` (effects: Logger)\")"));
     assert!(!glue.contains("is_valid_port"));
 
@@ -300,52 +313,53 @@ mod axiom_core {{
 mod wit_bindgen {{
     macro_rules! generate {{
         ({{ world: $world:expr, path: $path:expr, }}) => {{
-            pub mod exports {{
-                pub mod acme {{
-                    pub mod http_service {{
-                        pub mod types {{
-                            pub type Decimal = i64;
+            pub mod acme {{
+                pub mod http_service {{
+                    pub mod types {{
+                        pub type Decimal = i64;
 
-                            #[derive(Debug, Clone, Copy, PartialEq)]
-                            pub struct HttpServer {{
-                                pub port: i64,
-                                pub rate_limit: Decimal,
-                            }}
+                        #[derive(Debug, Clone, Copy, PartialEq)]
+                        pub struct HttpServer {{
+                            pub port: i64,
+                            pub rate_limit: Decimal,
+                        }}
 
-                            #[derive(Debug, Clone, Copy, PartialEq)]
-                            pub struct ServerConfig {{
-                                pub primary: HttpServer,
-                                pub enabled: bool,
-                            }}
+                        #[derive(Debug, Clone, Copy, PartialEq)]
+                        pub struct ServerConfig {{
+                            pub primary: HttpServer,
+                            pub enabled: bool,
+                        }}
 
-                            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-                            pub enum HealthState {{
-                                Ok,
-                                HttpTimeout,
-                                Down,
-                            }}
+                        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                        pub enum HealthState {{
+                            Ok,
+                            HttpTimeout,
+                            Down,
+                        }}
 
-                            #[derive(Debug, Clone, Copy, PartialEq)]
-                            pub enum ProbeOutcome {{
-                                Healthy((HttpServer, HealthState)),
-                                Failed((i64, Decimal)),
-                                Skipped,
-                            }}
+                        #[derive(Debug, Clone, Copy, PartialEq)]
+                        pub enum ProbeOutcome {{
+                            Healthy((HttpServer, HealthState)),
+                            Failed((i64, Decimal)),
+                            Skipped,
                         }}
                     }}
                 }}
             }}
 
+            // Mirror wit-bindgen v0.41 root-level aliases for types directly used in world exports.
+            pub use acme::http_service::types::{{HealthState, HttpServer, ProbeOutcome, ServerConfig}};
+
             pub trait Guest {{
                 fn check_server(
-                    cfg: exports::acme::http_service::types::ServerConfig,
-                    state: exports::acme::http_service::types::HealthState,
-                ) -> exports::acme::http_service::types::ProbeOutcome;
+                    cfg: acme::http_service::types::ServerConfig,
+                    state: acme::http_service::types::HealthState,
+                ) -> acme::http_service::types::ProbeOutcome;
                 fn log_status(
-                    server: exports::acme::http_service::types::HttpServer,
+                    server: acme::http_service::types::HttpServer,
                     code: i64,
                 ) -> bool;
-                fn notify(state: exports::acme::http_service::types::HealthState);
+                fn notify(state: acme::http_service::types::HealthState);
             }}
 
             macro_rules! export {{

@@ -1,0 +1,18 @@
+[package]
+name = "axiom-escrow-wasm"
+version = "1.3.2"
+edition = "2021"
+publish = false
+
+# Isolate this example crate from the repository root Cargo workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.41"
+
+# Keep Axiom contract/invariant checks active at the untrusted Wasm/JS boundary.
+[profile.release]
+debug-assertions = true

@@ -298,6 +298,55 @@ def classify_failure(rc: int, outcome: Optional[Dict[str, Any]], stderr: str) ->
     return f"cli_error_exit_{rc}"
 
 
+def classify_step_failure(step: Dict[str, Any]) -> str:
+    explicit = step.get("failure_kind")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+
+    reason = str(step.get("reason") or "").lower()
+    ce = str(step.get("counter_example") or "").lower()
+    combined = f"{reason}\n{ce}"
+
+    if "syntax parse error" in combined or "expression syntax parse error" in combined:
+        return "parse_error"
+    if "type error" in combined:
+        return "type_error"
+    if "effect violation" in combined:
+        return "effect_violation"
+    if "unresolved hole" in combined:
+        return "unresolved_hole"
+    if "vacuous contract" in combined:
+        return "vacuous_contract"
+    if "solver unknown" in combined:
+        return "solver_unknown"
+    if "verification skipped" in combined:
+        return "solver_skipped"
+    if "smt counterexample" in reason or (ce.strip() and not ce.strip().startswith("syntax ")):
+        return "smt_counterexample"
+    return "other"
+
+
+def classify_healing_kind(
+    history: List[Dict[str, Any]],
+    pass_at_1: bool,
+    healed: bool,
+) -> Optional[str]:
+    if not healed or pass_at_1 or len(history) <= 1:
+        return None
+    prior_kinds = {classify_step_failure(step) for step in history[:-1]}
+    has_smt = "smt_counterexample" in prior_kinds
+    has_syntax_or_type = bool(
+        prior_kinds & {"parse_error", "type_error", "effect_violation", "unresolved_hole"}
+    )
+    if has_smt and has_syntax_or_type:
+        return "mixed"
+    if has_smt:
+        return "smt_counterexample"
+    if has_syntax_or_type:
+        return "syntax_or_type"
+    return "other"
+
+
 def compute_metrics(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     total = len(results)
     if total == 0:
@@ -309,6 +358,10 @@ def compute_metrics(results: List[Dict[str, Any]]) -> Dict[str, Any]:
             "healed_pass_at_k_rate": 0.0,
             "healing_lift_count": 0,
             "healing_lift_rate": 0.0,
+            "smt_counterexample_healed_count": 0,
+            "syntax_or_type_healed_count": 0,
+            "mixed_healed_count": 0,
+            "other_healed_count": 0,
             "avg_steps": 0.0,
             "avg_latency_ms": 0.0,
             "total_latency_ms": 0.0,
@@ -318,6 +371,17 @@ def compute_metrics(results: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     pass_at_1 = sum(1 for r in results if r["pass_at_1"])
     healed = sum(1 for r in results if r["healed_pass_at_k"])
+    healing_kinds = Counter()
+    for r in results:
+        hk = r.get("healing_kind")
+        if hk is None:
+            hk = classify_healing_kind(
+                r.get("history") or [],
+                bool(r.get("pass_at_1")),
+                bool(r.get("healed_pass_at_k")),
+            )
+        if hk:
+            healing_kinds[hk] += 1
     avg_steps = sum(r["total_steps"] for r in results) / total
     total_latency = sum(r["latency_ms"] for r in results)
     avg_latency = total_latency / total
@@ -350,6 +414,10 @@ def compute_metrics(results: List[Dict[str, Any]]) -> Dict[str, Any]:
         "healed_pass_at_k_rate": round(healed / total, 4),
         "healing_lift_count": healed - pass_at_1,
         "healing_lift_rate": round((healed - pass_at_1) / total, 4),
+        "smt_counterexample_healed_count": healing_kinds["smt_counterexample"],
+        "syntax_or_type_healed_count": healing_kinds["syntax_or_type"],
+        "mixed_healed_count": healing_kinds["mixed"],
+        "other_healed_count": healing_kinds["other"],
         "avg_steps": round(avg_steps, 3),
         "avg_latency_ms": round(avg_latency, 2),
         "total_latency_ms": round(total_latency, 2),
@@ -388,6 +456,14 @@ def render_markdown(report: Dict[str, Any]) -> str:
     lines.append(
         f"| `healing_lift` | +{m['healing_lift_count']} (+{m['healing_lift_rate'] * 100:.1f} pp) |"
     )
+    lines.append(
+        f"| SMT Counterexample Healed | {m.get('smt_counterexample_healed_count', 0)} |"
+    )
+    lines.append(
+        f"| Syntax/Type Healed | {m.get('syntax_or_type_healed_count', 0)} |"
+    )
+    if m.get("mixed_healed_count", 0) > 0:
+        lines.append(f"| Mixed Healed | {m['mixed_healed_count']} |")
     lines.append(f"| Avg Steps | {m['avg_steps']:.2f} |")
     lines.append(f"| Avg Latency | {m['avg_latency_ms']:.0f} ms |")
     lines.append("")
@@ -422,7 +498,13 @@ def render_markdown(report: Dict[str, Any]) -> str:
     for r in report["results"]:
         p1 = "yes" if r["pass_at_1"] else "no"
         hk = "yes" if r["healed_pass_at_k"] else "no"
-        note = "PROVED" if r["healed_pass_at_k"] else (r["failure_category"] or "failed")
+        if r["healed_pass_at_k"]:
+            kind = r.get("healing_kind")
+            if kind is None:
+                kind = classify_healing_kind(r.get("history") or [], bool(r["pass_at_1"]), True)
+            note = "PROVED (pass@1)" if r["pass_at_1"] else f"PROVED (healed: {kind or 'other'})"
+        else:
+            note = r["failure_category"] or "failed"
         lines.append(
             f"| `{r['id']}` | T{r['tier']} | {p1} | {hk} | {r['total_steps']} | {r['latency_ms']:.0f} | {note} |"
         )
@@ -480,6 +562,7 @@ def run_eval(
                     "latency_ms": 0.0,
                     "final_solution": None,
                     "failure_category": "missing_source_file",
+                    "healing_kind": None,
                     "error": f"missing file: {src_path}",
                     "history": [],
                 }
@@ -529,6 +612,12 @@ def run_eval(
                     and bool(step0.get("proved"))
                 )
                 healed = success
+                explicit_hk = outcome.get("healing_kind")
+                healing_kind = (
+                    explicit_hk
+                    if isinstance(explicit_hk, str) and explicit_hk
+                    else classify_healing_kind(history, pass_at_1, healed)
+                )
                 failure_category = None if healed else classify_failure(rc, outcome, stderr)
                 final_solution = outcome.get("final_solution")
                 error_msg = None if healed else (stderr.strip() or None)
@@ -537,6 +626,7 @@ def run_eval(
                 total_steps = 0
                 pass_at_1 = False
                 healed = False
+                healing_kind = None
                 final_solution = None
                 failure_category = classify_failure(rc, None, stderr)
                 error_msg = (stderr or stdout).strip()[:500] or f"exit code {rc}"
@@ -549,6 +639,7 @@ def run_eval(
                     "hole_id": hole_id,
                     "pass_at_1": pass_at_1,
                     "healed_pass_at_k": healed,
+                    "healing_kind": healing_kind,
                     "total_steps": total_steps,
                     "latency_ms": round(elapsed_ms, 2),
                     "final_solution": final_solution,
@@ -558,7 +649,11 @@ def run_eval(
                 }
             )
             tag = "P@1 " if pass_at_1 else ("HEAL" if healed else "FAIL")
-            extra = failure_category or "PROVED"
+            extra = (
+                failure_category
+                if not healed
+                else (f"PROVED (healed: {healing_kind})" if healing_kind else "PROVED (pass@1)")
+            )
             print(
                 f"[{tag}] {task_id:<28} T{task['tier']} steps={total_steps}/{args.max_steps} "
                 f"{elapsed_ms:7.0f}ms  {extra}"

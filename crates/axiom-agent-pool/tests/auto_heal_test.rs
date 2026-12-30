@@ -1,4 +1,6 @@
-use axiom_agent_pool::auto_heal::{solve_and_heal_with_strategy, AutoHealOutcome};
+use axiom_agent_pool::auto_heal::{
+    solve_and_heal_with_strategy, AutoHealOutcome, HealFailureKind, HealingKind,
+};
 use axiom_agent_pool::AgentTaskPool;
 
 const ABS_HOLE_SKELETON: &str = r#"
@@ -35,7 +37,14 @@ fn test_auto_heal_recovers_from_counterexample_in_single_step() {
     assert_eq!(outcome.total_steps, 2);
     assert_eq!(outcome.history.len(), 2);
     assert!(outcome.history[0].counter_example.is_some());
+    assert_eq!(
+        outcome.history[0].failure_kind,
+        Some(HealFailureKind::SmtCounterexample)
+    );
+    assert!(!outcome.history[0].failed_obligations.is_empty());
     assert!(outcome.history[1].counter_example.is_none());
+    assert_eq!(outcome.history[1].failure_kind, None);
+    assert_eq!(outcome.healing_kind, Some(HealingKind::SmtCounterexample));
     assert_eq!(
         outcome.final_solution.as_deref(),
         Some("match x < 0 { true => -x, false => x }")
@@ -96,4 +105,83 @@ fn test_codex_cli_watchdog_timeout_kills_process_and_fails_closed() {
         "Watchdog MUST terminate process promptly without hanging! Elapsed: {:?}",
         elapsed
     );
+}
+
+#[test]
+fn auto_heal_distinguishes_syntax_repair_from_smt_counterexample_repair() {
+    // 1. Syntax-only repair (parse error on step 0 -> proved on step 1)
+    let mut syntax_pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let syntax_outcome =
+        solve_and_heal_with_strategy(&mut syntax_pool, "abs_impl", 3, |step, fb| {
+            if step == 0 {
+                "if x < 0 then -x else x".to_string()
+            } else {
+                let msg = fb.expect("step 1 should receive syntax repair feedback");
+                assert!(msg.contains("Syntax parse error"), "got feedback: {msg}");
+                "if x < 0 { -x } else { x }".to_string()
+            }
+        })
+        .expect("syntax heal should complete");
+    assert!(syntax_outcome.success);
+    assert_eq!(syntax_outcome.total_steps, 2);
+    assert!(syntax_outcome.history[0].counter_example.is_none());
+    assert_eq!(
+        syntax_outcome.history[0].failure_kind,
+        Some(HealFailureKind::ParseError)
+    );
+    assert_eq!(syntax_outcome.healing_kind, Some(HealingKind::SyntaxOrType));
+
+    // 2. Genuine SMT counterexample repair (valid syntax/types buggy body -> proved)
+    let mut smt_pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let smt_outcome = solve_and_heal_with_strategy(&mut smt_pool, "abs_impl", 3, |step, fb| {
+        if step == 0 {
+            "x".to_string()
+        } else {
+            assert!(fb.is_some(), "step 1 should receive SMT counterexample");
+            "if x < 0 { -x } else { x }".to_string()
+        }
+    })
+    .expect("smt heal should complete");
+    assert!(smt_outcome.success);
+    assert_eq!(smt_outcome.total_steps, 2);
+    assert!(smt_outcome.history[0].counter_example.is_some());
+    assert_eq!(
+        smt_outcome.history[0].failure_kind,
+        Some(HealFailureKind::SmtCounterexample)
+    );
+    assert!(!smt_outcome.history[0].failed_obligations.is_empty());
+    assert_eq!(
+        smt_outcome.healing_kind,
+        Some(HealingKind::SmtCounterexample)
+    );
+
+    // 3. Mixed repair (step 0 parse error -> step 1 SMT counterexample -> step 2 proved)
+    let mut mixed_pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("parse skeleton");
+    let mixed_outcome =
+        solve_and_heal_with_strategy(&mut mixed_pool, "abs_impl", 3, |step, _| match step {
+            0 => "if x < 0 then -x else x".to_string(),
+            1 => "x".to_string(),
+            _ => "if x < 0 { -x } else { x }".to_string(),
+        })
+        .expect("mixed heal should complete");
+    assert!(mixed_outcome.success);
+    assert_eq!(mixed_outcome.total_steps, 3);
+    assert!(mixed_outcome.history[0].counter_example.is_none());
+    assert_eq!(
+        mixed_outcome.history[0].failure_kind,
+        Some(HealFailureKind::ParseError)
+    );
+    assert!(mixed_outcome.history[1].counter_example.is_some());
+    assert_eq!(
+        mixed_outcome.history[1].failure_kind,
+        Some(HealFailureKind::SmtCounterexample)
+    );
+    assert_eq!(mixed_outcome.healing_kind, Some(HealingKind::Mixed));
+
+    // Verify JSON omits empty failure_kind on accepted steps and emits snake_case enum values
+    let json = serde_json::to_value(&mixed_outcome).expect("serialize mixed outcome");
+    assert_eq!(json["healing_kind"], "mixed");
+    assert_eq!(json["history"][0]["failure_kind"], "parse_error");
+    assert_eq!(json["history"][1]["failure_kind"], "smt_counterexample");
+    assert!(json["history"][2].get("failure_kind").is_none());
 }
