@@ -6846,12 +6846,12 @@ pub fn generate_bounded_seq_refutation_queries(
 }
 
 /// Translates the safety obligations and call-site precondition obligations within `func.requires`
-/// into an SMT-LIB2 query to verify that the preconditions are well-formed (free from division by zero,
-/// invalid arguments to callee functions, etc.) WITHOUT assuming the preconditions themselves.
-pub fn generate_requires_well_formedness_smtlib2(
+/// into a structured SMT-LIB2 well-formedness query so callers can run the fast combined check and
+/// fall back to isolated per-obligation checks on `Unknown`.
+pub fn generate_structured_requires_well_formedness_smtlib2(
     func: &FunctionDecl,
     module: Option<&Module>,
-) -> Result<Option<(String, usize)>, String> {
+) -> Result<Option<StructuredSmtQuery>, String> {
     let dummy_mod = Module {
         types: vec![],
         functions: vec![func.clone()],
@@ -6924,51 +6924,243 @@ pub fn generate_requires_well_formedness_smtlib2(
         return Ok(None);
     }
 
-    let mut smt = String::new();
-    smt.push_str("; Axiom Precondition Well-Formedness Query for: ");
-    smt.push_str(&func.name);
-    smt.push_str("\n(reset)\n(set-logic ALL)\n(set-option :produce-models true)\n\n");
+    let mut preamble = String::new();
+    preamble.push_str("; Axiom Precondition Well-Formedness Query for: ");
+    preamble.push_str(&func.name);
+    preamble.push_str("\n(reset)\n(set-logic ALL)\n(set-option :produce-models true)\n\n");
 
-    smt.push_str(&emit_enum_declarations(&ctx));
+    preamble.push_str(&emit_enum_declarations(&ctx));
 
     for (name, smt_ty) in &flat_params {
-        smt.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
+        preamble.push_str(&format!("(declare-const {} {})\n", name, smt_ty));
     }
-    smt.push('\n');
+    preamble.push('\n');
 
     for (name, smt_ty) in &flat_params {
         if smt_ty == "Int" {
-            smt.push_str(&format!(
+            preamble.push_str(&format!(
                 "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
                 name, name
             ));
         } else if ctx.enums.contains_key(smt_ty.as_str()) {
-            emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
+            emit_enum_param_bounds(name, smt_ty, &ctx, &mut preamble);
         }
     }
     for p in &func.params {
-        emit_list_param_bounds(&p.name, &p.ty, &ctx, &mut smt);
+        emit_list_param_bounds(&p.name, &p.ty, &ctx, &mut preamble);
     }
-    smt.push('\n');
 
-    let obligations_count = wf_obligations.len();
-    if wf_obligations.len() == 1 {
-        smt.push_str(&format!(
-            "(assert (not {}))\n\n",
-            wf_obligations[0].smt_expr
-        ));
+    let obligations: Vec<GeneratedObligation> = wf_obligations
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ob)| GeneratedObligation {
+            id: format!("{}::requires_wf_{idx}", func.name),
+            kind: ob.kind,
+            description: ob.description,
+            smt_expr: ob.smt_expr,
+        })
+        .collect();
+
+    let mut combined_query = preamble.clone();
+    combined_query.push('\n');
+    if obligations.len() == 1 {
+        combined_query.push_str(&format!("(assert (not {}))\n\n", obligations[0].smt_expr));
     } else {
         let mut all_obs = String::from("(and");
-        for ob in &wf_obligations {
+        for ob in &obligations {
             all_obs.push(' ');
             all_obs.push_str(&ob.smt_expr);
         }
         all_obs.push(')');
-        smt.push_str(&format!("(assert (not {}))\n\n", all_obs));
+        combined_query.push_str(&format!("(assert (not {}))\n\n", all_obs));
     }
-    smt.push_str("(check-sat)\n(get-model)\n");
+    combined_query.push_str("(check-sat)\n(get-model)\n");
 
-    Ok(Some((smt, obligations_count)))
+    Ok(Some(StructuredSmtQuery {
+        preamble,
+        combined_query,
+        obligations,
+        seq_param_names: Vec::new(),
+    }))
+}
+
+/// Translates the safety obligations and call-site precondition obligations within `func.requires`
+/// into an SMT-LIB2 query to verify that the preconditions are well-formed (free from division by zero,
+/// invalid arguments to callee functions, etc.) WITHOUT assuming the preconditions themselves.
+pub fn generate_requires_well_formedness_smtlib2(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+) -> Result<Option<(String, usize)>, String> {
+    Ok(
+        generate_structured_requires_well_formedness_smtlib2(func, module)?
+            .map(|s| (s.combined_query, s.obligations.len())),
+    )
+}
+
+fn has_balanced_parens(s: &str) -> bool {
+    let mut depth = 0isize;
+    let mut in_string = false;
+    let mut escape = false;
+    for ch in s.chars() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    !in_string && depth == 0
+}
+
+fn split_top_level_sexprs(inner: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    let mut in_string = false;
+    let mut escape = false;
+
+    for (idx, ch) in inner.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                in_string = true;
+            }
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        parts.push(&inner[s..=idx]);
+                    }
+                }
+            }
+            c if c.is_whitespace() => {
+                if depth == 0 {
+                    if let Some(s) = start.take() {
+                        parts.push(&inner[s..idx]);
+                    }
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if in_string || depth != 0 {
+        return None;
+    }
+    if let Some(s) = start {
+        parts.push(&inner[s..]);
+    }
+    Some(parts)
+}
+
+fn contains_quantifier_sexpr(s: &str) -> bool {
+    s.contains("(forall ") || s.contains("(exists ")
+}
+
+/// Builds a strictly harder (weaker-premise) quantifier-free-premise variant of a single
+/// obligation query for soundness-preserving `Unknown` fallback.
+///
+/// Soundness invariant: dropping top-level quantified `(assert ...)` premises from `preamble`
+/// and quantified conjuncts from the antecedent of `(=> P Q)` can only enlarge the set of
+/// models satisfying `Γ_qf ∧ ¬(P_qf => Q)`. Therefore `Unsat` on the returned query proves
+/// the original obligation, while `Sat` and `Unknown` MUST be discarded.
+pub fn weaken_query_to_qf_premises(preamble: &str, ob_smt: &str) -> Option<String> {
+    let mut changed = false;
+    let mut qf_preamble = String::with_capacity(preamble.len());
+    for line in preamble.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("(assert ")
+            && trimmed.ends_with(')')
+            && has_balanced_parens(trimmed)
+            && contains_quantifier_sexpr(trimmed)
+        {
+            changed = true;
+            continue;
+        }
+        qf_preamble.push_str(line);
+        qf_preamble.push('\n');
+    }
+
+    let trimmed_ob = ob_smt.trim();
+    let mut ob_strong = trimmed_ob.to_string();
+    if trimmed_ob.starts_with("(=> ")
+        && trimmed_ob.ends_with(')')
+        && has_balanced_parens(trimmed_ob)
+    {
+        if let Some(parts) = split_top_level_sexprs(&trimmed_ob[4..trimmed_ob.len() - 1]) {
+            if parts.len() == 2 {
+                let ante = parts[0].trim();
+                let concl = parts[1].trim();
+                if ante.starts_with("(and ") && ante.ends_with(')') && has_balanced_parens(ante) {
+                    if let Some(conjuncts) = split_top_level_sexprs(&ante[5..ante.len() - 1]) {
+                        let kept: Vec<&str> = conjuncts
+                            .iter()
+                            .copied()
+                            .filter(|c| !contains_quantifier_sexpr(c))
+                            .collect();
+                        if kept.len() < conjuncts.len() {
+                            changed = true;
+                            ob_strong = match kept.len() {
+                                0 => concl.to_string(),
+                                1 => format!("(=> {} {concl})", kept[0]),
+                                _ => format!("(=> (and {}) {concl})", kept.join(" ")),
+                            };
+                        }
+                    }
+                } else if contains_quantifier_sexpr(ante) {
+                    changed = true;
+                    ob_strong = concl.to_string();
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+
+    Some(format!(
+        "{qf_preamble}\n; QF-Premise Soundness Fallback\n(assert (not {ob_strong}))\n\n(check-sat)\n"
+    ))
 }
 
 fn infer_expr_type(

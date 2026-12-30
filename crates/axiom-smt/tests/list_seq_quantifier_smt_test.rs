@@ -3,9 +3,9 @@ use axiom_smt::z3_solver::{run_z3_query, Z3Result};
 use axiom_smt::{
     check_contract_strength, find_z3_executable, generate_bounded_seq_precondition_witness_queries,
     generate_bounded_seq_refutation_queries, generate_smtlib2_with_module,
-    generate_structured_smtlib2_with_module, verify_function_in_module,
-    verify_function_with_obligations, FalsificationStatus, ObligationKind, ObligationOutcome,
-    SmtResult,
+    generate_structured_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
+    verify_function_in_module, verify_function_with_obligations, weaken_query_to_qf_premises,
+    FalsificationStatus, ObligationKind, ObligationOutcome, SmtResult,
 };
 
 fn require_z3() {
@@ -1335,5 +1335,155 @@ fn seq_indexing_lemma_emitted_for_direct_list_if_branches() {
     assert!(
         res.is_proved(),
         "expected push_choice Proved, got {res:?}, obs={obs:?}"
+    );
+}
+
+#[test]
+fn requires_wf_splits_and_proves_register_account_with_qf_fallback() {
+    let z3 = find_z3_executable().expect("Z3 executable is required");
+    let src = r#"
+        type RegisterError =
+            | CapacityFull
+            | InvalidId
+            | InvalidBalance
+
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            id > 0,
+            balance >= 0.0d,
+            balance <= 1000000000.0d,
+        }
+
+        ghost fn push_indexing_identity(xs: List<Account>, acc: Account) -> Bool {
+            forall i in 0..len(push(xs, acc)) {
+                if i < len(xs) {
+                    push(xs, acc)[i] == xs[i]
+                } else {
+                    push(xs, acc)[i] == acc
+                }
+            }
+        }
+
+        fn register_account(accounts: List<Account>, new_id: Int, init_balance: Decimal, max_len: Int) -> Result<List<Account>, RegisterError>
+            requires {
+                len(accounts) < 1000000,
+                max_len >= 0,
+                max_len <= 1000000,
+                (new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => push_indexing_identity(accounts, Account { id: new_id, balance: init_balance }),
+            }
+            ensures {
+                (len(accounts) >= max_len) => (result == Err(RegisterError.CapacityFull)),
+                (len(accounts) < max_len && new_id <= 0) => (result == Err(RegisterError.InvalidId)),
+                (len(accounts) < max_len && new_id > 0 && (init_balance < 0.0d || init_balance > 1000000000.0d)) => (result == Err(RegisterError.InvalidBalance)),
+                (len(accounts) < max_len && new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => (result is Ok && match result {
+                    Ok(updated) => len(updated) == len(accounts) + 1 && updated[len(accounts)].id == new_id && updated[len(accounts)].balance == init_balance && (forall i in 0..len(accounts) { updated[i] == accounts[i] }),
+                    Err(_) => false,
+                }),
+            }
+        {
+            if len(accounts) >= max_len {
+                Err(RegisterError.CapacityFull)
+            } else if new_id <= 0 {
+                Err(RegisterError.InvalidId)
+            } else if init_balance < 0.0d || init_balance > 1000000000.0d {
+                Err(RegisterError.InvalidBalance)
+            } else {
+                Ok(push(accounts, Account { id: new_id, balance: init_balance }))
+            }
+        }
+    "#;
+    let module = parse_module(src).expect("parse register_account module");
+    let func = module
+        .functions
+        .iter()
+        .find(|f| f.name == "register_account")
+        .unwrap();
+
+    let wf_structured = generate_structured_requires_well_formedness_smtlib2(func, Some(&module))
+        .expect("generate structured requires_wf")
+        .expect("expected non-empty requires_wf obligations");
+    assert!(
+        wf_structured.obligations.len() > 1,
+        "expected multiple isolated requires_wf obligations, got {}",
+        wf_structured.obligations.len()
+    );
+
+    // Every individual obligation must prove directly (Unsat) or via QF-premise fallback (Unsat)
+    // even when the combined query is treated as Unknown.
+    let mut saw_combined_unknown_fallback = false;
+    let wf_res = axiom_smt::obligations::check_requires_well_formedness_with_runner(
+        func,
+        Some(&module),
+        &mut |query| {
+            if query == wf_structured.combined_query {
+                saw_combined_unknown_fallback = true;
+                return Ok(Z3Result::Unknown("simulated unknown".into()));
+            }
+            run_z3_query(&z3, query)
+        },
+    )
+    .expect("requires_wf fallback runner should succeed");
+    assert!(saw_combined_unknown_fallback);
+    assert!(
+        matches!(wf_res, Some(Z3Result::Unsat)),
+        "expected split + QF fallback to prove register_account::requires_wf, got {wf_res:?}"
+    );
+}
+
+#[test]
+fn weaken_query_to_qf_premises_never_turns_sat_into_counterexample_or_false_proof() {
+    require_z3();
+    let preamble = concat!(
+        "(declare-const xs (Seq Int))\n",
+        "(assert (and (>= (seq.len xs) 0) (<= (seq.len xs) 1000)))\n",
+        "(assert (forall ((i Int)) (=> (and (<= 0 i) (< i (seq.len xs))) (>= (seq.nth xs i) 0))))\n",
+    );
+    let ob = "(=> (and (< 0 (seq.len xs)) (forall ((j Int)) (>= j 0))) (>= (seq.len xs) 1))";
+    let qf = weaken_query_to_qf_premises(preamble, ob)
+        .expect("expected QF-premise weakening to strip forall premises");
+    assert!(!qf.contains("(forall "));
+    assert!(qf.contains("(assert (and (>= (seq.len xs) 0) (<= (seq.len xs) 1000)))"));
+    assert!(qf.contains("(=> (< 0 (seq.len xs)) (>= (seq.len xs) 1))"));
+
+    let already_qf = "(>= (seq.len xs) 0)";
+    assert!(
+        weaken_query_to_qf_premises("(assert (>= (seq.len xs) 0))\n", already_qf).is_none(),
+        "expected None when neither preamble nor obligation has quantified premises"
+    );
+
+    // Genuinely ill-formed precondition (`accounts[len(accounts)]` OOB) must fail closed
+    // with CounterExample and never become Proved.
+    let bad_src = r#"
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            id > 0,
+            balance >= 0.0d,
+        }
+
+        fn bad_requires_oob(accounts: List<Account>) -> Int
+            requires {
+                len(accounts) < 100,
+                accounts[len(accounts)].id > 0,
+            }
+            ensures { result == len(accounts) }
+        {
+            len(accounts)
+        }
+    "#;
+    let bad_mod = parse_module(bad_src).expect("parse bad_requires_oob");
+    let (res, obs) = verify_function_with_obligations(&bad_mod.functions[0], &bad_mod);
+    assert!(
+        matches!(res, SmtResult::CounterExample(_)),
+        "expected CounterExample for ill-formed OOB precondition, got {res:?}, obs={obs:?}"
+    );
+    assert!(
+        obs.iter()
+            .any(|o| o.kind == ObligationKind::RequiresWellFormedness
+                && matches!(o.outcome, ObligationOutcome::Failed { .. })),
+        "expected failed RequiresWellFormedness obligation, got {obs:?}"
     );
 }

@@ -8,9 +8,10 @@ use crate::internal_solver;
 use crate::smtlib2::{
     collect_param_invariants, collect_return_invariants,
     generate_bounded_seq_precondition_witness_queries, generate_bounded_seq_refutation_queries,
-    generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
+    generate_precondition_check_smtlib2, generate_structured_requires_well_formedness_smtlib2,
     generate_structured_smtlib2_with_module, is_uncontracted_ghost_helper,
-    return_type_invariant_record_name, GeneratedObligation, StructuredSmtQuery,
+    return_type_invariant_record_name, weaken_query_to_qf_premises, GeneratedObligation,
+    StructuredSmtQuery,
 };
 use crate::z3_solver::{
     find_z3_executable, run_z3_query, SealedSolverBinary, Z3PersistentWorker, Z3Result,
@@ -394,6 +395,48 @@ fn check_precondition_vacuity_with_runner(
     }
 }
 
+/// Verifies precondition well-formedness using the fast combined query,
+/// falling back to isolated per-obligation checks and a soundness-preserving
+/// quantifier-free-premise strengthening when Z3 returns `Unknown`.
+pub fn check_requires_well_formedness_with_runner(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+) -> Result<Option<Z3Result>, String> {
+    let Some(wf_structured) = generate_structured_requires_well_formedness_smtlib2(func, module)?
+    else {
+        return Ok(None);
+    };
+
+    match run_query(&wf_structured.combined_query)? {
+        Z3Result::Unsat => Ok(Some(Z3Result::Unsat)),
+        Z3Result::Sat(ce) => Ok(Some(Z3Result::Sat(ce))),
+        Z3Result::Unknown(_) => {
+            for wf_ob in &wf_structured.obligations {
+                let single_query = format!(
+                    "{}\n; Single WF Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
+                    wf_structured.preamble, wf_ob.id, wf_ob.smt_expr
+                );
+                match run_query(&single_query)? {
+                    Z3Result::Unsat => {}
+                    Z3Result::Sat(ce) => return Ok(Some(Z3Result::Sat(ce))),
+                    Z3Result::Unknown(r) => {
+                        if let Some(qf_query) =
+                            weaken_query_to_qf_premises(&wf_structured.preamble, &wf_ob.smt_expr)
+                        {
+                            if matches!(run_query(&qf_query), Ok(Z3Result::Unsat)) {
+                                continue;
+                            }
+                        }
+                        return Ok(Some(Z3Result::Unknown(r)));
+                    }
+                }
+            }
+            Ok(Some(Z3Result::Unsat))
+        }
+    }
+}
+
 fn verify_function_with_obligations_runner(
     func: &FunctionDecl,
     module: &Module,
@@ -414,11 +457,11 @@ fn verify_function_with_obligations_runner(
     let mut reports = Vec::new();
 
     // 1. Precondition Well-Formedness Check
-    match generate_requires_well_formedness_smtlib2(func, Some(module)) {
-        Ok(Some((wf_query, _))) => {
+    match check_requires_well_formedness_with_runner(func, Some(module), run_query) {
+        Ok(Some(res)) => {
             let wf_id = format!("{}::requires_wf", func.name);
-            match run_query(&wf_query) {
-                Ok(Z3Result::Unsat) => {
+            match res {
+                Z3Result::Unsat => {
                     reports.push(ObligationReport {
                         id: wf_id,
                         kind: ObligationKind::RequiresWellFormedness,
@@ -426,7 +469,7 @@ fn verify_function_with_obligations_runner(
                         outcome: ObligationOutcome::Proved,
                     });
                 }
-                Ok(Z3Result::Sat(ce)) => {
+                Z3Result::Sat(ce) => {
                     reports.push(ObligationReport {
                         id: wf_id,
                         kind: ObligationKind::RequiresWellFormedness,
@@ -449,7 +492,7 @@ fn verify_function_with_obligations_runner(
                     }
                     return (SmtResult::CounterExample(ce), reports);
                 }
-                Ok(Z3Result::Unknown(reason)) => {
+                Z3Result::Unknown(reason) => {
                     reports.push(ObligationReport {
                         id: wf_id,
                         kind: ObligationKind::RequiresWellFormedness,
@@ -458,21 +501,11 @@ fn verify_function_with_obligations_runner(
                     });
                     return (SmtResult::Unknown(reason), reports);
                 }
-                Err(e) => {
-                    let msg = format!("well-formedness check solver error: {e}");
-                    reports.push(ObligationReport {
-                        id: wf_id,
-                        kind: ObligationKind::RequiresWellFormedness,
-                        description: "preconditions well-formedness check".into(),
-                        outcome: ObligationOutcome::Unknown(msg.clone()),
-                    });
-                    return (SmtResult::Unknown(msg), reports);
-                }
             }
         }
         Ok(None) => {}
         Err(e) => {
-            let msg = format!("well-formedness query generation error: {e}");
+            let msg = format!("well-formedness check solver error: {e}");
             reports.push(ObligationReport {
                 id: format!("{}::requires_wf", func.name),
                 kind: ObligationKind::RequiresWellFormedness,
@@ -621,6 +654,19 @@ fn verify_function_with_obligations_runner(
                         counter_example: ob_ce,
                     },
                     Ok(Z3Result::Unknown(r)) => {
+                        if let Some(qf_query) =
+                            weaken_query_to_qf_premises(&structured.preamble, &ob.smt_expr)
+                        {
+                            if matches!(run_query(&qf_query), Ok(Z3Result::Unsat)) {
+                                reports.push(ObligationReport {
+                                    id: ob.id.clone(),
+                                    kind: ob.kind.clone(),
+                                    description: ob.description.clone(),
+                                    outcome: ObligationOutcome::Proved,
+                                });
+                                continue;
+                            }
+                        }
                         if let Some(ob_ce) =
                             try_refute_bounded_seq(func, module, &structured, ob, run_query)
                         {

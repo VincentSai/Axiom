@@ -32,8 +32,9 @@ pub use smtlib2::{
     generate_bounded_seq_precondition_witness_smtlib2, generate_bounded_seq_refutation_queries,
     generate_precondition_check_smtlib2, generate_requires_well_formedness_smtlib2,
     generate_smtlib2, generate_smtlib2_and_obligations, generate_smtlib2_with_module,
-    generate_smtlib2_with_module_and_obligations, generate_structured_smtlib2_with_module,
-    GeneratedObligation, StructuredSmtQuery,
+    generate_smtlib2_with_module_and_obligations,
+    generate_structured_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
+    weaken_query_to_qf_premises, GeneratedObligation, StructuredSmtQuery,
 };
 pub use z3_solver::{
     compute_file_sha256, find_z3_executable, get_z3_version, resolve_solver_identity, run_z3_query,
@@ -225,18 +226,16 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
             };
 
         // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
-        match generate_requires_well_formedness_smtlib2(func, Some(module)) {
-            Ok(Some((wf_query, _))) => match run_z3_query(&sealed_solver.sealed_path, &wf_query) {
-                Ok(Z3Result::Sat(ce)) => return SmtResult::CounterExample(ce),
-                Ok(Z3Result::Unknown(reason)) => return SmtResult::Unknown(reason),
-                Ok(Z3Result::Unsat) => {}
-                Err(e) => {
-                    return SmtResult::Unknown(format!("well-formedness check solver error: {e}"))
-                }
-            },
-            Ok(None) => {}
+        match obligations::check_requires_well_formedness_with_runner(
+            func,
+            Some(module),
+            &mut |q| run_z3_query(&sealed_solver.sealed_path, q),
+        ) {
+            Ok(Some(Z3Result::Sat(ce))) => return SmtResult::CounterExample(ce),
+            Ok(Some(Z3Result::Unknown(reason))) => return SmtResult::Unknown(reason),
+            Ok(Some(Z3Result::Unsat)) | Ok(None) => {}
             Err(e) => {
-                return SmtResult::Unknown(format!("well-formedness query generation error: {e}"))
+                return SmtResult::Unknown(format!("well-formedness check solver error: {e}"))
             }
         }
 
@@ -293,16 +292,15 @@ pub fn verify_function_with_z3(func: &FunctionDecl) -> Result<SmtResult, String>
         .map_err(|e| format!("failed to seal solver binary: {e}"))?;
 
     // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
-    match generate_requires_well_formedness_smtlib2(func, None) {
-        Ok(Some((wf_query, _))) => match run_z3_query(&sealed_solver.sealed_path, &wf_query)? {
-            Z3Result::Sat(ce) => return Ok(SmtResult::CounterExample(ce)),
-            Z3Result::Unknown(reason) => return Ok(SmtResult::Unknown(reason)),
-            Z3Result::Unsat => {}
-        },
-        Ok(None) => {}
+    match obligations::check_requires_well_formedness_with_runner(func, None, &mut |q| {
+        run_z3_query(&sealed_solver.sealed_path, q)
+    }) {
+        Ok(Some(Z3Result::Sat(ce))) => return Ok(SmtResult::CounterExample(ce)),
+        Ok(Some(Z3Result::Unknown(reason))) => return Ok(SmtResult::Unknown(reason)),
+        Ok(Some(Z3Result::Unsat)) | Ok(None) => {}
         Err(e) => {
             return Ok(SmtResult::Unknown(format!(
-                "well-formedness query generation error: {e}"
+                "well-formedness check solver error: {e}"
             )))
         }
     }
