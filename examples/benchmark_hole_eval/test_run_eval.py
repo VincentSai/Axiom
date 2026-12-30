@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 EVAL_DIR = Path(__file__).resolve().parent
 if str(EVAL_DIR) not in sys.path:
@@ -107,6 +110,78 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
             [646, 646, 646],
         )
         self.assertEqual(t07_kinds, ["parse_error", "type_error", "smt_counterexample"])
+
+    def test_find_rustc_bin_preserves_symlink_basename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "rustup"
+            target.write_text("#!/bin/sh\n", encoding="utf-8")
+            link = root / "rustc"
+            try:
+                os.symlink(target, link)
+            except (OSError, NotImplementedError):
+                # Windows without symlink privileges: assert Path.resolve is never called.
+                with (
+                    mock.patch.object(run_eval.shutil, "which", return_value=str(target)),
+                    mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call resolve()")),
+                ):
+                    got = run_eval.find_rustc_bin(None)
+                self.assertEqual(got, Path(os.path.abspath(str(target))))
+                with mock.patch.object(Path, "resolve", side_effect=AssertionError("must not call resolve()")):
+                    got_exp = run_eval.find_rustc_bin(str(target))
+                self.assertEqual(got_exp, Path(os.path.abspath(str(target))))
+                return
+
+            with mock.patch.object(run_eval.shutil, "which", return_value=str(link)):
+                got = run_eval.find_rustc_bin(None)
+            self.assertEqual(got.name, "rustc")
+            self.assertEqual(got, Path(os.path.abspath(str(link))))
+            got_exp = run_eval.find_rustc_bin(str(link))
+            self.assertEqual(got_exp.name, "rustc")
+            self.assertEqual(got_exp, Path(os.path.abspath(str(link))))
+
+    def test_call_llm_api_clamps_provider_max_completion_tokens(self) -> None:
+        captured: list[dict] = []
+
+        def fake_post(_opener, _url, _headers, payload, _timeout, _secrets):
+            captured.append(payload)
+            return {
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                "candidates": [{"content": {"parts": [{"text": "ok"}]}}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15},
+            }
+
+        with mock.patch.object(run_eval, "http_post_json", side_effect=fake_post):
+            run_eval.call_llm_api(
+                engine="openai-compat",
+                model="gpt-4o-mini",
+                base_url="https://example.invalid/v1/chat/completions",
+                api_key="dummy",
+                proxy=None,
+                temperature=0.0,
+                timeout_secs=10,
+                system_prompt="sys",
+                user_prompt="usr",
+                secrets=[],
+                max_completion_tokens=29119,
+            )
+            run_eval.call_llm_api(
+                engine="gemini",
+                model="gemini-2.5-flash",
+                base_url="https://example.invalid/v1beta",
+                api_key="dummy",
+                proxy=None,
+                temperature=0.0,
+                timeout_secs=10,
+                system_prompt="sys",
+                user_prompt="usr",
+                secrets=[],
+                max_completion_tokens=20000,
+            )
+
+        self.assertEqual(captured[0]["max_tokens"], 16384)
+        self.assertEqual(captured[1]["generationConfig"]["maxOutputTokens"], 8192)
 
 
 if __name__ == "__main__":

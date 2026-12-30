@@ -285,7 +285,7 @@ def find_axiom_bin(explicit: Optional[str]) -> Path:
 
     on_path = shutil.which("axiom")
     if on_path:
-        return Path(on_path).resolve()
+        return Path(os.path.abspath(on_path))
 
     raise FileNotFoundError(
         "could not locate `axiom` binary (checked target/release, target/debug, and PATH). "
@@ -295,14 +295,14 @@ def find_axiom_bin(explicit: Optional[str]) -> Path:
 
 def find_rustc_bin(explicit: Optional[str]) -> Path:
     if explicit:
-        path = Path(explicit).expanduser().resolve()
+        path = Path(os.path.abspath(os.path.expanduser(explicit)))
         if not path.is_file():
             raise FileNotFoundError(f"specified --rustc-bin not found: {path}")
         return path
 
     on_path = shutil.which("rustc") or shutil.which("rustc.exe")
     if on_path:
-        return Path(on_path).resolve()
+        return Path(os.path.abspath(on_path))
 
     raise FileNotFoundError("could not locate `rustc` binary on PATH. Pass --rustc-bin <path>.")
 
@@ -1852,7 +1852,8 @@ def call_llm_api(
             ],
         }
         if max_completion_tokens is not None:
-            payload["max_tokens"] = max_completion_tokens
+            # Cap at 16384 to stay within standard OpenAI/compat model completion limits (e.g. gpt-4o-mini).
+            payload["max_tokens"] = min(16384, max_completion_tokens)
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         choices = data.get("choices") or []
         content = ""
@@ -1906,7 +1907,7 @@ def call_llm_api(
         headers = {"x-goog-api-key": api_key or ""}
         gen_cfg: Dict[str, Any] = {"temperature": temperature}
         if max_completion_tokens is not None:
-            gen_cfg["maxOutputTokens"] = max_completion_tokens
+            gen_cfg["maxOutputTokens"] = min(8192, max_completion_tokens)
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],

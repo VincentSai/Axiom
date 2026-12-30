@@ -900,6 +900,12 @@ fn emit_record_seq_indexing_lemmas(
                 }
             }
         }
+        Expr::Block {
+            statements,
+            tail: Some(tail),
+        } if statements.is_empty() => {
+            emit_record_seq_indexing_lemmas(prefix, tail, return_ty, guard, var_types, ctx, out);
+        }
         Expr::Match { target, arms } if ctx.infer_type(target) == Some(Type::Bool) => {
             let Ok(target_smt) =
                 expr_to_smt_with_expected(target, var_types, ctx, Some(&Type::Bool))
@@ -945,75 +951,54 @@ fn emit_seq_indexing_lemma_with_guard(
         None => out.push_str(&format!("(assert {clause})\n")),
     };
 
-    if let Some(elem_ty) = return_ty.as_list_inner() {
-        let Expr::Call { callee, args } = body else {
+    // Unwrap transparent empty-statement blocks `{ expr }`.
+    if let Expr::Block {
+        statements,
+        tail: Some(tail),
+    } = body
+    {
+        if statements.is_empty() {
+            emit_seq_indexing_lemma_with_guard(
+                result_smt, tail, return_ty, guard, var_types, ctx, out,
+            );
             return;
-        };
-        let Some(list_op) = as_builtin_list_op(callee, args, ctx) else {
-            return;
-        };
-        let k_var = format!("__ax_k_{}", ctx.next_call_id());
-        match list_op {
-            BuiltinListOp::Push(xs, val) => {
-                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
-                else {
-                    return;
-                };
-                let val_res = match &elem_ty {
-                    Type::Decimal => expr_to_smt_with_decimal_hint(val, var_types, ctx),
-                    Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
-                        record_expr_to_dt_smt(val, rec_name, var_types, ctx)
-                    }
-                    _ => expr_to_smt_with_expected(val, var_types, ctx, Some(&elem_ty)),
-                };
-                let Ok(val_smt) = val_res else {
-                    return;
-                };
-                emit_assert(
-                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) 1))"),
-                    out,
-                );
-                emit_assert(
-                    format!("(= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt})"),
-                    out,
-                );
-                emit_assert(
-                    format!(
-                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) {val_smt}))))"
-                    ),
-                    out,
-                );
-            }
-            BuiltinListOp::Concat(xs, ys) => {
-                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
-                else {
-                    return;
-                };
-                let Ok(ys_smt) = expr_to_smt_with_expected(ys, var_types, ctx, Some(return_ty))
-                else {
-                    return;
-                };
-                emit_assert(
-                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) (seq.len {ys_smt})))"),
-                    out,
-                );
-                emit_assert(
-                    format!(
-                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) (seq.nth {ys_smt} (- {k_var} (seq.len {xs_smt})))))))"
-                    ),
-                    out,
-                );
-            }
-            BuiltinListOp::Len(_) => {}
         }
-        return;
     }
 
-    // Handle `match target { Variant(x) => ..., ... }` by recursing per arm with a constructor guard.
+    // Handle `if cond { ... } else { ... }` (parsed as `match cond { true => ..., false => ... }`)
+    // and enum `match target { Variant(x) => ..., ... }` by recursing per arm with a guard.
     if let Expr::Match { target, arms } = body {
         let Some(target_ty) = ctx.infer_type(target) else {
             return;
         };
+        if target_ty == Type::Bool {
+            let Ok(target_smt) =
+                expr_to_smt_with_expected(target, var_types, ctx, Some(&Type::Bool))
+            else {
+                return;
+            };
+            for arm in arms {
+                let branch_test = match &arm.pattern {
+                    Pattern::Literal(Literal::Bool(true)) => target_smt.clone(),
+                    Pattern::Literal(Literal::Bool(false)) => format!("(not {target_smt})"),
+                    _ => continue,
+                };
+                let arm_guard = match guard {
+                    Some(g) => format!("(and {g} {branch_test})"),
+                    None => branch_test,
+                };
+                emit_seq_indexing_lemma_with_guard(
+                    result_smt,
+                    &arm.body,
+                    return_ty,
+                    Some(&arm_guard),
+                    var_types,
+                    ctx,
+                    out,
+                );
+            }
+            return;
+        }
         let Some(target_enum_key) = ctx.smt_enum_key_for_type(&target_ty) else {
             return;
         };
@@ -1089,7 +1074,72 @@ fn emit_seq_indexing_lemma_with_guard(
         return;
     }
 
-    // Handle `Option.Some(list_expr)` / `Result.Ok(list_expr)` / `Result.Err(list_expr)`.
+    if let Some(elem_ty) = return_ty.as_list_inner() {
+        let Expr::Call { callee, args } = body else {
+            return;
+        };
+        let Some(list_op) = as_builtin_list_op(callee, args, ctx) else {
+            return;
+        };
+        let k_var = format!("__ax_k_{}", ctx.next_call_id());
+        match list_op {
+            BuiltinListOp::Push(xs, val) => {
+                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                let val_res = match &elem_ty {
+                    Type::Decimal => expr_to_smt_with_decimal_hint(val, var_types, ctx),
+                    Type::Custom(rec_name) if ctx.record_dts.contains(rec_name) => {
+                        record_expr_to_dt_smt(val, rec_name, var_types, ctx)
+                    }
+                    _ => expr_to_smt_with_expected(val, var_types, ctx, Some(&elem_ty)),
+                };
+                let Ok(val_smt) = val_res else {
+                    return;
+                };
+                emit_assert(
+                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) 1))"),
+                    out,
+                );
+                emit_assert(
+                    format!("(= (seq.nth {result_smt} (seq.len {xs_smt})) {val_smt})"),
+                    out,
+                );
+                emit_assert(
+                    format!(
+                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) {val_smt}))))"
+                    ),
+                    out,
+                );
+            }
+            BuiltinListOp::Concat(xs, ys) => {
+                let Ok(xs_smt) = expr_to_smt_with_expected(xs, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                let Ok(ys_smt) = expr_to_smt_with_expected(ys, var_types, ctx, Some(return_ty))
+                else {
+                    return;
+                };
+                emit_assert(
+                    format!("(= (seq.len {result_smt}) (+ (seq.len {xs_smt}) (seq.len {ys_smt})))"),
+                    out,
+                );
+                emit_assert(
+                    format!(
+                        "(forall (({k_var} Int)) (=> (and (<= 0 {k_var}) (< {k_var} (seq.len {result_smt}))) (= (seq.nth {result_smt} {k_var}) (ite (< {k_var} (seq.len {xs_smt})) (seq.nth {xs_smt} {k_var}) (seq.nth {ys_smt} (- {k_var} (seq.len {xs_smt})))))))"
+                    ),
+                    out,
+                );
+            }
+            BuiltinListOp::Len(_) => {}
+        }
+        return;
+    }
+
+    // Handle qualified `Option.Some(...)` / `Result.Ok(...)` / `Result.Err(...)`
+    // and bare `Some(...)` / `Ok(...)` / `Err(...)`.
     if let Expr::Call { callee, args } = body {
         if args.len() != 1 {
             return;
@@ -1097,17 +1147,29 @@ fn emit_seq_indexing_lemma_with_guard(
         let Some(ret_enum_key) = ctx.smt_enum_key_for_type(return_ty) else {
             return;
         };
-        let Expr::FieldAccess { target, field } = callee.as_ref() else {
-            return;
-        };
-        let Expr::Ident(enum_ident) = target.as_ref() else {
-            return;
-        };
-        let inner_ty = match (enum_ident.as_str(), field.as_str()) {
-            ("Option", "Some") => return_ty.as_option_inner(),
-            ("Result", "Ok") => return_ty.as_result_parts().map(|(ok, _)| ok),
-            ("Result", "Err") => return_ty.as_result_parts().map(|(_, err)| err),
-            _ => None,
+        let (variant_name, inner_ty) = match callee.as_ref() {
+            Expr::FieldAccess { target, field } => {
+                let Expr::Ident(enum_ident) = target.as_ref() else {
+                    return;
+                };
+                let inner = match (enum_ident.as_str(), field.as_str()) {
+                    ("Option", "Some") => return_ty.as_option_inner(),
+                    ("Result", "Ok") => return_ty.as_result_parts().map(|(ok, _)| ok),
+                    ("Result", "Err") => return_ty.as_result_parts().map(|(_, err)| err),
+                    _ => None,
+                };
+                (field.as_str(), inner)
+            }
+            Expr::Ident(ident) => {
+                let inner = match ident.as_str() {
+                    "Some" => return_ty.as_option_inner(),
+                    "Ok" => return_ty.as_result_parts().map(|(ok, _)| ok),
+                    "Err" => return_ty.as_result_parts().map(|(_, err)| err),
+                    _ => None,
+                };
+                (ident.as_str(), inner)
+            }
+            _ => return,
         };
         let Some(inner_ty) = inner_ty else {
             return;
@@ -1115,10 +1177,10 @@ fn emit_seq_indexing_lemma_with_guard(
         if inner_ty.as_list_inner().is_none() {
             return;
         }
-        let ctor = enum_ctor_name(&ret_enum_key, field);
+        let ctor = enum_ctor_name(&ret_enum_key, variant_name);
         let acc = format!(
             "({} {result_smt})",
-            enum_accessor_name(&ret_enum_key, field, 0)
+            enum_accessor_name(&ret_enum_key, variant_name, 0)
         );
         let test = format!("((_ is {ctor}) {result_smt})");
         let combined_guard = match guard {

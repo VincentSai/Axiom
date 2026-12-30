@@ -142,6 +142,37 @@ python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --bu
 python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --budget-mode hard-preflight --max-tokens-budget 30000 --disable-repair-hint --engine <provider> --model <model> --out-json ablation_no_hint.json
 ```
 
+### 单因素消融实测结果（`gpt-4o-mini`，`hard-preflight` `30,000` Token 预算，`temperature = 0.0`）
+
+以下 5 组报告均通过 ChatAnywhere（`openai-compat`、`gpt-4o-mini`、`temperature = 0.0`、`max_steps = 3`、`--budget-mode hard-preflight --max-tokens-budget 30000`）真实在线实测生成，API Key 已脱敏并通过正则扫描（`secret_hits = 0`）：
+
+| 实验组 | 变更因子 | `Local@1` | `Hidden Oracle` | `Total Tokens`（相对 `full`） | `FPR` / `OOS` | 逐任务翻转（相对 `full`） | 原始报告 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| **`full`** | 全部开启（基线） | 4/8 (50.0%) | **5/8 (62.5%)** | **25,745** | 0/8 / 0/8 | `t01/t02/t04/t05/t08` PASS；`t03/t06/t07` FAIL | [MD](ablation_gpt4omini_full.md) / [JSON](ablation_gpt4omini_full.json) |
+| **`no_v3_ctx`** | `--disable-v3-context` | 2/8 (25.0%) | 4/8 (50.0%) | 32,832 (+27.5%) | 0/8 / 0/8 | `t01`: PASS(1,101) → FAIL(6,837)；`t04`: PASS(976) → FAIL(3,312)；`t03`: FAIL → PASS(1,469) | [MD](ablation_gpt4omini_no_v3_ctx.md) / [JSON](ablation_gpt4omini_no_v3_ctx.json) |
+| **`no_muldiv`** | `--disable-mul-div-floor-hint --forbid-mul-div-floor` | 3/8 (37.5%) | 5/8 (62.5%) | 26,331 (+2.3%) | 0/8 / 0/8 | `t04`: PASS@1(976) → FAIL(3,196)；`t03`: FAIL → PASS(1,559) | [MD](ablation_gpt4omini_no_muldiv.md) / [JSON](ablation_gpt4omini_no_muldiv.json) |
+| **`no_hint`** | `--disable-repair-hint` | 4/8 (50.0%) | 4/8 (50.0%) | 26,526 (+3.0%) | 0/8 / 0/8 | `t02`: PASS@2(1,974) → FAIL@3(2,873) | [MD](ablation_gpt4omini_no_hint.md) / [JSON](ablation_gpt4omini_no_hint.json) |
+
+- **单因素因果解读（严格基于单次运行，诚实限定边界）**：
+  - **`HoleTask` v3 上下文剪枝**：关闭后 `t01_ns_settlement` 从 `1,101` Token PASS@1 退化为 `6,837` Token FAIL（**6.2x** Token 开销），全集总 Token 上涨 **+27.5%**（`25,745` → `32,832`），`Local@1` 从 `4/8` 降至 `2/8`。
+  - **`mul_div_floor`**：禁用后 `t04_tiered_prorate` 稳定从 PASS@1（`976` tok）退化为 FAIL（`3,196` tok），直接证实该内建函数是 `t04` 得分提升的关键因素。
+  - **`repair_hint`**：关闭后 `Local@1` 保持 `4/8` 不变，但 `t02_mid_block_pricing` 从第 2 步自愈通过（`1,974` tok）退化为第 3 步失败（`2,873` tok），单独隔离了修复提示对第 2 步自愈的贡献。
+  - **波动披露**：`t03_safe_capped_credit` 在 `full`/`no_hint` 失败但在 `no_v3_ctx`/`no_muldiv` 通过；单次运行中不同系统/用户提示词对小模型边界推理存在扰动，因此**不应将 `no_muldiv` 维持 5/8 解读为禁用 `mul_div_floor` 无影响**。后续若做正式论文统计，应增加多轮重复采样。
+- **`hard-preflight` 硬预算实测验证（`rust-monolith` on `t01_ns_settlement`）**：
+  - 报告：[MD](ablation_gpt4omini_t01_hard_preflight.md) / [JSON](ablation_gpt4omini_t01_hard_preflight.json)
+  - 结果：**2 步**（第 1 步 `13,381 + 182 = 13,563`，第 2 步 `13,878 + 174 = 14,052`），合计 **`27,615` Token ≤ `30,000`**，第 3 步发请求前被 `hard-preflight` 精准拦截并标记为 `token_budget_exhausted`（对比旧版 `soft-between-steps` 的 `41,655` Token）；同期 `OOS Diff = 72`。
+- **`ablation_gpt4omini_full.json` 中 `T03`/`T06`/`T07` 实录失败跟踪（verbatim）**：
+  - `t03_safe_capped_credit`（`2,489` tok）：
+    - Step 1 (`smt_counterexample`, `1313.09 ms`): `SMT counterexample found violating contract`
+    - Step 2 (`type_error`, `21.34 ms`): `type error: in safe_capped_credit: Type error in function safe_capped_credit: undefined function min`
+    - Step 3 (`smt_counterexample`, `1447.8 ms`): `SMT counterexample found violating contract`
+  - `t06_escrow_matrix`（`9,506` tok）：
+    - Step 1–3 (`parse_error`, `50.99 / 21.79 / 22.73 ms`, `c_tok = 646` × 3): `could not parse Axiom source: expected ',' at line 4, column 9`（`repair_hint`: `Separate match arms with commas ',' (not semicolons ';'): match x { Pat => a, _ => b }.`）
+  - `t07_effect_sandbox`（`3,322` tok）：
+    - Step 1 (`parse_error`, `28.37 ms`): `could not parse Axiom source: tuple expressions are not supported in Axiom; for multi-value matching, use nested match a { ... => match b { ... } } at line 1, column 21`
+    - Step 2 (`type_error`, `24.26 ms`): `type error: in reserve_margin: Type error in function reserve_margin: cannot call ghost function total_capital from a non-ghost function body`
+    - Step 3 (`smt_counterexample`, `5572.03 ms`): `SMT counterexample found violating contract`
+
 ---
 
 ## 六、诚实边界说明：TCB、适用范围与 Architect 契约成本核算

@@ -1201,3 +1201,139 @@ fn bounded_seq_refutation_unrolls_nested_quantifier_oob_quantifier_free() {
         "expected failed IndexOutOfBounds obligation, got {obs:?}"
     );
 }
+
+#[test]
+fn seq_indexing_lemma_emitted_for_if_and_bare_ok_push() {
+    require_z3();
+    let src = r#"
+        type RegisterError =
+            | CapacityFull
+            | InvalidId
+            | InvalidBalance
+
+        type Account = {
+            id: Int,
+            balance: Decimal,
+        } invariant {
+            id > 0,
+            balance >= 0.0d,
+            balance <= 1000000000.0d,
+        }
+
+        ghost fn push_indexing_identity(xs: List<Account>, acc: Account) -> Bool {
+            forall i in 0..len(push(xs, acc)) {
+                if i < len(xs) {
+                    push(xs, acc)[i] == xs[i]
+                } else {
+                    push(xs, acc)[i] == acc
+                }
+            }
+        }
+
+        fn register_account(accounts: List<Account>, new_id: Int, init_balance: Decimal, max_len: Int) -> Result<List<Account>, RegisterError>
+            requires {
+                len(accounts) < 1000000,
+                max_len >= 0,
+                max_len <= 1000000,
+                (new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => push_indexing_identity(accounts, Account { id: new_id, balance: init_balance }),
+            }
+            ensures {
+                (len(accounts) >= max_len) => (result == Err(RegisterError.CapacityFull)),
+                (len(accounts) < max_len && new_id <= 0) => (result == Err(RegisterError.InvalidId)),
+                (len(accounts) < max_len && new_id > 0 && (init_balance < 0.0d || init_balance > 1000000000.0d)) => (result == Err(RegisterError.InvalidBalance)),
+                (len(accounts) < max_len && new_id > 0 && init_balance >= 0.0d && init_balance <= 1000000000.0d) => (result is Ok && match result {
+                    Ok(updated) => len(updated) == len(accounts) + 1 && updated[len(accounts)].id == new_id && updated[len(accounts)].balance == init_balance && (forall i in 0..len(accounts) { updated[i] == accounts[i] }),
+                    Err(_) => false,
+                }),
+            }
+        {
+            if len(accounts) >= max_len {
+                Err(RegisterError.CapacityFull)
+            } else if new_id <= 0 {
+                Err(RegisterError.InvalidId)
+            } else if init_balance < 0.0d || init_balance > 1000000000.0d {
+                Err(RegisterError.InvalidBalance)
+            } else {
+                Ok(push(accounts, Account { id: new_id, balance: init_balance }))
+            }
+        }
+    "#;
+    let module = parse_module(src).expect("parse register_account module");
+    let func = module
+        .functions
+        .iter()
+        .find(|f| f.name == "register_account")
+        .unwrap();
+    let structured = generate_structured_smtlib2_with_module(func, Some(&module))
+        .expect("generate structured query for register_account");
+    assert!(
+        structured.preamble.contains(
+            "(= (seq.len (__ax_Res____ax_List__Account__end__sep__RegisterError__end__Ok__f0 result)) (+ (seq.len accounts) 1))"
+        ),
+        "expected guarded seq.len lemma for bare Ok(push(...)) inside if/else, got preamble:\n{}",
+        structured.preamble
+    );
+    assert!(
+        structured.preamble.contains(
+            "(seq.nth (__ax_Res____ax_List__Account__end__sep__RegisterError__end__Ok__f0 result)"
+        ),
+        "expected guarded seq.nth lemma for bare Ok(push(...)) inside if/else, got preamble:\n{}",
+        structured.preamble
+    );
+
+    let (res, obs) = verify_function_with_obligations(func, &module);
+    assert!(
+        res.is_proved(),
+        "expected register_account Proved, got {res:?}, obs={obs:?}"
+    );
+}
+
+#[test]
+fn seq_indexing_lemma_emitted_for_direct_list_if_branches() {
+    require_z3();
+    let src = r#"
+        fn push_choice(xs: List<Int>, pick_one: Bool) -> List<Int>
+            requires {
+                len(xs) < 1000000,
+            }
+            ensures {
+                len(result) == len(xs) + 1,
+                pick_one => result[len(xs)] == 1,
+                (!pick_one) => result[len(xs)] == 2,
+                forall i in 0..len(xs) { result[i] == xs[i] },
+            }
+        {
+            if pick_one { push(xs, 1) } else { push(xs, 2) }
+        }
+    "#;
+    let module = parse_module(src).expect("parse push_choice module");
+    let func = &module.functions[0];
+    let structured = generate_structured_smtlib2_with_module(func, Some(&module))
+        .expect("generate structured query for push_choice");
+    assert!(
+        structured
+            .preamble
+            .contains("(= (seq.len result) (+ (seq.len xs) 1))"),
+        "expected guarded seq.len lemma for direct List<Int> if/else, got preamble:\n{}",
+        structured.preamble
+    );
+    assert!(
+        structured
+            .preamble
+            .contains("(= (seq.nth result (seq.len xs)) 1)"),
+        "expected guarded seq.nth lemma for then branch, got preamble:\n{}",
+        structured.preamble
+    );
+    assert!(
+        structured
+            .preamble
+            .contains("(= (seq.nth result (seq.len xs)) 2)"),
+        "expected guarded seq.nth lemma for else branch, got preamble:\n{}",
+        structured.preamble
+    );
+    let (res, obs) = verify_function_with_obligations(func, &module);
+    assert!(
+        res.is_proved(),
+        "expected push_choice Proved, got {res:?}, obs={obs:?}"
+    );
+}
