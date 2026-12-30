@@ -1130,7 +1130,13 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
 
 fn fresh_list_name(ctx: &TranspileContext<'_>) -> String {
     let mut list = "__axiom_list".to_owned();
-    while ctx.type_env.lookup(&list).is_some() {
+    while ctx.type_env.lookup(&list).is_some()
+        || ctx.module.functions.iter().any(|f| f.name == list)
+        || ctx
+            .current_effects
+            .iter()
+            .any(|e| camel_to_snake(e) == list)
+    {
         list.push('_');
     }
     list

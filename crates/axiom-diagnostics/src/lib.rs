@@ -440,12 +440,6 @@ fn diagnose_module_impl(
                                     .get(*idx)
                                     .map(|clause| format!("ensures: {}", format_expr(clause))),
                                 _ => Some(ob.description.clone()),
-                            })
-                            .or_else(|| {
-                                function
-                                    .ensures
-                                    .first()
-                                    .map(|clause| format!("ensures: {}", format_expr(clause)))
                             });
                         DiagnosticReport {
                             status: DiagnosticStatus::ContractViolation,

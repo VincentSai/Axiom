@@ -109,3 +109,17 @@ fn dependencies_known(module: &Module) -> bool {
     }
     known
 }
+
+#[test]
+fn editor_rechecks_if_solver_provenance_changes() {
+    let mut editor = EditorDiagnostics::default();
+    let module =
+        axiom_parser::parse_module("fn id(x: Int) -> Int ensures { result == x } { x }").unwrap();
+    let (_, first) = editor.update(&module, "profile");
+    assert_eq!(first, 1);
+    let (_, unchanged) = editor.update(&module, "profile");
+    assert_eq!(unchanged, 0);
+    editor.previous.as_mut().unwrap().solver.sha256 = None;
+    let (_, refreshed) = editor.update(&module, "profile");
+    assert_eq!(refreshed, 1);
+}

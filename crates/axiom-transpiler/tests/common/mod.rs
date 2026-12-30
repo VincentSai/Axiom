@@ -408,5 +408,10 @@ pub fn assert_panicked_with(
 /// Extracts an exact integer counterexample binding from Z3's scalar `CounterExample` map.
 /// Falls back to `default` when Z3 did not emit that symbol (e.g. unconstrained or Seq-sorted).
 pub fn ce_i64(ce: &CounterExample, key: &str, default: i64) -> i64 {
-    ce.exact_i64(key).unwrap_or(default)
+    if ce.assignments().contains_key(key) {
+        ce.exact_i64(key)
+            .unwrap_or_else(|| panic!("non-replayable input {key} in {ce}"))
+    } else {
+        default
+    }
 }

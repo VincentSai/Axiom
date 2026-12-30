@@ -65,3 +65,38 @@ fn batch_ordered_match_lemmas_follow_from_the_body_alone() {
     assert!(sealed.verify_post_integrity());
     assert!(checked >= 3, "{}", query.preamble);
 }
+
+#[test]
+fn batch_rejects_functions_from_a_different_module_snapshot() {
+    let old = axiom_parser::parse_module("fn same() -> Bool ensures { result } { true }").unwrap();
+    let new=axiom_parser::parse_module("fn same() -> Bool ensures { result } { 1.0 == 1.0 } fn added() -> Bool ensures { result } { true }").unwrap();
+    let results =
+        verify_module_with_obligations(&old, &new.functions.iter().collect::<Vec<_>>(), false, 0);
+    for (_, result, _, _) in results {
+        assert!(matches!(result, SmtResult::Skipped(_)), "{result:?}");
+    }
+}
+
+#[test]
+fn nested_match_witnesses_keep_all_failed_obligations() {
+    let module=axiom_parser::parse_module("fn choose(b: Option<Bool>, outer: Bool) -> Option<List<Int>>
+        ensures { match result { Some(xs) => len(xs) == 2, None => true }, match result { Some(xs) => len(xs) <= 2, None => true } }
+        { if outer { match b { Some(true) => Option.Some(push([1,2],3)), Some(_) => Option.Some(push([1],2)), None => Option.None } } else { Option.None } }").unwrap();
+    let f = &module.functions[0];
+    let results = verify_module_with_obligations(&module, &[f], false, 0);
+    let (_, res, obs, _) = &results[0];
+    assert!(matches!(res, SmtResult::CounterExample(_)), "{results:?}");
+    assert_eq!(
+        obs.iter()
+            .filter(|ob| matches!(ob.outcome, axiom_smt::ObligationOutcome::Failed { .. }))
+            .count(),
+        2,
+        "{obs:?}"
+    );
+    for result in [
+        axiom_smt::verify_function_in_module(f, &module),
+        axiom_smt::verify_function_with_z3(f).unwrap(),
+    ] {
+        assert!(matches!(result, SmtResult::CounterExample(_)), "{result:?}");
+    }
+}

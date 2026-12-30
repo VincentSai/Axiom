@@ -88,7 +88,12 @@ fn verify_all_non_ghost_contracted(module: &Module) {
 }
 
 fn ce_i64(ce: &axiom_smt::CounterExample, key: &str, default: i64) -> i64 {
-    ce.exact_i64(key).unwrap_or(default)
+    if ce.assignments().contains_key(key) {
+        ce.exact_i64(key)
+            .unwrap_or_else(|| panic!("non-replayable input {key} in {ce}"))
+    } else {
+        default
+    }
 }
 
 fn ref_dec_mul(a: i64, b: i64) -> i64 {

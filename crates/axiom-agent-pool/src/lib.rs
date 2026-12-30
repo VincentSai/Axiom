@@ -126,6 +126,44 @@ impl SubmitOutcomeDto {
 }
 
 impl SubmitOutcome {
+    fn cascade_failure(
+        report: axiom_smt::cascade::CascadeVerificationReport,
+        mut cas_events: Vec<CasEvent>,
+    ) -> Self {
+        // Select the first failed function in source order, preferring a concrete
+        // counterexample. Pending dependents are never representative failures.
+        let first = report
+            .failures
+            .iter()
+            .filter_map(|f| report.results.get(&f.function_name))
+            .min_by_key(|result| !matches!(result, SmtResult::CounterExample(_)))
+            .cloned()
+            .unwrap_or_else(|| SmtResult::Unknown("cascade verification failed".into()));
+        cas_events.push(CasEvent::CascadeVerificationFailed {
+            failed_functions: report
+                .failures
+                .iter()
+                .map(|f| f.function_name.clone())
+                .collect(),
+            reasons: report
+                .failures
+                .iter()
+                .map(|f| format!("{} -> {}: {}", f.trigger_symbol, f.function_name, f.reason))
+                .collect(),
+        });
+        Self {
+            smt_result: first,
+            cas_events,
+            upgraded_to_verified: false,
+            conflict_report: None,
+            failed_obligations: report
+                .failures
+                .into_iter()
+                .flat_map(|f| f.failed_obligations)
+                .collect(),
+        }
+    }
+
     pub fn to_dto(&self, hole_id: &str) -> SubmitOutcomeDto {
         let (status, proved, solver, version, obligations_checked, counter_example, reason) =
             match &self.smt_result {
@@ -965,47 +1003,7 @@ impl AgentTaskPool {
             verify_dependent_closure(&candidate_module, &[&envelope.target_function]);
 
         if cascade_report.has_failures() {
-            let failed_funcs: Vec<String> = cascade_report
-                .failures
-                .iter()
-                .map(|f| f.function_name.clone())
-                .collect();
-            let failure_reasons: Vec<String> = cascade_report
-                .failures
-                .iter()
-                .map(|f| format!("{} -> {}: {}", f.trigger_symbol, f.function_name, f.reason))
-                .collect();
-            let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
-                .failures
-                .iter()
-                .flat_map(|f| f.failed_obligations.iter().cloned())
-                .collect();
-            cas_events.push(CasEvent::CascadeVerificationFailed {
-                failed_functions: failed_funcs,
-                reasons: failure_reasons,
-            });
-
-            let representative_result = cascade_report
-                .results
-                .values()
-                .find(|r| matches!(r, SmtResult::CounterExample(_)))
-                .cloned()
-                .or_else(|| {
-                    cascade_report
-                        .results
-                        .values()
-                        .find(|r| !r.is_proved())
-                        .cloned()
-                })
-                .unwrap_or(SmtResult::Unknown("cascade verification failed".into()));
-
-            return Ok(SubmitOutcome {
-                smt_result: representative_result,
-                cas_events,
-                upgraded_to_verified: false,
-                conflict_report: None,
-                failed_obligations: cascade_failed_obligations,
-            });
+            return Ok(SubmitOutcome::cascade_failure(cascade_report, cas_events));
         }
 
         let expected_root = envelope.base_root_hash.clone();
@@ -1106,49 +1104,7 @@ impl AgentTaskPool {
                     verify_dependent_closure(&rebased_module, &[&envelope.target_function]);
 
                 if cascade_report.has_failures() {
-                    let failed_funcs: Vec<String> = cascade_report
-                        .failures
-                        .iter()
-                        .map(|f| f.function_name.clone())
-                        .collect();
-                    let failure_reasons: Vec<String> = cascade_report
-                        .failures
-                        .iter()
-                        .map(|f| {
-                            format!("{} -> {}: {}", f.trigger_symbol, f.function_name, f.reason)
-                        })
-                        .collect();
-                    let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
-                        .failures
-                        .iter()
-                        .flat_map(|f| f.failed_obligations.iter().cloned())
-                        .collect();
-                    cas_events.push(CasEvent::CascadeVerificationFailed {
-                        failed_functions: failed_funcs,
-                        reasons: failure_reasons,
-                    });
-
-                    let representative_result = cascade_report
-                        .results
-                        .values()
-                        .find(|r| matches!(r, SmtResult::CounterExample(_)))
-                        .cloned()
-                        .or_else(|| {
-                            cascade_report
-                                .results
-                                .values()
-                                .find(|r| !r.is_proved())
-                                .cloned()
-                        })
-                        .unwrap_or(SmtResult::Unknown("cascade verification failed".into()));
-
-                    return Ok(SubmitOutcome {
-                        smt_result: representative_result,
-                        cas_events,
-                        upgraded_to_verified: false,
-                        conflict_report: None,
-                        failed_obligations: cascade_failed_obligations,
-                    });
+                    return Ok(SubmitOutcome::cascade_failure(cascade_report, cas_events));
                 }
 
                 let rebased_envelope = TaskEnvelope {

@@ -809,3 +809,35 @@ fn exact_models_render_in_text_and_sarif() {
         );
     }
 }
+
+#[test]
+fn exact_model_names_only_inputs_and_matches_reported_clause() {
+    let dir = TestDir::new("separate-models");
+    let path=dir.write("multiple.ax","type Account = { balance: Decimal }
+        fn different(x: Int) -> Int requires { x == 0 || x == 1 } ensures { result == 0, result == 1 } { x }
+        fn account(n: Decimal) -> Account requires { n == 1.234567d } ensures { result.balance == 0.0d } { Account { balance: n } }");
+    let out = run_axiom(&["verify", "--json", "--strict", path_str(&path)]);
+    let reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    for report in reports {
+        let first = report["obligations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|ob| ob["outcome"].get("Failed"))
+            .unwrap();
+        assert_eq!(
+            report["counter_example_exact"], first["counter_example_exact"],
+            "{report}"
+        );
+        assert_eq!(
+            report["counter_example_exact"].as_object().unwrap().len(),
+            1,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn list_temporary_cannot_shadow_a_called_function() {
+    check_rust_profiles(&TestDir::new("list-fn"),"fn __axiom_list() -> Int { 7 } fn create() -> List<Int> ensures { len(result) == 2 } { push([1],__axiom_list()) }","assert_eq!(create(),vec![1,7]);");
+}

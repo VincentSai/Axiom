@@ -760,3 +760,50 @@ fn helper(x: Int) -> Int {
         .expect_err("module-escape replacement must fail closed");
     assert!(matches!(err_escape, PoolError::Parse(_)));
 }
+
+#[test]
+fn exact_feedback_preserves_independent_inputs_in_the_next_request() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key = "AXIOM_TEST_REPLAY_KEY";
+    let _guard = EnvVarGuard::set(key, "local-replay-test-secret");
+    let (base_url, server) = spawn_mock_server(vec![
+        MockResponse::json(200, "OK", &openai_chat_reply("1")),
+        MockResponse::json(200, "OK", &openai_chat_reply("0")),
+    ]);
+    let mut pool = AgentTaskPool::from_source(
+        "fn repair(x: Int, money: Decimal) -> Int
+        requires { x == 9007199254740993 || x == -9007199254740993, money == -1.234567d }
+        ensures { result == 0 || x > 0, result == 0 || x < 0 } { ?body }",
+    )
+    .unwrap();
+    let outcome = solve_and_heal_with_config(
+        &mut pool,
+        "body",
+        &SolveConfig {
+            engine: "openai-compat".into(),
+            model: Some("test".into()),
+            base_url: Some(base_url),
+            api_key_env: Some(key.into()),
+            temperature: Some(0.0),
+            timeout_secs: 15,
+            max_steps: 2,
+        },
+    )
+    .unwrap();
+    assert!(outcome.success);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(!prompt.contains("local-replay-test-secret"));
+    let (_, failed) = prompt.split_once("repair::ensures_0").unwrap();
+    let (first, second) = failed.split_once("repair::ensures_1").unwrap();
+    assert!(
+        first.contains("x = -9007199254740993 (Int)")
+            && second.contains("x = 9007199254740993 (Int)"),
+        "{prompt}"
+    );
+    for ob in [first, second] {
+        assert!(ob.contains("money = -1234567 (DecimalMicros)"));
+    }
+}

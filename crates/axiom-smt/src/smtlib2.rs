@@ -918,6 +918,9 @@ fn visit_seq_match_arms(
             }
         }
         emit(&arm.body, &guard, &types, &scoped);
+        // Retain nested path probes, but discard branch-local bindings.
+        ctx.seq_witness_paths
+            .replace(scoped.seq_witness_paths.into_inner());
         let Some(test) = test else { break };
         path = Some(and(path.as_deref(), &format!("(not {test})")));
     }

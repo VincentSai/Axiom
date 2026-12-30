@@ -211,13 +211,12 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
             Err(e) => return SmtResult::Unknown(format!("failed to seal solver binary: {e}")),
         };
 
-        let (smt2_query, num_obligations) =
-            match generate_smtlib2_with_module_and_obligations(func, Some(module)) {
-                Ok(res) => res,
-                Err(err) => {
-                    return SmtResult::Skipped(format!("SMT encoding unsupported: {err}"));
-                }
-            };
+        let structured = match generate_structured_smtlib2_with_module(func, Some(module)) {
+            Ok(res) => res,
+            Err(err) => {
+                return SmtResult::Skipped(format!("SMT encoding unsupported: {err}"));
+            }
+        };
 
         // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
         match obligations::check_requires_well_formedness_with_runner(
@@ -243,7 +242,12 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
             return vacuity_err;
         }
 
-        return match run_z3_query(&sealed_solver.sealed_path, &smt2_query) {
+        let num_obligations = structured.obligations.len();
+        return match obligations::query_with_match_witnesses(&structured, &mut |q| {
+            run_z3_query(&sealed_solver.sealed_path, q)
+        })
+        .0
+        {
             Ok(Z3Result::Unsat) => {
                 // 复核密封沙箱副本完整性
                 if !sealed_solver.verify_post_integrity() {
@@ -310,9 +314,14 @@ pub fn verify_function_with_z3(func: &FunctionDecl) -> Result<SmtResult, String>
         return Ok(vacuity_err);
     }
 
-    let (smt2_query, num_obligations) = generate_smtlib2_and_obligations(func)?;
+    let structured = generate_structured_smtlib2_with_module(func, None)?;
+    let num_obligations = structured.obligations.len();
 
-    match run_z3_query(&sealed_solver.sealed_path, &smt2_query)? {
+    match obligations::query_with_match_witnesses(&structured, &mut |q| {
+        run_z3_query(&sealed_solver.sealed_path, q)
+    })
+    .0?
+    {
         Z3Result::Unsat => {
             if !sealed_solver.verify_post_integrity() {
                 return Ok(SmtResult::Unknown(

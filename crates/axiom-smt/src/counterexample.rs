@@ -56,35 +56,47 @@ impl CounterExample {
     }
 
     pub(crate) fn with_types(mut self, func: &FunctionDecl, module: Option<&Module>) -> Self {
+        let mut inputs = Assignments::new();
         for p in &func.params {
-            self.annotate(&p.name, &p.ty, module, 0);
+            self.collect_input(&p.name, &p.ty, module, 0, &mut inputs);
         }
-        self.legacy.take();
-        self
+        Self::from_model(inputs)
     }
 
-    fn annotate(&mut self, name: &str, ty: &Type, module: Option<&Module>, depth: usize) {
+    fn collect_input(
+        &mut self,
+        name: &str,
+        ty: &Type,
+        module: Option<&Module>,
+        depth: usize,
+        inputs: &mut Assignments,
+    ) {
         if let (Type::Custom(id), Some(m)) = (ty, module) {
             if depth < m.types.len() {
                 if let Some(TypeDef::Record { fields, .. }) = m
                     .types
                     .iter()
-                    .find(|t| matches!(t,TypeDef::Record{name,..} if name==id))
+                    .find(|t| matches!(t, TypeDef::Record { name, .. } if name == id))
                 {
                     for f in fields {
-                        self.annotate(&format!("{name}_{}", f.name), &f.ty, module, depth + 1);
+                        self.collect_input(
+                            &format!("{name}_{}", f.name),
+                            &f.ty,
+                            module,
+                            depth + 1,
+                            inputs,
+                        );
                     }
                     return;
                 }
             }
         }
-        let value = self
-            .values
-            .entry(name.into())
-            .or_insert(ModelValue::Unavailable);
-        if let (Type::Decimal, ModelValue::Int(s)) = (ty, &*value) {
-            *value = ModelValue::DecimalMicros(s.clone());
-        }
+        let value = match (ty, self.values.remove(name)) {
+            (Type::Decimal, Some(ModelValue::Int(s))) => ModelValue::DecimalMicros(s),
+            (_, Some(v)) => v,
+            (_, None) => ModelValue::Unavailable,
+        };
+        inputs.insert(name.into(), value);
     }
 }
 

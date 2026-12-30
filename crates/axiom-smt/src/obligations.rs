@@ -65,37 +65,51 @@ fn check_with_capabilities(
     module: &Module,
     cap_map: &ModuleCapabilityMap,
 ) -> Option<String> {
-    if let Some(summary) = cap_map.get(&func.name) {
-        let has_effective_contracts =
-            summary.has_contracts || return_type_invariant_record_name(func, module).is_some();
-        if has_effective_contracts {
-            if summary.transitive_float_tainted {
-                return Some(
+    // A caller can supply a function from a different revision with the
+    // same name. Never apply this snapshot's capability summary to it.
+    let mut declarations = module.functions.iter().filter(|f| f.name == func.name);
+    if !declarations
+        .next()
+        .is_some_and(|f| std::ptr::eq(f, func) || f == func)
+        || declarations.next().is_some()
+    {
+        return Some(format!(
+            "function {} does not uniquely match the module snapshot",
+            func.name
+        ));
+    }
+    let Some(summary) = cap_map.get(&func.name) else {
+        return Some(format!("missing capability analysis for {}", func.name));
+    };
+    let has_effective_contracts =
+        summary.has_contracts || return_type_invariant_record_name(func, module).is_some();
+    if has_effective_contracts {
+        if summary.transitive_float_tainted {
+            return Some(
                     "floating-point arithmetic is not verified soundly under real theory (IEEE-754 divergence prevented)".into(),
                 );
-            }
-            if summary.transitive_has_unknown_external_callees {
-                return Some(
+        }
+        if summary.transitive_has_unknown_external_callees {
+            return Some(
                     "contracts cannot be verified soundly with unknown external function calls (fail-closed)".into(),
                 );
-            }
-            if let Err(err) = func.check_call_types(module) {
-                return Some(format!(
+        }
+        if let Err(err) = func.check_call_types(module) {
+            return Some(format!(
                     "call argument type mismatch cannot be soundly verified under current theory: {err}"
                 ));
-            }
-            if let Err(err) = func.check_return_type_soundness(module) {
-                return Some(format!(
-                    "return type mismatch cannot be soundly verified under current theory: {err}"
-                ));
-            }
-            for callee_name in &summary.transitive_callees {
-                if let Some(callee_fn) = module.functions.iter().find(|f| &f.name == callee_name) {
-                    if let Err(err) = callee_fn.check_return_type_soundness(module) {
-                        return Some(format!(
+        }
+        if let Err(err) = func.check_return_type_soundness(module) {
+            return Some(format!(
+                "return type mismatch cannot be soundly verified under current theory: {err}"
+            ));
+        }
+        for callee_name in &summary.transitive_callees {
+            if let Some(callee_fn) = module.functions.iter().find(|f| &f.name == callee_name) {
+                if let Err(err) = callee_fn.check_return_type_soundness(module) {
+                    return Some(format!(
                             "callee `{callee_name}` return type mismatch cannot be soundly verified: {err}"
                         ));
-                    }
                 }
             }
         }
@@ -509,6 +523,46 @@ pub fn check_requires_well_formedness_with_runner(
     }
 }
 
+/// Restricted queries may only provide counterexamples. Keep their models
+/// separate for the per-obligation pass. A proof always requires the full query.
+pub(crate) fn query_with_match_witnesses(
+    structured: &StructuredSmtQuery,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+) -> (
+    Result<Z3Result, String>,
+    std::collections::HashMap<String, CounterExample>,
+) {
+    let mut witnesses = std::collections::HashMap::new();
+    let mut first = None;
+    if !structured.seq_witness_paths.is_empty() {
+        for ob in &structured.obligations {
+            if !matches!(ob.kind, ObligationKind::EnsuresClause(_)) {
+                continue;
+            }
+            for path in &structured.seq_witness_paths {
+                let q = format!(
+                    "{}\n(assert {path})\n(assert (not {}))\n(check-sat)\n(get-model)\n",
+                    structured.preamble, ob.smt_expr
+                );
+                match run_query(&q) {
+                    Ok(Z3Result::Sat(ce)) => {
+                        first.get_or_insert_with(|| ce.clone());
+                        witnesses.insert(ob.id.clone(), ce);
+                        break;
+                    }
+                    Ok(Z3Result::Unsat | Z3Result::Unknown(_)) => {}
+                    Err(err) => return (Err(err), witnesses),
+                }
+            }
+        }
+    }
+    let result = match first {
+        Some(ce) => Ok(Z3Result::Sat(ce)),
+        None => run_query(&structured.combined_query),
+    };
+    (result, witnesses)
+}
+
 fn verify_function_with_obligations_runner(
     func: &FunctionDecl,
     module: &Module,
@@ -642,53 +696,10 @@ fn verify_function_with_obligations_runner(
         }
     }
 
-    // A restricted path can only refute. Even if every probe is unsat the
-    // original unrestricted obligations still need a full proof.
-    for path in &structured.seq_witness_paths {
-        for ob in &structured.obligations {
-            if !matches!(ob.kind, ObligationKind::EnsuresClause(_)) {
-                continue;
-            }
-            let q = format!(
-                "{}\n(assert {path})\n(assert (not {}))\n(check-sat)\n(get-model)\n",
-                structured.preamble, ob.smt_expr
-            );
-            let probe = match run_query(&q) {
-                Ok(result) => result,
-                Err(e) => {
-                    return (
-                        SmtResult::Unknown(format!("match witness query failed: {e}")),
-                        reports,
-                    )
-                }
-            };
-            if let Z3Result::Sat(ce) = probe {
-                if verify_integrity && !sealed_solver.verify_post_integrity() {
-                    return (
-                        SmtResult::Unknown("sealed solver integrity check failed".into()),
-                        reports,
-                    );
-                }
-                reports.extend(structured.obligations.iter().map(|item| ObligationReport {
-                    id: item.id.clone(),
-                    kind: item.kind.clone(),
-                    description: item.description.clone(),
-                    outcome: if item.id == ob.id {
-                        ObligationOutcome::Failed {
-                            counter_example: ce.clone(),
-                        }
-                    } else {
-                        ObligationOutcome::Skipped("counterexample on a reachable match arm".into())
-                    },
-                }));
-                return (SmtResult::CounterExample(ce), reports);
-            }
-        }
-    }
-
     // 3. Combined whole-function query (fast path: 1 Z3 call proves all obligations)
     let num_obligations = structured.obligations.len();
-    match run_query(&structured.combined_query) {
+    let (result, mut witnesses) = query_with_match_witnesses(&structured, run_query);
+    match result {
         Ok(Z3Result::Unsat) => {
             if verify_integrity && !sealed_solver.verify_post_integrity() {
                 return (
@@ -725,7 +736,11 @@ fn verify_function_with_obligations_runner(
                     "{}\n; Single Obligation: {}\n(assert (not {}))\n\n(check-sat)\n(get-model)\n",
                     structured.preamble, ob.id, ob.smt_expr
                 );
-                let outcome = match run_query(&single_query) {
+                let isolated = match witnesses.remove(&ob.id) {
+                    Some(model) => Ok(Z3Result::Sat(model)),
+                    None => run_query(&single_query),
+                };
+                let outcome = match isolated {
                     Ok(Z3Result::Unsat) => ObligationOutcome::Proved,
                     Ok(Z3Result::Sat(ob_ce)) => ObligationOutcome::Failed {
                         counter_example: ob_ce,
@@ -759,7 +774,16 @@ fn verify_function_with_obligations_runner(
                     reports,
                 );
             }
-            (SmtResult::CounterExample(ce), reports)
+            // The diagnostic names the first concrete failing obligation.
+            // Its isolated model may differ from the aggregate SAT model.
+            let representative = reports
+                .iter()
+                .find_map(|r| match &r.outcome {
+                    ObligationOutcome::Failed { counter_example } => Some(counter_example.clone()),
+                    _ => None,
+                })
+                .unwrap_or(ce);
+            (SmtResult::CounterExample(representative), reports)
         }
         Ok(Z3Result::Unknown(reason)) => {
             // Slow path: try each obligation individually in case only one timed out / is non-linear
