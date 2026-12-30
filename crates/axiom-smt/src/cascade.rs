@@ -10,7 +10,6 @@ use axiom_ast::analysis::CallGraph;
 use axiom_ast::Module;
 use serde::{Deserialize, Serialize};
 
-use crate::smtlib2::is_uncontracted_ghost_helper;
 use crate::{verify_module_with_obligations, ObligationOutcome, ObligationReport, SmtResult};
 
 /// 级联验证报告
@@ -93,14 +92,7 @@ pub fn verify_dependent_closure(
     let mut ready_funcs = Vec::new();
 
     for func in &module.functions {
-        let has_return_invariant = !module
-            .expand_record_invariants_for_var("result", &func.return_type)
-            .is_empty();
-        let is_contracted = func.has_contracts() || has_return_invariant;
-        if closure.contains(&func.name)
-            && is_contracted
-            && !is_uncontracted_ghost_helper(func, module)
-        {
+        if closure.contains(&func.name) && module.has_effective_contracts(func) {
             report.verified_functions.push(func.name.clone());
 
             let is_downstream = !changed_symbols.contains(&func.name.as_str());
@@ -124,7 +116,7 @@ pub fn verify_dependent_closure(
         if !result.is_proved() {
             let reason = match &result {
                 SmtResult::CounterExample(ce) => {
-                    format!("SMT counterexample found: {ce:?}")
+                    format!("SMT counterexample found: {ce}")
                 }
                 SmtResult::VacuousContract { reason } => {
                     format!("vacuous contract: {reason}")

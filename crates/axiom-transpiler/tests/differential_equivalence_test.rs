@@ -87,21 +87,8 @@ fn verify_all_non_ghost_contracted(module: &Module) {
     }
 }
 
-fn ce_i64(ce: &HashMap<String, f64>, key: &str, default: i64) -> i64 {
-    match ce.get(key) {
-        Some(&v) => {
-            assert!(
-                v.is_finite() && v.fract() == 0.0,
-                "expected exact integer counterexample for `{key}`, got {v} in {ce:?}"
-            );
-            assert!(
-                v >= i64::MIN as f64 && v <= i64::MAX as f64,
-                "counterexample `{key}` = {v} out of i64 range in {ce:?}"
-            );
-            v as i64
-        }
-        None => default,
-    }
+fn ce_i64(ce: &axiom_smt::CounterExample, key: &str, default: i64) -> i64 {
+    ce.exact_i64(key).unwrap_or(default)
 }
 
 fn ref_dec_mul(a: i64, b: i64) -> i64 {
@@ -677,7 +664,7 @@ fn differential_z3_counterexamples_trigger_rust_debug_assert_panics() {
     let module = parse_module(source).expect("buggy module must parse");
     let rust = transpile_to_rust(&module).expect("buggy module must transpile");
 
-    let mut ces: HashMap<&str, HashMap<String, f64>> = HashMap::new();
+    let mut ces: HashMap<&str, axiom_smt::CounterExample> = HashMap::new();
     for func in &module.functions {
         let res = verify_function_in_module(func, &module);
         match res {

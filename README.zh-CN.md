@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **状态**: `v1.3.2` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v16-holetask-v3-and-mul-div-floor` · **许可**: [MIT](LICENSE)
+> **状态**: `v1.3.2` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **许可**: [MIT](LICENSE)
 
 ---
 
@@ -57,7 +57,7 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 
 ## 稳定性与范围 (Stability & Scope 1.3.2)
 
-Axiom `v1.3.2` 提供多文件 `import "path.ax";` 与带别名模块命名空间（`import "path.ax" as Alias;`，两阶段规范化降级）、递归/嵌套/调用点/局部 Record 不变式、带类型前缀的 `Type { ...base, field: val }` 记录更新、`Enum(Record)` 载荷、结构相等 `Record == Record`、原生单态化 `Option<T>` / `Result<T, E>`（含 `Option<List<T>>` / `Result<List<T>, E>`）、基于 Z3 `Seq` 的有界 `List<T>` 与有界 `forall`/`exists` 量词及 `IndexOutOfBounds` 安全检查、双向 `let` 类型传播（`let xs = []; xs`、`let x = Option.None; x`）、独立 SMT-vs-Rust 差分可靠性测试（17 个测试）、持久并行 Z3 批处理验证（~14x 加速，批后执行 SHA-256 完整性校验）、`HoleTask` v3（含 `doc_comment` 提取、可达辅助函数剪枝、`mul_div_floor`）与 `parse_strict_expr` / 保留注释的 `pool solve --apply`、15 题 5 模型真实 LLM 自愈基准套件（[结果](examples/benchmark_llm/README.md)）、等预算 8 题 A/B 对照评测（`Rust + tests` vs. `Axiom + SMT`，[报告](examples/benchmark_ab_v13/REPORT.md)）、`if`-条件边界翻转变异检验（`--max-mutants`）、零 shim 独立 C-ABI 适配器（`--lang rust-adapter`，0 导出模块 Fail-Closed 拒绝）与 `--ts-bigint` TypeScript 绑定、无损注释保留格式化（`axiom fmt` 与 `axiom lsp`，`--check` 归一化 CRLF）、别名感知异步 LSP（`definition`、`completion`、`documentSymbol`、实时 `AX003`）、官方跨平台 GitHub Action（[`action.yml`](action.yml)，默认锁定 `v1.3.2`）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v16-holetask-v3-and-mul-div-floor`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
+Axiom `v1.3.2` 提供多文件 `import "path.ax";` 与带别名模块命名空间（`import "path.ax" as Alias;`，两阶段规范化降级）、递归/嵌套/调用点/局部 Record 不变式、带类型前缀的 `Type { ...base, field: val }` 记录更新、`Enum(Record)` 载荷、结构相等 `Record == Record`、原生单态化 `Option<T>` / `Result<T, E>`（含 `Option<List<T>>` / `Result<List<T>, E>`）、基于 Z3 `Seq` 的有界 `List<T>` 与有界 `forall`/`exists` 量词及 `IndexOutOfBounds` 安全检查、双向 `let` 类型传播（`let xs = []; xs`、`let x = Option.None; x`）、独立 SMT-vs-Rust 差分可靠性测试（17 个测试）、持久并行 Z3 批处理验证（~14x 加速，批后执行 SHA-256 完整性校验）、`HoleTask` v3（含 `doc_comment` 提取、可达辅助函数剪枝、`mul_div_floor`）与 `parse_strict_expr` / 保留注释的 `pool solve --apply`、15 题 5 模型真实 LLM 自愈基准套件（[结果](examples/benchmark_llm/README.md)）、等预算 8 题 A/B 对照评测（`Rust + tests` vs. `Axiom + SMT`，[报告](examples/benchmark_ab_v13/REPORT.md)）、`if`-条件边界翻转变异检验（`--max-mutants`）、零 shim 独立 C-ABI 适配器（`--lang rust-adapter`，0 导出模块 Fail-Closed 拒绝）与 `--ts-bigint` TypeScript 绑定、无损注释保留格式化（`axiom fmt` 与 `axiom lsp`，`--check` 归一化 CRLF）、别名感知异步 LSP（`definition`、`completion`、`documentSymbol`、实时 `AX003`）、官方跨平台 GitHub Action（[`action.yml`](action.yml)，默认锁定 `v1.3.2`）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
 
 `1.3.2` 有意聚焦于**纯函数、无递归、无 `Float` 的确定性核心**：IEEE-754 `Float`、`List<Float>`、`List<String>` 与递归/暂不支持载荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，未附契约的 `effect` 外壳与宿主 `effect` 实现位于 SMT 证明边界之外。
 

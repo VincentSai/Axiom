@@ -1,17 +1,16 @@
 //! Per-obligation verification reporting with fast-path batching.
 
-use axiom_ast::{FunctionDecl, Module};
+use axiom_ast::{capability::ModuleCapabilityMap, FunctionDecl, Module};
 use serde::{Deserialize, Serialize};
 
 use crate::falsification::{check_contract_strength_with_solver, FalsificationReport};
 use crate::internal_solver;
 use crate::smtlib2::{
-    collect_param_invariants, collect_return_invariants,
-    generate_bounded_seq_precondition_witness_queries, generate_bounded_seq_refutation_queries,
-    generate_precondition_check_smtlib2, generate_structured_requires_well_formedness_smtlib2,
-    generate_structured_smtlib2_with_module, is_uncontracted_ghost_helper,
-    return_type_invariant_record_name, weaken_query_to_qf_premises, GeneratedObligation,
-    StructuredSmtQuery,
+    collect_return_invariants, generate_bounded_seq_precondition_witness_queries,
+    generate_bounded_seq_refutation_queries, generate_precondition_check_smtlib2,
+    generate_structured_requires_well_formedness_smtlib2, generate_structured_smtlib2_with_module,
+    has_input_constraints, is_uncontracted_ghost_helper, return_type_invariant_record_name,
+    weaken_query_to_qf_premises, GeneratedObligation, StructuredSmtQuery,
 };
 use crate::z3_solver::{
     find_z3_executable, run_z3_query, SealedSolverBinary, Z3PersistentWorker, Z3Result,
@@ -35,7 +34,10 @@ pub enum ObligationKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ObligationOutcome {
     Proved,
-    Failed { counter_example: CounterExample },
+    Failed {
+        #[serde(flatten)]
+        counter_example: CounterExample,
+    },
     Unknown(String),
     Skipped(String),
 }
@@ -55,7 +57,14 @@ pub(crate) fn check_verification_preconditions(
     func: &FunctionDecl,
     module: &Module,
 ) -> Option<String> {
-    let cap_map = axiom_ast::capability::ModuleCapabilityMap::from_module(module);
+    check_with_capabilities(func, module, &ModuleCapabilityMap::from_module(module))
+}
+
+fn check_with_capabilities(
+    func: &FunctionDecl,
+    module: &Module,
+    cap_map: &ModuleCapabilityMap,
+) -> Option<String> {
     if let Some(summary) = cap_map.get(&func.name) {
         let has_effective_contracts =
             summary.has_contracts || return_type_invariant_record_name(func, module).is_some();
@@ -134,6 +143,10 @@ pub fn verify_function_with_obligations(
         );
     }
 
+    verify_internal(func, module)
+}
+
+fn verify_internal(func: &FunctionDecl, module: &Module) -> (SmtResult, Vec<ObligationReport>) {
     // Internal symbolic fallback (when Z3 is not installed)
     let ctx = internal_solver::SolverContext::from_module(module);
     let result = internal_solver::verify_with_internal_solver_context(func, Some(&ctx));
@@ -146,6 +159,7 @@ pub(crate) fn verify_function_with_obligations_using_solver(
     module: &Module,
     sealed_solver: &SealedSolverBinary,
     worker: &mut Z3PersistentWorker,
+    capabilities: &ModuleCapabilityMap,
     verify_integrity: bool,
 ) -> (SmtResult, Vec<ObligationReport>) {
     if is_uncontracted_ghost_helper(func, module) {
@@ -154,7 +168,7 @@ pub(crate) fn verify_function_with_obligations_using_solver(
             Vec::new(),
         );
     }
-    if let Some(skip_reason) = check_verification_preconditions(func, module) {
+    if let Some(skip_reason) = check_with_capabilities(func, module, capabilities) {
         return (SmtResult::Skipped(skip_reason), Vec::new());
     }
 
@@ -191,10 +205,46 @@ pub fn verify_module_with_obligations(
         return Vec::new();
     }
 
-    let z3_path = find_z3_executable();
-    let sealed_solver = match z3_path {
-        Some(ref path) => match SealedSolverBinary::seal_from_path(path) {
-            Ok(sealed) => Some(sealed),
+    VerificationBatch::prepare().verify(module, functions, check_strength, max_mutants)
+}
+
+/// A single-use batch. Editors can check provenance before choosing work,
+/// without a second hash of the original binary or a second solver lookup.
+pub struct VerificationBatch(Result<Option<SealedSolverBinary>, String>);
+
+impl VerificationBatch {
+    pub fn prepare() -> Self {
+        Self(
+            find_z3_executable()
+                .as_deref()
+                .map(SealedSolverBinary::seal_from_path)
+                .transpose(),
+        )
+    }
+
+    pub fn identity(&self) -> Option<crate::SolverIdentity> {
+        let sealed = self.0.as_ref().ok()?.as_ref()?;
+        Some(crate::SolverIdentity {
+            backend: "Microsoft Z3 (SMT-LIB2)".into(),
+            path: Some(sealed.source_path.to_string_lossy().into_owned()),
+            version: sealed.version.clone(),
+            sha256: Some(sealed.sha256.clone()),
+            available: true,
+        })
+    }
+
+    pub fn verify(
+        self,
+        module: &Module,
+        functions: &[&FunctionDecl],
+        check_strength: bool,
+        max_mutants: usize,
+    ) -> Vec<BatchVerificationEntry> {
+        if functions.is_empty() {
+            return Vec::new();
+        }
+        let sealed_solver = match self.0 {
+            Ok(solver) => solver,
             Err(e) => {
                 let msg = format!("failed to seal solver binary: {e}");
                 return functions
@@ -222,112 +272,139 @@ pub fn verify_module_with_obligations(
                     })
                     .collect();
             }
-        },
-        None => None,
-    };
+        };
 
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(4)
-        .min(functions.len());
+        // This borrow cannot outlive the immutable module snapshot or flow into a mutant.
+        let capabilities = &ModuleCapabilityMap::from_module(module);
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(functions.len());
 
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let results_mutex: std::sync::Mutex<Vec<Option<BatchVerificationEntry>>> =
-        std::sync::Mutex::new(vec![None; functions.len()]);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results_mutex: std::sync::Mutex<Vec<Option<BatchVerificationEntry>>> =
+            std::sync::Mutex::new(vec![None; functions.len()]);
 
-    std::thread::scope(|s| {
-        for _ in 0..worker_count {
-            let next_idx = &next_idx;
-            let results_mutex = &results_mutex;
-            let sealed_ref = sealed_solver.as_ref();
-            s.spawn(move || {
-                let mut persistent_worker = sealed_ref
-                    .and_then(|sealed| Z3PersistentWorker::spawn(&sealed.sealed_path, 10000).ok());
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                let next_idx = &next_idx;
+                let results_mutex = &results_mutex;
+                let sealed_ref = sealed_solver.as_ref();
+                s.spawn(move || {
+                    let mut persistent_worker = sealed_ref.and_then(|sealed| {
+                        Z3PersistentWorker::spawn(&sealed.sealed_path, 10000).ok()
+                    });
 
-                loop {
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= functions.len() {
-                        break;
-                    }
-                    let func = functions[idx];
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= functions.len() {
+                            break;
+                        }
+                        let func = functions[idx];
 
-                    let (res, obs, fals) = match (sealed_ref, persistent_worker.as_mut()) {
-                        (Some(sealed), Some(worker)) => {
-                            let (r, o) = verify_function_with_obligations_using_solver(
-                                func, module, sealed, worker, false,
-                            );
-                            let f = if check_strength {
-                                Some(check_contract_strength_with_solver(
+                        let (res, obs, fals) = match (sealed_ref, persistent_worker.as_mut()) {
+                            (Some(sealed), Some(worker)) => {
+                                let (r, o) = verify_function_with_obligations_using_solver(
                                     func,
                                     module,
-                                    max_mutants,
                                     sealed,
                                     worker,
-                                ))
-                            } else {
-                                None
-                            };
-                            (r, o, f)
-                        }
-                        _ => {
-                            let (r, o) = verify_function_with_obligations(func, module);
-                            let f = if check_strength {
-                                Some(crate::falsification::check_contract_strength_with_limit(
-                                    func,
-                                    module,
-                                    max_mutants,
-                                ))
-                            } else {
-                                None
-                            };
-                            (r, o, f)
-                        }
-                    };
+                                    capabilities,
+                                    false,
+                                );
+                                let f = if check_strength {
+                                    Some(check_contract_strength_with_solver(
+                                        func,
+                                        module,
+                                        max_mutants,
+                                        capabilities,
+                                        sealed,
+                                        worker,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (r, o, f)
+                            }
+                            (Some(_), None) => (
+                                SmtResult::Unknown("failed to start sealed Z3 worker".into()),
+                                Vec::new(),
+                                None,
+                            ),
+                            (None, _) => {
+                                let (r, o) = if is_uncontracted_ghost_helper(func, module) {
+                                    (
+                                        SmtResult::Skipped(
+                                            "ghost helper function has no standalone contract"
+                                                .into(),
+                                        ),
+                                        Vec::new(),
+                                    )
+                                } else if let Some(reason) =
+                                    check_with_capabilities(func, module, capabilities)
+                                {
+                                    (SmtResult::Skipped(reason), Vec::new())
+                                } else {
+                                    verify_internal(func, module)
+                                };
+                                let f = check_strength.then(|| {
+                                    crate::falsification::check_contract_strength_impl(
+                                        func,
+                                        module,
+                                        max_mutants,
+                                        capabilities,
+                                        None,
+                                    )
+                                });
+                                (r, o, f)
+                            }
+                        };
 
-                    if let Ok(mut guard) = results_mutex.lock() {
-                        guard[idx] = Some((func.name.clone(), res, obs, fals));
+                        if let Ok(mut guard) = results_mutex.lock() {
+                            guard[idx] = Some((func.name.clone(), res, obs, fals));
+                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
 
-    let mut out: Vec<BatchVerificationEntry> = results_mutex
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-        .into_iter()
-        .enumerate()
-        .map(|(idx, slot)| {
-            slot.unwrap_or_else(|| {
-                (
-                    functions[idx].name.clone(),
-                    SmtResult::Unknown("batch worker did not produce a result".into()),
-                    Vec::new(),
-                    None,
-                )
+        let mut out: Vec<BatchVerificationEntry> = results_mutex
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                slot.unwrap_or_else(|| {
+                    (
+                        functions[idx].name.clone(),
+                        SmtResult::Unknown("batch worker did not produce a result".into()),
+                        Vec::new(),
+                        None,
+                    )
+                })
             })
-        })
-        .collect();
+            .collect();
 
-    if let Some(ref sealed) = sealed_solver {
-        if !sealed.verify_post_integrity() {
-            let reason =
+        if let Some(ref sealed) = sealed_solver {
+            if !sealed.verify_post_integrity() {
+                let reason =
                 "TOCTOU integrity check failed: sealed solver binary modified during verification";
-            for (_, res, obs, _) in &mut out {
-                if matches!(res, SmtResult::Proved { .. }) {
-                    *res = SmtResult::Unknown(reason.into());
-                }
-                for ob in obs {
-                    if ob.outcome == ObligationOutcome::Proved {
-                        ob.outcome = ObligationOutcome::Unknown(reason.into());
+                for (_, res, obs, _) in &mut out {
+                    if matches!(res, SmtResult::Proved { .. }) {
+                        *res = SmtResult::Unknown(reason.into());
+                    }
+                    for ob in obs {
+                        if ob.outcome == ObligationOutcome::Proved {
+                            ob.outcome = ObligationOutcome::Unknown(reason.into());
+                        }
                     }
                 }
             }
         }
-    }
 
-    out
+        out
+    }
 }
 
 fn check_precondition_vacuity_with_runner(
@@ -335,11 +412,6 @@ fn check_precondition_vacuity_with_runner(
     module: &Module,
     run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
 ) -> Result<(), SmtResult> {
-    let has_param_invariants = !collect_param_invariants(func, module).is_empty();
-    if func.requires.is_empty() && !has_param_invariants {
-        return Ok(());
-    }
-
     let vacuity_query = match generate_precondition_check_smtlib2(func, Some(module)) {
         Ok(q) if !q.is_empty() => q,
         Ok(_) => return Ok(()),
@@ -444,6 +516,12 @@ fn verify_function_with_obligations_runner(
     run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
     verify_integrity: bool,
 ) -> (SmtResult, Vec<ObligationReport>) {
+    let run_query = &mut |query: &str| -> Result<Z3Result, String> {
+        match run_query(query)? {
+            Z3Result::Sat(ce) => Ok(Z3Result::Sat(ce.with_types(func, Some(module)))),
+            result => Ok(result),
+        }
+    };
     let structured = match generate_structured_smtlib2_with_module(func, Some(module)) {
         Ok(structured) => structured,
         Err(err) => {
@@ -517,9 +595,7 @@ fn verify_function_with_obligations_runner(
     }
 
     // 2. Precondition Satisfiability (Vacuity Prevention)
-    let has_effective_requires =
-        !func.requires.is_empty() || !collect_param_invariants(func, module).is_empty();
-    if has_effective_requires {
+    if has_input_constraints(func, module) {
         let vac_id = format!("{}::requires_sat", func.name);
         match check_precondition_vacuity_with_runner(func, module, run_query) {
             Ok(()) => {
@@ -562,6 +638,50 @@ fn verify_function_with_obligations_runner(
             }
             Err(other) => {
                 return (other, reports);
+            }
+        }
+    }
+
+    // A restricted path can only refute. Even if every probe is unsat the
+    // original unrestricted obligations still need a full proof.
+    for path in &structured.seq_witness_paths {
+        for ob in &structured.obligations {
+            if !matches!(ob.kind, ObligationKind::EnsuresClause(_)) {
+                continue;
+            }
+            let q = format!(
+                "{}\n(assert {path})\n(assert (not {}))\n(check-sat)\n(get-model)\n",
+                structured.preamble, ob.smt_expr
+            );
+            let probe = match run_query(&q) {
+                Ok(result) => result,
+                Err(e) => {
+                    return (
+                        SmtResult::Unknown(format!("match witness query failed: {e}")),
+                        reports,
+                    )
+                }
+            };
+            if let Z3Result::Sat(ce) = probe {
+                if verify_integrity && !sealed_solver.verify_post_integrity() {
+                    return (
+                        SmtResult::Unknown("sealed solver integrity check failed".into()),
+                        reports,
+                    );
+                }
+                reports.extend(structured.obligations.iter().map(|item| ObligationReport {
+                    id: item.id.clone(),
+                    kind: item.kind.clone(),
+                    description: item.description.clone(),
+                    outcome: if item.id == ob.id {
+                        ObligationOutcome::Failed {
+                            counter_example: ce.clone(),
+                        }
+                    } else {
+                        ObligationOutcome::Skipped("counterexample on a reachable match arm".into())
+                    },
+                }));
+                return (SmtResult::CounterExample(ce), reports);
             }
         }
     }

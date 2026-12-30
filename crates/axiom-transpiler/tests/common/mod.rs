@@ -408,18 +408,5 @@ pub fn assert_panicked_with(
 /// Extracts an exact integer counterexample binding from Z3's scalar `CounterExample` map.
 /// Falls back to `default` when Z3 did not emit that symbol (e.g. unconstrained or Seq-sorted).
 pub fn ce_i64(ce: &CounterExample, key: &str, default: i64) -> i64 {
-    match ce.get(key) {
-        Some(&v) => {
-            assert!(
-                v.is_finite() && v.fract() == 0.0,
-                "expected exact integer counterexample for `{key}`, got {v} in {ce:?}"
-            );
-            assert!(
-                v >= i64::MIN as f64 && v <= i64::MAX as f64,
-                "counterexample `{key}` = {v} out of i64 range in {ce:?}"
-            );
-            v as i64
-        }
-        None => default,
-    }
+    ce.exact_i64(key).unwrap_or(default)
 }

@@ -302,3 +302,65 @@ fn cascade_failure_propagates_failed_obligations_on_submit_outcome_dto() {
         "empty failed_obligations must be omitted from JSON"
     );
 }
+
+#[test]
+fn exact_model_feedback_keeps_obligations_separate_for_direct_and_cascade_failures() {
+    for cascade in [false, true] {
+        let args = "x: Int, money: Decimal";
+        let pre = "requires { x == 9007199254740993, money == -1.234567d }";
+        let post = "ensures { result == 0, result != 1 }";
+        let source = if cascade {
+            format!("fn base() -> Int ensures {{ result >= 0 }} {{ ?body }} fn caller({args}) -> Int {pre} {post} {{ base() }}")
+        } else {
+            format!("fn bad({args}) -> Int {pre} {post} {{ ?body }}")
+        };
+        let mut pool = AgentTaskPool::from_source(&source).unwrap();
+        let dto = pool
+            .submit_solution_with_outcome("body", "1", "agent")
+            .unwrap()
+            .to_dto("body");
+        let mut json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(
+            json["counter_example_exact"]["x"]["value"], "9007199254740993",
+            "{json}"
+        );
+        let prompt = build_hole_prompt_with_obligations(
+            pool.task_for_hole("body").unwrap(),
+            Some("1"),
+            dto.counter_example.as_deref(),
+            &dto.failed_obligations,
+        );
+        assert_eq!(dto.failed_obligations.len(), 2, "{prompt}");
+        for ob in &dto.failed_obligations {
+            let part = prompt
+                .split_once(&ob.id)
+                .unwrap()
+                .1
+                .split("  - [")
+                .next()
+                .unwrap();
+            assert!(
+                part.contains("x = 9007199254740993 (Int)")
+                    && part.contains("money = -1234567 (DecimalMicros)"),
+                "{prompt}"
+            );
+        }
+        json.as_object_mut()
+            .unwrap()
+            .remove("counter_example_exact");
+        for ob in json["failed_obligations"].as_array_mut().unwrap() {
+            ob["outcome"]["Failed"]
+                .as_object_mut()
+                .unwrap()
+                .remove("counter_example_exact");
+        }
+        let old: axiom_agent_pool::SubmitOutcomeDto = serde_json::from_value(json).unwrap();
+        let old_prompt = build_hole_prompt_with_obligations(
+            pool.task_for_hole("body").unwrap(),
+            Some("1"),
+            None,
+            &old.failed_obligations,
+        );
+        assert!(old_prompt.contains("approximate"));
+    }
+}

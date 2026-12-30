@@ -66,23 +66,37 @@ pub fn check_contract_strength_with_limit(
     module: &Module,
     max_mutants: usize,
 ) -> FalsificationReport {
-    check_contract_strength_impl(func, module, max_mutants, None)
+    check_contract_strength_impl(
+        func,
+        module,
+        max_mutants,
+        &axiom_ast::capability::ModuleCapabilityMap::from_module(module),
+        None,
+    )
 }
 
 pub(crate) fn check_contract_strength_with_solver(
     func: &FunctionDecl,
     module: &Module,
     max_mutants: usize,
+    cap_map: &axiom_ast::capability::ModuleCapabilityMap,
     sealed_solver: &SealedSolverBinary,
     worker: &mut Z3PersistentWorker,
 ) -> FalsificationReport {
-    check_contract_strength_impl(func, module, max_mutants, Some((sealed_solver, worker)))
+    check_contract_strength_impl(
+        func,
+        module,
+        max_mutants,
+        cap_map,
+        Some((sealed_solver, worker)),
+    )
 }
 
-fn check_contract_strength_impl(
+pub(crate) fn check_contract_strength_impl(
     func: &FunctionDecl,
     module: &Module,
     max_mutants: usize,
+    cap_map: &axiom_ast::capability::ModuleCapabilityMap,
     mut solver: Option<(&SealedSolverBinary, &mut Z3PersistentWorker)>,
 ) -> FalsificationReport {
     let has_return_invariant = crate::smtlib2::return_type_invariant_record_name(func, module)
@@ -98,7 +112,6 @@ fn check_contract_strength_impl(
         return skipped_report("function contains Expr::Raw or unresolved hole");
     }
 
-    let cap_map = axiom_ast::capability::ModuleCapabilityMap::from_module(module);
     if let Some(summary) = cap_map.get(&func.name) {
         if summary.transitive_float_tainted {
             return skipped_report(
@@ -144,6 +157,7 @@ fn check_contract_strength_impl(
                     &mutated_module,
                     sealed,
                     worker,
+                    &axiom_ast::capability::ModuleCapabilityMap::from_module(&mutated_module),
                     false,
                 )
                 .0

@@ -41,8 +41,8 @@ pub use z3_solver::{
     SealedSolverBinary, SolverIdentity, Z3PersistentWorker, Z3Result,
 };
 
-/// Concrete numeric parameter assignments that demonstrate a contract violation.
-pub type CounterExample = HashMap<String, f64>;
+pub mod counterexample;
+pub use counterexample::{CounterExample, ModelValue};
 
 /// The solver backend that performed the verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,12 +98,6 @@ pub fn check_precondition_vacuity_fail_closed(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<(), SmtResult> {
-    let has_param_invariants =
-        module.is_some_and(|m| !smtlib2::collect_param_invariants(func, m).is_empty());
-    if func.requires.is_empty() && !has_param_invariants {
-        return Ok(());
-    }
-
     let vacuity_query = match generate_precondition_check_smtlib2(func, module) {
         Ok(q) if !q.is_empty() => q,
         Ok(_) => return Ok(()),
@@ -231,7 +225,9 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
             Some(module),
             &mut |q| run_z3_query(&sealed_solver.sealed_path, q),
         ) {
-            Ok(Some(Z3Result::Sat(ce))) => return SmtResult::CounterExample(ce),
+            Ok(Some(Z3Result::Sat(ce))) => {
+                return SmtResult::CounterExample(ce.with_types(func, Some(module)))
+            }
             Ok(Some(Z3Result::Unknown(reason))) => return SmtResult::Unknown(reason),
             Ok(Some(Z3Result::Unsat)) | Ok(None) => {}
             Err(e) => {
@@ -265,7 +261,7 @@ pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtRes
                     }
                 }
             }
-            Ok(Z3Result::Sat(ce)) => SmtResult::CounterExample(ce),
+            Ok(Z3Result::Sat(ce)) => SmtResult::CounterExample(ce.with_types(func, Some(module))),
             Ok(Z3Result::Unknown(reason)) => SmtResult::Unknown(reason),
             Err(err) => SmtResult::Unknown(format!("Z3 solver error: {err}")),
         };
@@ -295,7 +291,9 @@ pub fn verify_function_with_z3(func: &FunctionDecl) -> Result<SmtResult, String>
     match obligations::check_requires_well_formedness_with_runner(func, None, &mut |q| {
         run_z3_query(&sealed_solver.sealed_path, q)
     }) {
-        Ok(Some(Z3Result::Sat(ce))) => return Ok(SmtResult::CounterExample(ce)),
+        Ok(Some(Z3Result::Sat(ce))) => {
+            return Ok(SmtResult::CounterExample(ce.with_types(func, None)))
+        }
         Ok(Some(Z3Result::Unknown(reason))) => return Ok(SmtResult::Unknown(reason)),
         Ok(Some(Z3Result::Unsat)) | Ok(None) => {}
         Err(e) => {
@@ -330,7 +328,7 @@ pub fn verify_function_with_z3(func: &FunctionDecl) -> Result<SmtResult, String>
                 obligations_checked: num_obligations,
             })
         }
-        Z3Result::Sat(ce) => Ok(SmtResult::CounterExample(ce)),
+        Z3Result::Sat(ce) => Ok(SmtResult::CounterExample(ce.with_types(func, None))),
         Z3Result::Unknown(r) => Ok(SmtResult::Unknown(r)),
     }
 }

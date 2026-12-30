@@ -2050,10 +2050,10 @@ fn test_verification_profile_v11_invalidates_v10_receipts() {
 }
 
 #[test]
-fn test_verification_profile_v16_invalidates_v10_through_v15_receipts() {
+fn test_verification_profile_v17_invalidates_v10_through_v16_receipts() {
     assert_eq!(
         axiom_db::CURRENT_VERIFICATION_PROFILE,
-        "axiom-smt-v16-holetask-v3-and-mul-div-floor"
+        "axiom-smt-v17-ordered-match-and-wrapped-invariants"
     );
 
     let v10_profile_hash = axiom_db::compute_hash(
@@ -2078,31 +2078,31 @@ fn test_verification_profile_v16_invalidates_v10_through_v15_receipts() {
         "vprof",
         &"axiom-smt-v15-option-result-list-and-bidirectional-let",
     );
-    let current_v16_profile = axiom_db::current_verification_profile_hash();
+    let current_profile = axiom_db::current_verification_profile_hash();
 
     assert_ne!(
-        v10_profile_hash, current_v16_profile,
-        "v10 profile hash must not match current v16 profile hash"
+        v10_profile_hash, current_profile,
+        "v10 profile hash must not match current profile hash"
     );
     assert_ne!(
-        v11_profile_hash, current_v16_profile,
-        "v11 profile hash must not match current v16 profile hash"
+        v11_profile_hash, current_profile,
+        "v11 profile hash must not match current profile hash"
     );
     assert_ne!(
-        v12_profile_hash, current_v16_profile,
-        "v12 profile hash must not match current v16 profile hash"
+        v12_profile_hash, current_profile,
+        "v12 profile hash must not match current profile hash"
     );
     assert_ne!(
-        v13_profile_hash, current_v16_profile,
-        "v13 profile hash must not match current v16 profile hash"
+        v13_profile_hash, current_profile,
+        "v13 profile hash must not match current profile hash"
     );
     assert_ne!(
-        v14_profile_hash, current_v16_profile,
-        "v14 profile hash must not match current v16 profile hash"
+        v14_profile_hash, current_profile,
+        "v14 profile hash must not match current profile hash"
     );
     assert_ne!(
-        v15_profile_hash, current_v16_profile,
-        "v15 profile hash must not match current v16 profile hash"
+        v15_profile_hash, current_profile,
+        "v15 profile hash must not match current profile hash"
     );
 
     let make_rcpt = |vprof| axiom_db::VerificationReceipt {
@@ -2120,13 +2120,16 @@ fn test_verification_profile_v16_invalidates_v10_through_v15_receipts() {
         verified_at: 4000,
     };
 
-    assert!(!make_rcpt(v10_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(!make_rcpt(v11_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(!make_rcpt(v12_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(!make_rcpt(v13_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(!make_rcpt(v14_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(!make_rcpt(v15_profile_hash).is_currently_valid_proved(&current_v16_profile));
-    assert!(make_rcpt(current_v16_profile.clone()).is_currently_valid_proved(&current_v16_profile));
+    let v16_profile_hash =
+        axiom_db::compute_hash("vprof", &"axiom-smt-v16-holetask-v3-and-mul-div-floor");
+    assert!(!make_rcpt(v16_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v10_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v11_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v12_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v13_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v14_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(!make_rcpt(v15_profile_hash).is_currently_valid_proved(&current_profile));
+    assert!(make_rcpt(current_profile.clone()).is_currently_valid_proved(&current_profile));
 }
 
 #[test]
@@ -2192,4 +2195,48 @@ fn canonical_hashes_change_for_record_invariants_and_ghost_flag() {
         axiom_db::compute_proof_obligation_hash(&ghost_fn),
         "changing is_ghost must change compute_proof_obligation_hash"
     );
+}
+#[test]
+fn exact_rejected_candidate_preserves_model_units() {
+    use axiom_db::{compute_envelope_hash, compute_expr_hash, Candidate, CasError, TaskEnvelope};
+
+    let mut db = AstDatabase::in_memory();
+    let initial_mod = axiom_parser::parse_module("fn increment(x: Int, money: Decimal) -> Int requires { x == 9007199254740993, money == -1.234567d } ensures { result > x } { ?inc_impl }").unwrap();
+    db.insert_module(&initial_mod).unwrap();
+    let root = db.current_root().unwrap();
+
+    let envelope = TaskEnvelope {
+        base_root_hash: Some(root.clone()),
+        target_hole_id: "inc_impl".into(),
+        target_function: "increment".into(),
+        contract_hash: axiom_db::compute_contract_hash(&initial_mod.functions[0]),
+        dependency_hashes: vec![],
+    };
+    let env_hash = compute_envelope_hash(&envelope);
+
+    // 错误候选解：x - 1 违反 ensures { result > x }
+    let expr_src = "x - 1";
+    let parsed_expr = axiom_parser::parse_expr(expr_src).unwrap();
+
+    let candidate = Candidate {
+        envelope_hash: env_hash,
+        expression_source: expr_src.into(),
+        expression_hash: compute_expr_hash(&parsed_expr),
+        author_agent_id: "buggy_worker".into(),
+        timestamp: 1700000100,
+    };
+
+    let res = db.try_commit_candidate(&Some(root), envelope, candidate, None);
+
+    match res {
+        Err(CasError::VerificationRejected(msg)) => {
+            assert!(
+                msg.contains("increment")
+                    && msg.contains("9007199254740993 (Int)")
+                    && msg.contains("-1234567 (DecimalMicros)"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected VerificationRejected error, got: {:?}", other),
+    }
 }

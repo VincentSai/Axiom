@@ -1128,6 +1128,14 @@ fn transpile_expr(expr: &Expr, ctx: &TranspileContext) -> Result<String, Transpi
     transpile_expr_with_prec(expr, ctx, PREC_TOP)
 }
 
+fn fresh_list_name(ctx: &TranspileContext<'_>) -> String {
+    let mut list = "__axiom_list".to_owned();
+    while ctx.type_env.lookup(&list).is_some() {
+        list.push('_');
+    }
+    list
+}
+
 fn transpile_expr_with_prec(
     expr: &Expr,
     ctx: &TranspileContext,
@@ -1410,17 +1418,19 @@ fn transpile_expr_with_prec(
                             ));
                         }
                         ("push", [xs, v]) => {
+                            let list = fresh_list_name(ctx);
                             let xs_str = transpile_expr(xs, ctx)?;
                             let v_str = transpile_expr(v, ctx)?;
                             return Ok(wrap_if_needed(
                                 format!(
-                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.push({v_str}); __axiom_list }}"
+                                    "{{ let mut {list} = ({xs_str}).clone(); {list}.push({v_str}); {list} }}"
                                 ),
                                 PREC_TOP,
                                 min_prec,
                             ));
                         }
                         ("concat", [xs, ys]) => {
+                            let list = fresh_list_name(ctx);
                             let xs_str = transpile_expr(xs, ctx)?;
                             let ys_str = transpile_expr(ys, ctx)?;
                             let rendered = if matches!(ys, Expr::ListLit(elems) if elems.is_empty())
@@ -1428,11 +1438,11 @@ fn transpile_expr_with_prec(
                                 // Use `append(&mut Vec::new())` so `[]` avoids E0283 ambiguity
                                 // between `Extend<T>` and `Extend<&T>`.
                                 format!(
-                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.append(&mut Vec::new()); __axiom_list }}"
+                                    "{{ let mut {list} = ({xs_str}).clone(); {list}.append(&mut Vec::new()); {list} }}"
                                 )
                             } else {
                                 format!(
-                                    "{{ let mut __axiom_list = ({xs_str}).clone(); __axiom_list.extend(({ys_str}).clone()); __axiom_list }}"
+                                    "{{ let mut {list} = ({xs_str}).clone(); {list}.extend(({ys_str}).clone()); {list} }}"
                                 )
                             };
                             return Ok(wrap_if_needed(rendered, PREC_TOP, min_prec));
@@ -1442,7 +1452,7 @@ fn transpile_expr_with_prec(
                             let b_str = transpile_expr(b, ctx)?;
                             let c_str = transpile_expr(c, ctx)?;
                             let rendered = format!(
-                                "{{ let __ax_a = ({a_str}) as i128; let __ax_b = ({b_str}) as i128; let __ax_c = ({c_str}) as i128; debug_assert!(__ax_c > 0, \"mul_div_floor divisor must be positive\"); let __ax_q = (__ax_a * __ax_b).div_euclid(__ax_c); debug_assert!(__ax_q >= i64::MIN as i128 && __ax_q <= i64::MAX as i128, \"mul_div_floor result overflowed i64\"); __ax_q as i64 }}"
+                                "{{ let (__ax_a, __ax_b, __ax_c) = (({a_str}) as i128, ({b_str}) as i128, ({c_str}) as i128); debug_assert!(__ax_c > 0, \"mul_div_floor divisor must be positive\"); let __ax_q = (__ax_a * __ax_b).div_euclid(__ax_c); debug_assert!(__ax_q >= i64::MIN as i128 && __ax_q <= i64::MAX as i128, \"mul_div_floor result overflowed i64\"); __ax_q as i64 }}"
                             );
                             return Ok(wrap_if_needed(rendered, PREC_TOP, min_prec));
                         }

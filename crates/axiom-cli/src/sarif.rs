@@ -158,24 +158,15 @@ pub fn format_diagnostic_message(report: &DiagnosticReport, strict: bool) -> Str
     }
 
     if let Some(ce) = &report.counter_example {
-        let mut entries: Vec<(&String, &f64)> = ce.iter().collect();
-        entries.sort_by_key(|(k, _)| *k);
-        let formatted: Vec<String> = entries.iter().map(|(k, v)| format!("{k} = {v}")).collect();
-        if !formatted.is_empty() {
-            parts.push(format!("Counter-example: {}", formatted.join(", ")));
+        if !ce.assignments().is_empty() {
+            parts.push(format!("Counter-example: {ce}"));
         }
     }
 
     for ob in &report.obligations {
         match &ob.outcome {
             ObligationOutcome::Failed { counter_example } => {
-                let mut entries: Vec<(&String, &f64)> = counter_example.iter().collect();
-                entries.sort_by_key(|(k, _)| *k);
-                let ce_str = entries
-                    .iter()
-                    .map(|(k, v)| format!("{k} = {v}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let ce_str = counter_example.to_string();
                 if ce_str.is_empty() {
                     parts.push(format!(
                         "Failed obligation [{:?}]: {} ({})",

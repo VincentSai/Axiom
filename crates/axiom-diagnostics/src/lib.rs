@@ -1,3 +1,5 @@
+mod editor;
+pub use editor::EditorDiagnostics;
 pub mod generated_gate_policy;
 pub mod typecheck;
 
@@ -91,7 +93,8 @@ pub struct DiagnosticReport {
     pub function_name: Option<String>,
     pub hole_id: Option<String>,
     pub violated_clause: Option<String>,
-    pub counter_example: Option<HashMap<String, f64>>,
+    #[serde(flatten, with = "axiom_smt::counterexample::optional")]
+    pub counter_example: Option<axiom_smt::CounterExample>,
     pub diagnosis: String,
     pub suggested_action: String,
     #[serde(default)]
@@ -207,6 +210,25 @@ pub fn diagnose_module_with_config(
     check_contract_strength_flag: bool,
     max_mutants: Option<usize>,
 ) -> Vec<DiagnosticReport> {
+    diagnose_module_impl(
+        module,
+        check_contract_strength_flag,
+        max_mutants,
+        None,
+        &mut 0,
+    )
+}
+
+fn diagnose_module_impl(
+    module: &Module,
+    check_contract_strength_flag: bool,
+    max_mutants: Option<usize>,
+    editor: Option<(
+        axiom_smt::obligations::VerificationBatch,
+        HashMap<String, DiagnosticReport>,
+    )>,
+    verified: &mut usize,
+) -> Vec<DiagnosticReport> {
     if let Err(error) = check_module_effects(module) {
         return vec![effect_report(error)];
     }
@@ -288,13 +310,14 @@ pub fn diagnose_module_with_config(
             continue;
         }
 
-        let has_return_invariant = module.type_has_record_invariants(&function.return_type);
-        let is_uncontracted_ghost =
-            function.is_ghost && function.ensures.is_empty() && !has_return_invariant;
-        let has_contracts = !is_uncontracted_ghost
-            && (!function.requires.is_empty()
-                || !function.ensures.is_empty()
-                || has_return_invariant);
+        if let Some(report) = editor
+            .as_ref()
+            .and_then(|(_, cache)| cache.get(&function.name))
+        {
+            slots.push(ReportSlot::Ready(Box::new(report.clone())));
+            continue;
+        }
+        let has_contracts = module.has_effective_contracts(function);
         let batch_idx = funcs_to_verify.len();
         funcs_to_verify.push(function);
         slots.push(ReportSlot::Pending {
@@ -304,7 +327,10 @@ pub fn diagnose_module_with_config(
         });
     }
 
-    let mut batch_results = if funcs_to_verify.is_empty() {
+    *verified = funcs_to_verify.len();
+    let mut batch_results = if let Some((batch, _)) = editor {
+        batch.verify(module, &funcs_to_verify, false, 0)
+    } else if funcs_to_verify.is_empty() {
         Vec::new()
     } else {
         verify_module_with_obligations(
@@ -432,7 +458,7 @@ pub fn diagnose_module_with_config(
                                 function.name
                             ),
                             suggested_action:
-                                "Adjust the implementation or strengthen its preconditions, then verify again."
+                                "Fix the implementation while keeping the contract unchanged, then verify again."
                                     .into(),
                             has_contracts,
                             obligations,

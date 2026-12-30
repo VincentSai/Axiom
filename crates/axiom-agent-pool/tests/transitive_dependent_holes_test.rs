@@ -1,4 +1,4 @@
-﻿use axiom_agent_pool::{AgentTaskPool, CasEvent};
+use axiom_agent_pool::{AgentTaskPool, CasEvent};
 use axiom_parser::parse_module;
 
 const STALE_REBASE_SKELETON: &str = r#"
@@ -143,4 +143,101 @@ fn test_transitive_in_flight_holes_do_not_falsely_block_upstream_commit() {
         "transitive caller must not cause cascade verification failure when intermediate has holes: {:?}",
         outcome.cas_events
     );
+}
+
+#[test]
+fn wrapped_invariant_cannot_be_broken_on_submit_or_rebase() {
+    use axiom_smt::{ObligationKind, SmtResult};
+    let src = r#"
+        type Balance = { value: Int } invariant { value >= 0 }
+        fn delta() -> Int ensures { result >= -1 } { ?amount }
+        fn get_balance() -> Option<Balance> { Some(Balance { value: delta() }) }
+    "#;
+    let mut pool = AgentTaskPool::from_source(src).unwrap();
+    let root = pool.current_root();
+    let rejected = pool
+        .submit_solution_with_outcome("amount", "-1", "worker")
+        .unwrap();
+    assert!(matches!(rejected.smt_result, SmtResult::CounterExample(_)));
+    assert!(rejected
+        .failed_obligations
+        .iter()
+        .any(|o| o.id.starts_with("get_balance::")
+            && matches!(o.kind, ObligationKind::TypeInvariant(_))));
+    assert_eq!(pool.current_root(), root);
+    assert!(!pool.is_complete());
+    pool.submit_solution("amount", "0").unwrap();
+    pool.assemble_verified_module().unwrap();
+
+    let module = parse_module(
+        r#"
+        type Balance = { value: Int } invariant { value >= 0 }
+        fn left() -> Int ensures { result >= -1, result <= 1 } { ?l }
+        fn right() -> Int ensures { result >= -1, result <= 1 } { ?r }
+        fn downstream() -> Option<Balance> { Some(Balance { value: left() + right() }) }
+    "#,
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("ax-wrapped-rebase-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = || {
+        AgentTaskPool::open_with_database(
+            module.clone(),
+            axiom_db::AstDatabase::open(&dir.join("db.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let (mut first, mut stale) = (open(), open());
+    assert!(first.submit_solution("l", "-1").unwrap().is_proved());
+    let root = first.current_root();
+    let failure = stale
+        .submit_solution_with_outcome("r", "0", "second")
+        .unwrap();
+    assert!(failure
+        .cas_events
+        .iter()
+        .any(|e| matches!(e, CasEvent::StaleRootDetected { .. })));
+    assert!(failure
+        .failed_obligations
+        .iter()
+        .any(|o| o.id.starts_with("downstream::")));
+    assert!(!failure.smt_result.is_proved());
+    assert_eq!(open().current_root(), root);
+    assert!(!open().is_complete());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn every_return_wrapper_checks_implicit_contracts_in_the_cascade() {
+    for (ty, expr) in [
+        ("Balance", "$"),
+        ("List<Balance>", "[$]"),
+        ("Result<Balance, Int>", "Result.Ok($)"),
+        ("Boxed", "Boxed.Item($)"),
+        ("Option<List<Balance>>", "Option.Some([$])"),
+    ] {
+        let expr = expr.replace('$', "Balance { value: delta() }");
+        let src = format!(
+            "type Balance = {{ value: Int }} invariant {{ value >= 0 }}
+            type Boxed = | Item(b: Balance)
+            ghost fn relaxed() -> Int {{ delta() }}
+            fn delta() -> Int ensures {{ result >= -1 }} {{ ?amount }}
+            fn get_balance() -> {ty} {{ {expr} }}"
+        );
+        let mut pool = AgentTaskPool::from_source(&src).unwrap();
+        let rejected = pool
+            .submit_solution_with_outcome("amount", "-1", "worker")
+            .unwrap();
+        assert!(
+            rejected
+                .failed_obligations
+                .iter()
+                .any(|o| o.id.starts_with("get_balance::")
+                    && matches!(o.kind, axiom_smt::ObligationKind::TypeInvariant(_))),
+            "{ty} {rejected:?}"
+        );
+        assert!(rejected.cas_events.iter().any(|e|matches!(e,CasEvent::CascadeVerificationFailed{reasons,..} if reasons.iter().any(|r|r.contains("delta -> get_balance")))),"{ty} {rejected:?}");
+        pool.submit_solution("amount", "0").unwrap();
+        pool.assemble_verified_module().unwrap();
+    }
 }

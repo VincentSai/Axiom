@@ -33,6 +33,8 @@ pub struct StructuredSmtQuery {
     /// Flattened `(Seq ...)` parameter constant names declared in `preamble`,
     /// used strictly for refutation-only bounded witness fallback on `Unknown`.
     pub seq_param_names: Vec<String>,
+    /// Optional path restrictions for witness queries only. Never used for proofs.
+    pub seq_witness_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +86,7 @@ pub struct SmtContext<'a> {
     pub type_env: Option<axiom_ast::TypeEnv<'a>>,
     pub reserved_names: RefCell<HashSet<String>>,
     pub call_id_counter: Cell<usize>,
+    pub seq_witness_paths: RefCell<Vec<String>>,
 }
 
 fn enum_ctor_name(enum_name: &str, variant_name: &str) -> String {
@@ -849,6 +852,77 @@ fn emit_result_seq_indexing_lemma(
     emit_seq_indexing_lemma_with_guard(result_smt, body, return_ty, None, var_types, ctx, out);
 }
 
+/// Lemmas are assertions, so an overly broad guard could remove real counterexamples.
+/// Stop at the first unencodable pattern: later arms depend on its negation too.
+fn visit_seq_match_arms(
+    target: &Expr,
+    arms: &[axiom_ast::MatchArm],
+    outer: Option<&str>,
+    var_types: &HashMap<String, String>,
+    ctx: &SmtContext,
+    mut emit: impl FnMut(&Expr, &str, &HashMap<String, String>, &SmtContext),
+) {
+    let Some(ty) = ctx.infer_type(target) else {
+        return;
+    };
+    let Ok(value) = expr_to_smt_with_expected(target, var_types, ctx, Some(&ty)) else {
+        return;
+    };
+    let mut path = outer.map(str::to_owned);
+    let and = |a: Option<&str>, b: &str| match a {
+        Some(a) => format!("(and {a} {b})"),
+        None => b.to_owned(),
+    };
+    for arm in arms {
+        let Ok((conditions, bindings)) =
+            pattern_condition_and_bindings(&arm.pattern, &value, Some(&ty), ctx)
+        else {
+            return;
+        };
+        let test = match conditions.as_slice() {
+            [] => None,
+            [cond] => Some(cond.clone()),
+            _ => Some(format!("(and {})", conditions.join(" "))),
+        };
+        let guard = match &test {
+            Some(cond) => and(path.as_deref(), cond),
+            None => path.clone().unwrap_or_else(|| "true".into()),
+        };
+        if conditions.len() > 1 && ctx.seq_witness_paths.borrow().len() < 4 {
+            // Z3 can struggle to construct a model for an unconstrained
+            // datatype selector returning a sequence. Try concrete paths first.
+            ctx.seq_witness_paths.borrow_mut().push(guard.clone());
+        }
+        let mut scoped = ctx.clone();
+        let mut types = var_types.clone();
+        if let Some(env) = &mut scoped.type_env {
+            env.push_scope();
+        }
+        for (name, term, ty) in bindings {
+            types.insert(name.clone(), axiom_type_to_smt_sort(&ty));
+            scoped
+                .local_decimals
+                .insert(name.clone(), ty == Type::Decimal);
+            scoped.local_records.remove(&name);
+            scoped.local_dt_records.remove(&name);
+            if let Type::Custom(rec) = &ty {
+                if ctx.record_dts.contains(rec) {
+                    scoped
+                        .local_dt_records
+                        .insert(name.clone(), (term.clone(), rec.clone()));
+                }
+            }
+            scoped.local_smt_bindings.insert(name.clone(), term);
+            if let Some(env) = &mut scoped.type_env {
+                env.insert(name, ty);
+            }
+        }
+        emit(&arm.body, &guard, &types, &scoped);
+        let Some(test) = test else { break };
+        path = Some(and(path.as_deref(), &format!("(not {test})")));
+    }
+}
+
 fn emit_record_seq_indexing_lemmas(
     prefix: &str,
     body: &Expr,
@@ -906,32 +980,25 @@ fn emit_record_seq_indexing_lemmas(
         } if statements.is_empty() => {
             emit_record_seq_indexing_lemmas(prefix, tail, return_ty, guard, var_types, ctx, out);
         }
-        Expr::Match { target, arms } if ctx.infer_type(target) == Some(Type::Bool) => {
-            let Ok(target_smt) =
-                expr_to_smt_with_expected(target, var_types, ctx, Some(&Type::Bool))
-            else {
-                return;
-            };
-            for arm in arms {
-                let branch_test = match &arm.pattern {
-                    Pattern::Literal(Literal::Bool(true)) => target_smt.clone(),
-                    Pattern::Literal(Literal::Bool(false)) => format!("(not {target_smt})"),
-                    _ => continue,
-                };
-                let combined_guard = match guard {
-                    Some(g) => format!("(and {g} {branch_test})"),
-                    None => branch_test,
-                };
-                emit_record_seq_indexing_lemmas(
-                    prefix,
-                    &arm.body,
-                    return_ty,
-                    Some(&combined_guard),
-                    var_types,
-                    ctx,
-                    out,
-                );
-            }
+        Expr::Match { target, arms } => {
+            visit_seq_match_arms(
+                target,
+                arms,
+                guard,
+                var_types,
+                ctx,
+                |arm, path, types, scoped| {
+                    emit_record_seq_indexing_lemmas(
+                        prefix,
+                        arm,
+                        return_ty,
+                        Some(path),
+                        types,
+                        scoped,
+                        out,
+                    );
+                },
+            );
         }
         _ => {}
     }
@@ -946,6 +1013,9 @@ fn emit_seq_indexing_lemma_with_guard(
     ctx: &SmtContext,
     out: &mut String,
 ) {
+    if !matches!(return_ty, Type::Custom(_)) {
+        return;
+    }
     let emit_assert = |clause: String, out: &mut String| match guard {
         Some(g) => out.push_str(&format!("(assert (=> {g} {clause}))\n")),
         None => out.push_str(&format!("(assert {clause})\n")),
@@ -965,112 +1035,25 @@ fn emit_seq_indexing_lemma_with_guard(
         }
     }
 
-    // Handle `if cond { ... } else { ... }` (parsed as `match cond { true => ..., false => ... }`)
-    // and enum `match target { Variant(x) => ..., ... }` by recursing per arm with a guard.
     if let Expr::Match { target, arms } = body {
-        let Some(target_ty) = ctx.infer_type(target) else {
-            return;
-        };
-        if target_ty == Type::Bool {
-            let Ok(target_smt) =
-                expr_to_smt_with_expected(target, var_types, ctx, Some(&Type::Bool))
-            else {
-                return;
-            };
-            for arm in arms {
-                let branch_test = match &arm.pattern {
-                    Pattern::Literal(Literal::Bool(true)) => target_smt.clone(),
-                    Pattern::Literal(Literal::Bool(false)) => format!("(not {target_smt})"),
-                    _ => continue,
-                };
-                let arm_guard = match guard {
-                    Some(g) => format!("(and {g} {branch_test})"),
-                    None => branch_test,
-                };
+        visit_seq_match_arms(
+            target,
+            arms,
+            guard,
+            var_types,
+            ctx,
+            |arm, path, types, scoped| {
                 emit_seq_indexing_lemma_with_guard(
                     result_smt,
-                    &arm.body,
+                    arm,
                     return_ty,
-                    Some(&arm_guard),
-                    var_types,
-                    ctx,
+                    Some(path),
+                    types,
+                    scoped,
                     out,
                 );
-            }
-            return;
-        }
-        let Some(target_enum_key) = ctx.smt_enum_key_for_type(&target_ty) else {
-            return;
-        };
-        let Some(variants) = ctx.enums.get(&target_enum_key) else {
-            return;
-        };
-        let Ok(target_smt) = expr_to_smt_with_expected(target, var_types, ctx, Some(&target_ty))
-        else {
-            return;
-        };
-        for arm in arms {
-            let Pattern::Variant {
-                enum_name,
-                variant_name,
-                fields,
-            } = &arm.pattern
-            else {
-                continue;
-            };
-            if let Some(en) = enum_name {
-                if en != "Option" && en != "Result" && en != &target_enum_key {
-                    continue;
-                }
-            }
-            let Some(variant) = variants
-                .iter()
-                .find(|v| v.name == *variant_name && v.fields.len() == fields.len())
-            else {
-                continue;
-            };
-            let mut arm_ctx = ctx.clone();
-            let mut ok_bind = true;
-            for (idx, (sub_pat, field_def)) in fields.iter().zip(variant.fields.iter()).enumerate()
-            {
-                match sub_pat {
-                    Pattern::Wildcard => {}
-                    Pattern::Ident(var_name) => {
-                        let acc_smt = format!(
-                            "({} {target_smt})",
-                            enum_accessor_name(&target_enum_key, variant_name, idx)
-                        );
-                        arm_ctx.local_smt_bindings.insert(var_name.clone(), acc_smt);
-                        if let Some(ref mut env) = arm_ctx.type_env {
-                            env.push_scope();
-                            env.insert(var_name.clone(), field_def.ty.clone());
-                        }
-                    }
-                    _ => {
-                        ok_bind = false;
-                        break;
-                    }
-                }
-            }
-            if !ok_bind {
-                continue;
-            }
-            let arm_ctor = enum_ctor_name(&target_enum_key, variant_name);
-            let arm_test = format!("((_ is {arm_ctor}) {target_smt})");
-            let arm_guard = match guard {
-                Some(g) => format!("(and {g} {arm_test})"),
-                None => arm_test,
-            };
-            emit_seq_indexing_lemma_with_guard(
-                result_smt,
-                &arm.body,
-                return_ty,
-                Some(&arm_guard),
-                var_types,
-                &arm_ctx,
-                out,
-            );
-        }
+            },
+        );
         return;
     }
 
@@ -1885,6 +1868,7 @@ impl<'a> SmtContext<'a> {
             type_env: Some(axiom_ast::TypeEnv::new(module, None)),
             reserved_names: RefCell::new(reserved_names),
             call_id_counter: Cell::new(1),
+            seq_witness_paths: RefCell::default(),
         }
     }
 
@@ -2159,6 +2143,16 @@ pub(crate) fn return_type_invariant_record_name(
         .or_else(|| first_record_with_invariant_in_type(&func.return_type, module))
 }
 
+/// Wrapped payload invariants are asserted as datatype/sequence bounds, even
+/// when the flattened record expansion yields no standalone expressions.
+pub(crate) fn has_input_constraints(func: &FunctionDecl, module: &Module) -> bool {
+    !func.requires.is_empty()
+        || func
+            .params
+            .iter()
+            .any(|p| module.type_has_record_invariants(&p.ty))
+}
+
 /// Collects expanded record invariants for all function parameters paired with their exact record name
 /// (including nested records).
 pub(crate) fn collect_param_invariants(
@@ -2274,19 +2268,7 @@ pub fn generate_structured_smtlib2_with_module(
 
     // 2.5 Physical representation bounds: 64-bit signed integer range for inputs
     preamble.push_str("; Physical representation bounds: 64-bit signed integer range for inputs\n");
-    for (name, smt_ty) in &flat_params {
-        if smt_ty == "Int" {
-            preamble.push_str(&format!(
-                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
-                name, name
-            ));
-        } else if ctx.enums.contains_key(smt_ty.as_str()) {
-            emit_enum_param_bounds(name, smt_ty, &ctx, &mut preamble);
-        }
-    }
-    for p in &func.params {
-        emit_list_param_bounds(&p.name, &p.ty, &ctx, &mut preamble);
-    }
+    emit_input_bounds(func, &flat_params, &ctx, &mut preamble);
     preamble.push('\n');
 
     let mut var_types: HashMap<String, String> = HashMap::new();
@@ -2536,6 +2518,7 @@ pub fn generate_structured_smtlib2_with_module(
         combined_query,
         obligations,
         seq_param_names,
+        seq_witness_paths: ctx.seq_witness_paths.into_inner(),
     })
 }
 
@@ -5702,6 +5685,27 @@ fn format_float(val: f64) -> String {
     }
 }
 
+fn emit_input_bounds(
+    func: &FunctionDecl,
+    flat_params: &[(String, String)],
+    ctx: &SmtContext,
+    out: &mut String,
+) {
+    for (name, smt_ty) in flat_params {
+        if smt_ty == "Int" {
+            out.push_str(&format!(
+                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
+                name, name
+            ));
+        } else if ctx.enums.contains_key(smt_ty.as_str()) {
+            emit_enum_param_bounds(name, smt_ty, ctx, out);
+        }
+    }
+    for p in &func.params {
+        emit_list_param_bounds(&p.name, &p.ty, ctx, out);
+    }
+}
+
 /// Translates ONLY the function's parameters and `requires` preconditions into an SMT-LIB2 query
 /// to verify that the preconditions are mathematically satisfiable (preventing vacuous proofs).
 pub fn generate_precondition_check_smtlib2(
@@ -5715,7 +5719,7 @@ pub fn generate_precondition_check_smtlib2(
     };
     let effective_module = module.unwrap_or(&dummy_mod);
     let param_invariants = collect_param_invariants(func, effective_module);
-    if func.requires.is_empty() && param_invariants.is_empty() {
+    if !has_input_constraints(func, effective_module) {
         return Ok(String::new());
     }
 
@@ -5746,19 +5750,7 @@ pub fn generate_precondition_check_smtlib2(
     }
     smt.push('\n');
 
-    for (name, smt_ty) in &flat_params {
-        if smt_ty == "Int" {
-            smt.push_str(&format!(
-                "(assert (and (>= {} (- 9223372036854775808)) (<= {} 9223372036854775807)))\n",
-                name, name
-            ));
-        } else if ctx.enums.contains_key(smt_ty.as_str()) {
-            emit_enum_param_bounds(name, smt_ty, &ctx, &mut smt);
-        }
-    }
-    for p in &func.params {
-        emit_list_param_bounds(&p.name, &p.ty, &ctx, &mut smt);
-    }
+    emit_input_bounds(func, &flat_params, &ctx, &mut smt);
     smt.push('\n');
 
     let mut var_types: HashMap<String, String> = HashMap::new();
@@ -5927,7 +5919,7 @@ fn build_ground_seq_witness_shapes(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SExp {
+pub(crate) enum SExp {
     Atom(String),
     List(Vec<SExp>),
 }
@@ -5943,7 +5935,7 @@ impl SExp {
         }
     }
 
-    fn as_atom(&self) -> Option<&str> {
+    pub(crate) fn as_atom(&self) -> Option<&str> {
         match self {
             SExp::Atom(s) => Some(s.as_str()),
             SExp::List(_) => None,
@@ -6050,7 +6042,7 @@ fn sexp_ground_seq_elements(sexp: &SExp) -> Option<Vec<SExp>> {
     None
 }
 
-fn parse_sexp_script(input: &str) -> Option<Vec<SExp>> {
+pub(crate) fn parse_sexp_script(input: &str) -> Option<Vec<SExp>> {
     let tokens = tokenize_sexp(input)?;
     let mut pos = 0usize;
     let mut forms = Vec::new();
@@ -6504,7 +6496,7 @@ pub fn generate_bounded_seq_precondition_witness_queries(
     };
     let effective_module = module.unwrap_or(&dummy_mod);
     let param_invariants = collect_param_invariants(func, effective_module);
-    if func.requires.is_empty() && param_invariants.is_empty() {
+    if !has_input_constraints(func, effective_module) {
         return Ok(Vec::new());
     }
 
@@ -6859,7 +6851,7 @@ pub fn generate_structured_requires_well_formedness_smtlib2(
     };
     let effective_module = module.unwrap_or(&dummy_mod);
     let param_invariants = collect_param_invariants(func, effective_module);
-    if func.requires.is_empty() && param_invariants.is_empty() {
+    if !has_input_constraints(func, effective_module) {
         return Ok(None);
     }
 
@@ -6981,6 +6973,7 @@ pub fn generate_structured_requires_well_formedness_smtlib2(
         combined_query,
         obligations,
         seq_param_names: Vec::new(),
+        seq_witness_paths: Vec::new(),
     }))
 }
 

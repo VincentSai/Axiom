@@ -406,7 +406,7 @@ pub fn build_hole_prompt_with_obligations(
                 ));
                 match &ob.outcome {
                     ObligationOutcome::Failed { counter_example } => {
-                        prompt.push_str(&format!("      Counter-Example: {:?}\n", counter_example));
+                        prompt.push_str(&format!("      Counter-Example: {}\n", counter_example));
                     }
                     ObligationOutcome::Unknown(reason) => {
                         prompt.push_str(&format!("      Unknown Reason: {}\n", reason));
@@ -419,7 +419,7 @@ pub fn build_hole_prompt_with_obligations(
             }
         }
         prompt.push_str(
-            "The SMT solver proved your previous expression violates one or more contracts or invariants on the counter-example above.\n",
+            "Each obligation has its own model. Keep inputs separate. Unavailable or approximate values cannot be replayed exactly. Keep the contract unchanged.\n",
         );
         prompt.push_str(
             "Repair Guidance: Trace your previous candidate on the exact counter-example values and inspect each failed obligation above. Fix the logic or handle the failing case so that ALL requires assumptions imply ALL ensures clauses and type invariants.\n",

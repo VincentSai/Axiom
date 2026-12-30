@@ -1466,6 +1466,7 @@ fn verify(
         .and_then(|dir| fs::canonicalize(dir).ok());
 
     let mut all_ok = true;
+    let mut skipped_functions = Vec::new();
     let mut proved_count = 0usize;
     let mut violation_count = 0usize;
     let mut weak_count = 0usize;
@@ -1540,6 +1541,10 @@ fn verify(
                 axiom_diagnostics::evaluate_verify_gate(strict, r.status, r.has_contracts);
             if !gate_ok || (fail_on_weak && is_weak) {
                 all_ok = false;
+            }
+            if r.status == DiagnosticStatus::Skipped && matches!(format, OutputFormat::Text) {
+                let name = r.function_name.as_deref().unwrap_or("module");
+                skipped_functions.push(format!("{} / {name} — {}", file.display(), r.diagnosis));
             }
             if is_weak {
                 weak_count += 1;
@@ -1680,7 +1685,7 @@ fn verify(
                         DiagnosticStatus::ContractViolation => {
                             println!("  [VIOLATION] {func_name} - {}", r.diagnosis);
                             if let Some(ce) = &r.counter_example {
-                                println!("    Counter-Example: {ce:?}");
+                                println!("    Counter-Example: {ce}");
                             }
                             for ob in &r.obligations {
                                 if matches!(ob.outcome, ObligationOutcome::Failed { .. }) {
@@ -1768,6 +1773,9 @@ fn verify(
                 "Summary: {} file(s), {proved_count} proved, {violation_count} violation(s), {weak_count} weak, {error_count} error(s)",
                 files.len()
             );
+            for skipped in skipped_functions {
+                println!("  Skipped: {skipped}");
+            }
         }
     }
 
@@ -2019,25 +2027,22 @@ fn enforce_code_emission_gate(
         });
     }
 
-    let has_effective_contracts = |f: &axiom_ast::FunctionDecl| {
-        let has_return_invariant = module.type_has_record_invariants(&f.return_type);
-        let is_uncontracted_ghost = f.is_ghost && f.ensures.is_empty() && !has_return_invariant;
-        !is_uncontracted_ghost && (f.has_contracts() || has_return_invariant)
-    };
-
-    let has_contracted = module.functions.iter().any(has_effective_contracts);
+    let has_contracted = module
+        .functions
+        .iter()
+        .any(|f| module.has_effective_contracts(f));
 
     if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, has_contracted, false) {
         let smt_results = axiom_smt::verify_module(module);
         for f in &module.functions {
-            let f_has_contracts = has_effective_contracts(f);
+            let f_has_contracts = module.has_effective_contracts(f);
             let smt_result = smt_results.get(&f.name);
             let is_proved = matches!(smt_result, Some(axiom_smt::SmtResult::Proved { .. }));
             if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, f_has_contracts, is_proved)
             {
                 let reason = match smt_result {
                     Some(axiom_smt::SmtResult::CounterExample(ce)) => {
-                        format!("counter-example found: {ce:?}")
+                        format!("counter-example found: {ce}")
                     }
                     Some(axiom_smt::SmtResult::VacuousContract { reason }) => {
                         format!("vacuous contract: {reason}")
@@ -2089,6 +2094,20 @@ fn verify_and_transpile_module(
         );
     }
 
+    if !unsafe_unverified {
+        let unverified: Vec<_> = module
+            .functions
+            .iter()
+            .filter(|f| !f.is_ghost && !module.has_effective_contracts(f))
+            .map(|f| f.name.as_str())
+            .collect();
+        if !unverified.is_empty() {
+            rust = format!(
+                "// Unverified functions: {} (no standalone contract)\n{rust}",
+                unverified.join(", ")
+            );
+        }
+    }
     Ok(rust)
 }
 
@@ -2370,7 +2389,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     match res {
                         SmtResult::CounterExample(inputs) => {
                             return Err(CliError::HoleVerificationRejected(format!(
-                                "counter-example for ?{hole_id} with inputs: {inputs:?}"
+                                "counter-example for ?{hole_id} with inputs: {inputs}"
                             )));
                         }
                         SmtResult::Unknown(reason) | SmtResult::Skipped(reason) => {
@@ -2572,7 +2591,7 @@ fn print_failed_obligations(obligations: &[axiom_agent_pool::ObligationReport], 
         println!("{indent}  - [{}] {:?}: {}", ob.id, ob.kind, ob.description);
         match &ob.outcome {
             ObligationOutcome::Failed { counter_example } => {
-                println!("{indent}      Counter-example: {counter_example:?}");
+                println!("{indent}      Counter-example: {counter_example}");
             }
             ObligationOutcome::Unknown(reason) => {
                 println!("{indent}      Unknown reason: {reason}");

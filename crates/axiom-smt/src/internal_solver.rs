@@ -247,7 +247,7 @@ fn verify_with_internal_solver_impl(
         let body_val = match eval_expr(&func.body, &mut env.clone(), ctx) {
             Ok(v) => v,
             Err(_) => {
-                return SmtResult::CounterExample(point.clone());
+                return SmtResult::CounterExample(point.clone().into());
             }
         };
 
@@ -282,7 +282,7 @@ fn verify_with_internal_solver_impl(
         }
 
         if !ens_met {
-            return SmtResult::CounterExample(point.clone());
+            return SmtResult::CounterExample(point.clone().into());
         }
     }
 

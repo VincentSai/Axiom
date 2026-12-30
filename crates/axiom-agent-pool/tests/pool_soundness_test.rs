@@ -479,3 +479,22 @@ fn stale_root_rebase_rejects_merged_effect_and_type_violations() {
     assert_eq!(pool_ty.current_root(), Some(latest_ty_root));
     let _ = fs::remove_dir_all(&dir_ty);
 }
+
+#[test]
+fn batch_assembly_preserves_source_order_and_standalone_coverage() {
+    for source in [
+        "",
+        "ghost fn helper(x: Int) -> Int { x }",
+        "fn id(x: Int) -> Int ensures { result == x } { x }",
+    ] {
+        let pool = AgentTaskPool::from_source(source).unwrap();
+        assert!(pool.module_verified());
+        assert!(pool.assemble_verified_module().is_ok());
+    }
+    let pool=AgentTaskPool::from_source("ghost fn helper() -> Int { 0 } fn z() -> Int ensures { result == helper() } { 1 } fn a() -> Int ensures { result == 0 } { 1 }").unwrap();
+    assert!(!pool.module_verified());
+    let err = pool.assemble_verified_module().unwrap_err();
+    assert!(
+        matches!(err,PoolError::ModuleVerificationFailed{function_name,reason} if function_name=="z"&&reason.contains("z::ensures_0"))
+    );
+}

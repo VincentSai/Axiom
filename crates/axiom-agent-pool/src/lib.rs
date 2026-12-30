@@ -73,6 +73,8 @@ pub struct SubmitOutcomeDto {
     pub obligations_checked: Option<usize>,
     pub cas_events: Vec<CasEvent>,
     pub counter_example: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter_example_exact: Option<axiom_smt::counterexample::Assignments>,
     pub reason: Option<String>,
     pub conflict_report: Option<AstConflictReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +115,7 @@ impl SubmitOutcomeDto {
             obligations_checked: None,
             cas_events: Vec::new(),
             counter_example: None,
+            counter_example_exact: None,
             reason: Some(err.to_string()),
             conflict_report: None,
             failed_obligations: Vec::new(),
@@ -146,7 +149,7 @@ impl SubmitOutcome {
                     None,
                     None,
                     None,
-                    Some(format!("{ce:?}")),
+                    Some(ce.to_string()),
                     Some("SMT counterexample found violating contract".to_string()),
                 ),
                 SmtResult::Sampled { points_checked } => (
@@ -197,6 +200,10 @@ impl SubmitOutcome {
             obligations_checked,
             cas_events: self.cas_events.clone(),
             counter_example,
+            counter_example_exact: match &self.smt_result {
+                SmtResult::CounterExample(ce) => Some(ce.assignments().clone()),
+                _ => None,
+            },
             reason,
             conflict_report: self.conflict_report.clone(),
             failed_obligations: self.failed_obligations.clone(),
@@ -966,7 +973,7 @@ impl AgentTaskPool {
             let failure_reasons: Vec<String> = cascade_report
                 .failures
                 .iter()
-                .map(|f| format!("{}: {}", f.function_name, f.reason))
+                .map(|f| format!("{} -> {}: {}", f.trigger_symbol, f.function_name, f.reason))
                 .collect();
             let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
                 .failures
@@ -1107,7 +1114,9 @@ impl AgentTaskPool {
                     let failure_reasons: Vec<String> = cascade_report
                         .failures
                         .iter()
-                        .map(|f| format!("{}: {}", f.function_name, f.reason))
+                        .map(|f| {
+                            format!("{} -> {}: {}", f.trigger_symbol, f.function_name, f.reason)
+                        })
                         .collect();
                     let cascade_failed_obligations: Vec<ObligationReport> = cascade_report
                         .failures
@@ -1216,19 +1225,40 @@ impl AgentTaskPool {
 
     /// Check whether all contracted functions in the working module are formally proved under current rules.
     pub fn module_verified(&self) -> bool {
-        let contracted_functions: Vec<&axiom_ast::FunctionDecl> = self
-            .verified_module
+        self.verify_module_contracts().is_ok()
+    }
+
+    fn verify_module_contracts(&self) -> Result<(), PoolError> {
+        let module = &self.verified_module;
+        let functions: Vec<_> = module
             .functions
             .iter()
-            .filter(|f| has_effective_contracts(f, &self.verified_module))
+            .filter(|f| module.has_effective_contracts(f))
             .collect();
-        if contracted_functions.is_empty() {
-            return true;
+        let batch = axiom_smt::verify_module_with_obligations(module, &functions, false, 0);
+        for (function_name, res, obligations, _) in batch {
+            if res.is_proved() {
+                continue;
+            }
+            let failed = extract_failed_obligations(&obligations);
+            let mut reason = match res {
+                SmtResult::CounterExample(ce) => format!("CounterExample: {ce}"),
+                other => format!("{other:?}"),
+            };
+            if !failed.is_empty() {
+                let details = failed
+                    .iter()
+                    .map(|ob| format!("{} ({:?})", ob.id, ob.kind))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                reason.push_str(&format!("; failed obligations: {details}"));
+            }
+            return Err(PoolError::ModuleVerificationFailed {
+                function_name,
+                reason,
+            });
         }
-        contracted_functions.into_iter().all(|func| {
-            let (res, _) = verify_function_with_obligations(func, &self.verified_module);
-            res.is_proved()
-        })
+        Ok(())
     }
 
     /// Check whether the workspace/pool is fully verified:
@@ -1278,31 +1308,7 @@ impl AgentTaskPool {
             PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message))
         })?;
 
-        // [Ticket 17 / Review Spec 2]: 唯一发布强门禁：全模块契约覆盖校验
-        for func in &self.verified_module.functions {
-            if has_effective_contracts(func, &self.verified_module) {
-                let (res, obligations) =
-                    verify_function_with_obligations(func, &self.verified_module);
-                if !res.is_proved() {
-                    let failed = extract_failed_obligations(&obligations);
-                    let reason = if failed.is_empty() {
-                        format!("{res:?}")
-                    } else {
-                        let details = failed
-                            .iter()
-                            .map(|ob| format!("{} ({:?})", ob.id, ob.kind))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        format!("{res:?}; failed obligations: {details}")
-                    };
-                    return Err(PoolError::ModuleVerificationFailed {
-                        function_name: func.name.clone(),
-                        reason,
-                    });
-                }
-            }
-        }
-
+        self.verify_module_contracts()?;
         Ok(self.verified_module.clone())
     }
 
@@ -1313,21 +1319,8 @@ impl AgentTaskPool {
     }
 }
 
-fn is_uncontracted_ghost_helper(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
-    func.is_ghost
-        && func.ensures.is_empty()
-        && !module.type_has_record_invariants(&func.return_type)
-}
-
 fn has_effective_postconditions(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
     !func.ensures.is_empty() || module.type_has_record_invariants(&func.return_type)
-}
-
-fn has_effective_contracts(func: &axiom_ast::FunctionDecl, module: &Module) -> bool {
-    if is_uncontracted_ghost_helper(func, module) {
-        return false;
-    }
-    func.has_contracts() || module.type_has_record_invariants(&func.return_type)
 }
 
 fn extract_failed_obligations(obligations: &[ObligationReport]) -> Vec<ObligationReport> {

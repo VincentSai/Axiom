@@ -207,6 +207,23 @@ fn transfer(from: Account, to: Account, amount: Decimal) -> TransferResult
 - `HealStepRecord.failed_obligations`
 - `CascadeFailure.failed_obligations`
 
+#### 精确反例与旧报告
+
+函数报告、失败义务和提交结果通过 `counter_example_exact` 按变量名提供模型值。每个义务可能由不同查询产生，重放时按义务 ID 单独取值。下面的模型包含超出 JavaScript 安全整数范围的输入和金额 −1.234567。
+
+```json
+{
+  "counter_example_exact": {
+    "x": { "kind": "Int", "value": "9007199254740993" },
+    "money": { "kind": "DecimalMicros", "value": "-1234567" }
+  }
+}
+```
+
+整数和定点微元使用十进制字符串。JavaScript 可用 `BigInt` 读取，Rust 可用 `CounterExample::assignments` 查看类型，或用 `exact_i64` 取得整数和微元。`Bool` 使用布尔值，`Real` 保留十进制或分数文本。`Unavailable` 表示缺失、无法解析或尚不支持的复合值。内部采样值和仅有历史数字的报告标为 `Approximate`，不能据此重建精确输入。缺少模型值不会改变求解结果。
+
+旧字段 `counter_example` 对诊断和义务仍是数值对象，对提交结果仍是文本。旧版 Rust 调用方可继续用 `get` 或索引读取近似的 `f64` 视图。构造历史数据时可将 `HashMap<String, f64>` 通过 `.into()` 转换。新代码应使用带类型的值。CLI 文本、SARIF、LSP、自愈提示、级联及数据库拒绝消息统一显示数值与单位。证明收据、离线证书和仅返回状态的门禁不存放模型，无需迁移。
+
 ### 4.3 契约强度检查 (`--check-contract-strength` / `--max-mutants`)
 运行 `axiom verify <file> --check-contract-strength [--max-mutants <n>]`（可与 `--json`、`--strict`、`--fail-on-weak` 组合）会对函数体执行确定性 AST 变异检验（Contract Falsification），防止过于宽松的契约（如 `ensures { true }`）伪装成有效证明：
 - **变异算子**：覆盖算术/比较运算符、字面量、取反、常量置零、单位 `Enum` 变体替换、`RecordInit`、`RecordUpdate` 与 `Call` 参数表达式变异；`v1.2.0` 新增 **`if`-条件边界翻转变异（`condition: ...`）**，并将 `"swap if/else branches"`（脱糖后的 `Bool` `match` 分支互换）、`"drop logical negation (!)"` 与高信号 `condition:` 翻转排在 `max_mutants`（默认 `DEFAULT_MAX_MUTANTS = 10`）截断之前。
@@ -325,7 +342,7 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.3.2`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v16-holetask-v3-and-mul-div-floor`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.3.2`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
 - `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、`import` 声明、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
 - `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--max-mutants <n>] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件（含 `import` 依赖解析）或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--max-mutants <n>` 控制每个函数的最大变异测试数（默认 `10`）；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。

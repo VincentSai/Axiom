@@ -12,7 +12,7 @@ use axiom_ast::{
     BinaryOperator, Expr, FunctionDecl, Literal, Module, Pattern, Type, TypeDef, UnaryOperator,
 };
 use axiom_diagnostics::typecheck::check_module_types_skip_holes;
-use axiom_diagnostics::{diagnose_module, DiagnosticReport, DiagnosticStatus};
+use axiom_diagnostics::{DiagnosticReport, DiagnosticStatus, EditorDiagnostics};
 use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::{
@@ -96,9 +96,10 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                         doc.get("uri").and_then(Value::as_str),
                         doc.get("text").and_then(Value::as_str),
                     ) {
+                        state.editors.remove(uri);
                         state.bump_generation(uri);
                         state.documents.insert(uri.to_owned(), text.to_owned());
-                        let diagnostics = fast_static_diagnostics(uri, text);
+                        let diagnostics = state.static_update(uri, text);
                         publish_diagnostics_locked(&writer, uri, diagnostics)?;
                     }
                 }
@@ -118,7 +119,7 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                     if let (Some(uri), Some(text)) = (uri, new_text) {
                         state.bump_generation(uri);
                         state.documents.insert(uri.to_owned(), text.to_owned());
-                        let diagnostics = fast_static_diagnostics(uri, text);
+                        let diagnostics = state.static_update(uri, text);
                         publish_diagnostics_locked(&writer, uri, diagnostics)?;
                     }
                 }
@@ -137,22 +138,21 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                             state.documents.get(uri).cloned()
                         };
                         if let Some(text) = text_owned {
-                            let (gen_arc, expected_gen) = state.bump_generation(uri);
-                            let writer_bg = Arc::clone(&writer);
-                            let uri_bg = uri.to_owned();
                             state.reap_finished_verifications();
-                            let handle = thread::spawn(move || {
-                                if gen_arc.load(Ordering::SeqCst) != expected_gen {
-                                    return;
+                            let mut saves = vec![(uri.to_owned(), text)];
+                            if let Some(path) = uri_to_file_path(uri) {
+                                let path = canonical_like_path(&path);
+                                for (root, files) in &state.imports {
+                                    if root != uri && files.contains(&path) {
+                                        if let Some(text) = state.documents.get(root) {
+                                            saves.push((root.clone(), text.clone()));
+                                        }
+                                    }
                                 }
-                                let diagnostics = full_z3_diagnostics(&uri_bg, &text);
-                                if gen_arc.load(Ordering::SeqCst) != expected_gen {
-                                    return;
-                                }
-                                let _ =
-                                    publish_diagnostics_locked(&writer_bg, &uri_bg, diagnostics);
-                            });
-                            state.pending_verifications.push(handle);
+                            }
+                            for (root, source) in saves {
+                                state.save(&root, &source, Arc::clone(&writer));
+                            }
                         }
                     }
                 }
@@ -165,6 +165,9 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
                 {
                     state.bump_generation(uri);
                     state.documents.remove(uri);
+                    state.doc_generations.remove(uri);
+                    state.imports.remove(uri);
+                    state.editors.remove(uri);
                     publish_diagnostics_locked(&writer, uri, Vec::new())?;
                 }
             }
@@ -221,11 +224,60 @@ fn run_lsp_io_inner<R: BufRead, W: Write + Send + 'static>(
 struct LspState {
     documents: HashMap<String, String>,
     doc_generations: HashMap<String, Arc<AtomicU64>>,
+    imports: HashMap<String, Vec<PathBuf>>,
+    editors: HashMap<String, Arc<Mutex<EditorDiagnostics>>>,
     pending_verifications: Vec<JoinHandle<()>>,
     shutdown_received: bool,
 }
 
 impl LspState {
+    fn load(&mut self, uri: &str, source: &str) -> Result<Module, Value> {
+        match load_lsp_module(uri, source) {
+            Ok((module, paths)) => {
+                if self.imports.get(uri) != Some(&paths) {
+                    self.editors.remove(uri);
+                }
+                self.imports.insert(uri.into(), paths);
+                Ok(module)
+            }
+            Err(err) => {
+                self.editors.remove(uri);
+                Err(load_error_to_lsp_diagnostic(uri, source, &err))
+            }
+        }
+    }
+
+    fn static_update(&mut self, uri: &str, source: &str) -> Vec<Value> {
+        match self.load(uri, source) {
+            Ok(module) => fast_static_diagnostics(&module, source),
+            Err(err) => vec![err],
+        }
+    }
+
+    fn save<W: Write + Send + 'static>(&mut self, uri: &str, source: &str, writer: Arc<Mutex<W>>) {
+        let (generation, expected) = self.bump_generation(uri);
+        let loaded = self.load(uri, source);
+        let editor = Arc::clone(self.editors.entry(uri.into()).or_default());
+        let source = source.to_owned();
+        let uri = uri.to_owned();
+        self.pending_verifications.push(thread::spawn(move || {
+            let mut cache = editor.lock().unwrap_or_else(|e| e.into_inner());
+            if generation.load(Ordering::SeqCst) != expected {
+                return;
+            }
+            let diagnostics = match loaded {
+                Ok(module) => save_diagnostics(&mut cache, &module, &source).0,
+                Err(err) => vec![err],
+            };
+            drop(cache);
+            // Check while holding the same lock as static and close publications.
+            let mut output = writer.lock().unwrap_or_else(|e| e.into_inner());
+            if generation.load(Ordering::SeqCst) == expected {
+                let _ = publish_diagnostics(&mut *output, &uri, diagnostics);
+            }
+        }));
+    }
+
     fn bump_generation(&mut self, uri: &str) -> (Arc<AtomicU64>, u64) {
         let counter = self
             .doc_generations
@@ -589,13 +641,8 @@ fn load_error_to_lsp_diagnostic(uri: &str, source: &str, err: &LoadError) -> Val
 }
 
 /// Fast static diagnostics for `didOpen` / `didChange` (parse, effects, unresolved holes, typecheck — no Z3).
-fn fast_static_diagnostics(uri: &str, source: &str) -> Vec<Value> {
-    let (module, _) = match load_lsp_module(uri, source) {
-        Ok(loaded) => loaded,
-        Err(err) => return vec![load_error_to_lsp_diagnostic(uri, source, &err)],
-    };
-
-    if let Err(eff_err) = check_module_effects(&module) {
+fn fast_static_diagnostics(module: &Module, source: &str) -> Vec<Value> {
+    if let Err(eff_err) = check_module_effects(module) {
         let fn_name = match &eff_err {
             EffectError::UndefinedEffect { function, .. }
             | EffectError::UndeclaredEffect { function, .. }
@@ -617,7 +664,7 @@ fn fast_static_diagnostics(uri: &str, source: &str) -> Vec<Value> {
     }
 
     let mut diagnostics = Vec::new();
-    for hole in extract_holes(&module) {
+    for hole in extract_holes(module) {
         let (line_1based, col_1based) =
             find_function_declaration_line(source, &hole.target_function).unwrap_or((1, 1));
         let line = line_1based.saturating_sub(1);
@@ -633,7 +680,7 @@ fn fast_static_diagnostics(uri: &str, source: &str) -> Vec<Value> {
         ));
     }
 
-    if let Err(type_err) = check_module_types_skip_holes(&module) {
+    if let Err(type_err) = check_module_types_skip_holes(module) {
         let (line, col) = find_function_declaration_pos(source, &type_err.function_name)
             .or_else(|| find_type_declaration_pos(source, &type_err.function_name))
             .or_else(|| find_effect_declaration_pos(source, &type_err.function_name))
@@ -652,20 +699,19 @@ fn fast_static_diagnostics(uri: &str, source: &str) -> Vec<Value> {
     diagnostics
 }
 
-/// Full verification diagnostics (including Z3 SMT proofs) for `didSave`.
-fn full_z3_diagnostics(uri: &str, source: &str) -> Vec<Value> {
-    let (module, _) = match load_lsp_module(uri, source) {
-        Ok(loaded) => loaded,
-        Err(err) => return vec![load_error_to_lsp_diagnostic(uri, source, &err)],
-    };
-    let reports = diagnose_module(&module);
-    let mut diagnostics = Vec::new();
-    for report in &reports {
-        if let Some(diag) = report_to_lsp_diagnostic(source, report) {
-            diagnostics.push(diag);
-        }
-    }
-    diagnostics
+fn save_diagnostics(
+    cache: &mut EditorDiagnostics,
+    module: &Module,
+    source: &str,
+) -> (Vec<Value>, usize) {
+    let (reports, verified) = cache.update(module, axiom_db::CURRENT_VERIFICATION_PROFILE);
+    (
+        reports
+            .iter()
+            .filter_map(|r| report_to_lsp_diagnostic(source, r))
+            .collect(),
+        verified,
+    )
 }
 
 fn report_to_lsp_diagnostic(source: &str, report: &DiagnosticReport) -> Option<Value> {
@@ -1973,6 +2019,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn save_imports_update_callers_and_keep_other_errors() {
+        let dir = std::env::temp_dir().join(format!("ax-save-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let import = dir.join("lib.ax");
+        let root = dir.join("entry.ax");
+        let uri = path_to_file_uri(&root);
+        let source = r#"import "lib.ax" as Lib;
+        fn mid() -> Int ensures { result == 1 } { Lib.value() }
+        fn end() -> Int ensures { result == 1 } { mid() }
+        fn other(x: Int,money: Decimal) -> Int requires { x == 9007199254740993, money == -1.234567d } ensures { result == 0 } { x }"#;
+        fs::write(&root, source).unwrap();
+        let mut editor = EditorDiagnostics::default();
+        for (value, n, errors) in [(0, 4, 4), (1, 3, 1)] {
+            fs::write(
+                &import,
+                format!("fn value() -> Int ensures {{ result == 1 }} {{ {value} }}"),
+            )
+            .unwrap();
+            let (module, _) = load_lsp_module(&uri, source).unwrap();
+            let (diags, count) = save_diagnostics(&mut editor, &module, source);
+            assert_eq!(count, n, "{diags:?}");
+            assert_eq!(diags.len(), errors, "{diags:?}");
+            let msg = diags.last().unwrap()["message"].as_str().unwrap();
+            assert!(
+                msg.contains("9007199254740993 (Int)") && msg.contains("-1234567 (DecimalMicros)"),
+                "{msg}"
+            );
+        }
+        let alias = source.replace("Lib", "Other");
+        let (module, _) = load_lsp_module(&uri, &alias).unwrap();
+        let (diags, _) = save_diagnostics(&mut editor, &module, &alias);
+        assert_eq!(diags.len(), 1);
+        let mut state = LspState::default();
+        state
+            .editors
+            .insert(uri.clone(), Arc::new(Mutex::new(editor)));
+        assert!(state.load(&uri, "fn broken(").is_err());
+        assert!(!state.editors.contains_key(&uri));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn superseded_saves_do_not_publish_after_edit_or_close() {
+        let uri = "file:///nonexistent_dir_xyz/saving.ax";
+        let source = "fn broken() -> Int ensures { result == 0 } { 1 }";
+        let mut state = LspState::default();
+        let writer = Arc::new(Mutex::new(Vec::new()));
+        state.static_update(uri, source);
+        let cache = Arc::clone(state.editors.entry(uri.into()).or_default());
+        let hold = cache.lock().unwrap();
+        state.save(uri, source, writer.clone());
+        state.save(uri, source, writer.clone());
+        state.bump_generation(uri);
+        state.editors.remove(uri);
+        publish_diagnostics_locked(&writer, uri, vec![]).unwrap();
+        let at_close = writer.lock().unwrap().len();
+        drop(hold);
+        state.join_all_verifications();
+        assert_eq!(writer.lock().unwrap().len(), at_close);
+    }
+
+    #[test]
     fn uri_and_path_roundtrip_windows_and_unix() {
         let win_encoded = "file:///D%3A/Workspace/My%20Axiom/ledger.ax";
         let win_path = uri_to_file_path(win_encoded).expect("decode windows %3A URI");
@@ -2022,7 +2130,7 @@ mod tests {
         let ledger_text =
             fs::read_to_string(&canonical_ledger).expect("read multi_file_ledger/ledger.ax");
 
-        let diags = fast_static_diagnostics(&ledger_uri, &ledger_text);
+        let diags = LspState::default().static_update(&ledger_uri, &ledger_text);
         assert!(
             diags.is_empty(),
             "expected zero static diagnostics for multi-file ledger, got: {diags:?}"
@@ -2102,7 +2210,8 @@ mod tests {
             "}",
         ]
         .join("\n");
-        let diags = fast_static_diagnostics("file:///nonexistent_dir_xyz/mixed.ax", &source);
+        let diags =
+            LspState::default().static_update("file:///nonexistent_dir_xyz/mixed.ax", &source);
         let codes: Vec<&str> = diags.iter().filter_map(|d| d["code"].as_str()).collect();
         assert!(
             codes.contains(&"AX004") && codes.contains(&"AX002"),

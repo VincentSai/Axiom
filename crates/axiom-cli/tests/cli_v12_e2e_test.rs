@@ -541,3 +541,271 @@ fn export_ffi_self_contained_ts_bigint_and_unity_bridge_dynamic_bindings() {
         fs::read_to_string(bridge_dir.join("axiom_unity_ffi.rs")).expect("axiom_unity_ffi.rs");
     assert!(ffi_rs.contains("pub extern \"C\" fn axiom_apply_damage"));
 }
+
+#[test]
+fn ordered_list_match_cannot_hide_a_bad_first_arm() {
+    let dir = TestDir::new("ordered");
+    let path = dir.write(
+        "match.ax",
+        r#"
+        fn direct(b: Option<Bool>) -> List<Int> ensures { len(result) == 2 } {
+            match b {
+                Some(true) => push([1,2],3),
+                Some(_) => push([1],2),
+                None => [1,2],
+            }
+        }
+        fn wrapped(b: Option<Bool>) -> Option<List<Int>>
+            ensures { match result { Some(xs) => len(xs) == 2, None => true, } }
+        {
+            match b {
+                Some(true) => Option.Some(push([1,2],3)),
+                Some(_) => Option.Some(push([1],2)),
+                None => Option.None,
+            }
+        }
+        type Bag = { xs: List<Int> }
+        fn record(b: Bool) -> Bag ensures { len(result.xs) == 2 } {
+            match b {
+                true => Bag { xs: push([1,2],3) },
+                true => Bag { xs: push([1],2) },
+                _ => Bag { xs: [1,2] },
+            }
+        }
+    "#,
+    );
+    let out = run_axiom(&["verify", "--strict", "--json", path_str(&path)]);
+    assert_fail(&out, "strict");
+    let reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reports.len(), 3);
+    for r in reports {
+        assert_eq!(r["status"], "ContractViolation", "{r}");
+    }
+    assert_fail(&run_axiom(&["emit-rust", path_str(&path)]), "export");
+}
+
+#[test]
+fn wrapped_vacuity_is_checked_even_without_explicit_requires() {
+    let dir = TestDir::new("vacuity");
+    let path = dir.write(
+        "inputs.ax",
+        r#"
+        type Void = { n: Int } invariant { n >= 1, n <= 0 }
+        type Single = | Item(v: Void)
+        type Choice = | Value(v: Void) | Empty
+        fn plain(x: Void) -> Int ensures { result == 99 } { 0 }
+        fn wrapped(x: Single) -> Int ensures { result == 99 } { 0 }
+        fn explicit(x: Single) -> Int requires { true } ensures { result == 99 } { 0 }
+        fn both(x: Result<Void, Void>) -> Int ensures { result == 99 } { 0 }
+        fn valid(x: Option<Void>) -> Int ensures { result == 0 } { 0 }
+        fn choice(x: Choice) -> Int ensures { result == 1 } { 0 }
+        fn one(x: Result<Int, Void>) -> Int ensures { result == 0 } { 0 }
+    "#,
+    );
+    let out = run_axiom(&["verify", "--strict", "--json", path_str(&path)]);
+    let reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reports.len(), 7, "{reports:?}");
+    for r in reports {
+        let expected = match r["function_name"].as_str().unwrap() {
+            "valid" | "one" => "Proved",
+            "choice" => "ContractViolation",
+            _ => "VacuousContract",
+        };
+        assert_eq!(r["status"], expected, "{r}");
+    }
+    let module = axiom_parser::parse_module(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(matches!(
+        axiom_smt::verify_function_in_module(&module.functions[1], &module),
+        axiom_smt::SmtResult::VacuousContract { .. }
+    ));
+    let alone=dir.write("single.ax", "type Void = { n: Int } invariant { n >= 1, n <= 0 } type Single = | Item(v: Void) fn wrapped(x: Single) -> Int ensures { result == 99 } { 0 }");
+    assert_fail(
+        &run_axiom(&["emit-rust", path_str(&alone)]),
+        "vacuous export",
+    );
+}
+
+fn check_rust_profiles(dir: &TestDir, src: &str, probe: &str) {
+    let path = dir.write("test.ax", src);
+    let out = run_axiom(&["emit-rust", path_str(&path)]);
+    assert_ok(&out, "verified export");
+    let rust = dir.write(
+        "main.rs",
+        &format!(
+            "{}\nfn main() {{ {probe} }}",
+            String::from_utf8(out.stdout).unwrap()
+        ),
+    );
+    for mode in ["yes", "no"] {
+        let exe = dir
+            .path
+            .join(format!("probe_{mode}{}", std::env::consts::EXE_SUFFIX));
+        let mut compiler = Command::new("rustc");
+        if mode == "no" {
+            compiler.arg("-O");
+        }
+        assert_ok(
+            &compiler
+                .arg("--edition=2021")
+                .arg("-C")
+                .arg(format!("debug-assertions={mode}"))
+                .arg(&rust)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap(),
+            "compile",
+        );
+        assert_ok(&Command::new(exe).output().unwrap(), "execute");
+    }
+}
+
+#[test]
+fn names_do_not_change_builtin_arguments() {
+    check_rust_profiles(
+        &TestDir::new("scope"),
+        r#"
+    fn scale(__ax_a: Int) -> Int requires { __ax_a == 3 } ensures { result == 6 } {
+        mul_div_floor(2, __ax_a, 1)
+    }
+    fn scale_control(n: Int) -> Int requires { n == 3 } ensures { result == 6 } {
+        mul_div_floor(2, n, 1)
+    }
+    fn append(__axiom_list: List<Int>) -> List<Int> requires { len(__axiom_list) == 2 } ensures { len(result) == 3 } {
+        concat([1], __axiom_list)
+    }
+    fn nested(xs: List<Int>) -> List<Int> requires { len(xs) == 2 } ensures { len(result) == 2 } {
+        let __axiom_list = xs;
+        push(push([], __axiom_list[0]), __axiom_list[1])
+    }
+    "#,
+        r#"
+        assert_eq!(scale(3),6);
+        assert_eq!(scale_control(3),6);
+        assert_eq!(append(vec![2,3]),vec![1,2,3]);
+        assert_eq!(nested(vec![7,8]),vec![7,8]);
+    "#,
+    );
+}
+
+#[test]
+fn skipped_caller_coverage_is_visible() {
+    let dir = TestDir::new("coverage");
+    let f = "fn inverse(x: Int) -> Int requires { x > 0 } ensures { result == 10 / x } { 10 / x }";
+    let path = dir.write(
+        "mixed.ax",
+        &format!("{f}\nfn demo() -> Int {{ inverse(0) }}"),
+    );
+    let out = run_axiom(&["verify", "--strict", path_str(&path)]);
+    assert_ok(&out, "uncontracted caller");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.split("Summary:").last().unwrap().contains("demo"),
+        "{text}"
+    );
+    let out = run_axiom(&["verify", "--json", "--strict", path_str(&path)]);
+    let reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(reports.iter().any(|r| r["status"] == "Skipped"
+        && r["function_name"] == "demo"
+        && r["has_contracts"] == false));
+    for (name, src, expected) in [
+        (
+            "mixed.ax",
+            fs::read_to_string(&path).unwrap(),
+            "Unverified functions: demo",
+        ),
+        ("all.ax", f.to_owned(), "All formal contracts proved"),
+        (
+            "none.ax",
+            "fn other() -> Int { 1 }".to_owned(),
+            "Unverified functions: other",
+        ),
+    ] {
+        let fixture = dir.write(name, &src);
+        let rust = run_axiom(&["emit-rust", path_str(&fixture)]);
+        assert_ok(&rust, "export");
+        assert!(String::from_utf8(rust.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("//") && line.contains(expected)));
+    }
+}
+
+#[test]
+fn ordered_branches_compile_and_respect_outer_conditions() {
+    check_rust_profiles(
+        &TestDir::new("ordered-positive"),
+        r#"
+     fn select(b: Option<Bool>, outer: Bool) -> List<Int>
+        ensures { len(result) == 2 }
+     {
+        if outer {
+            match b {
+                Some(true) => push([1], 2),
+                Some(_) => push([3], 4),
+                None => [5,6],
+            }
+        } else { [7,8] }
+     }
+    "#,
+        r#"
+        assert_eq!(select(Some(true),true),[1,2]);
+        assert_eq!(select(Some(false),true),[3,4]);
+        assert_eq!(select(None,true),[5,6]);
+        assert_eq!(select(Some(true),false),[7,8]);
+    "#,
+    );
+}
+
+#[test]
+fn exact_inputs_are_replayable_in_function_and_obligation_reports() {
+    let dir = TestDir::new("models");
+    let path=dir.write("model.ax",r#"
+        fn bad(x: Int, lo: Int, hi: Int, money: Decimal) -> Int
+            requires { x == 9007199254740993, lo == -9223372036854775807 - 1, hi == 9223372036854775807, money == -1.234567d }
+            ensures { result == 0 }
+        { x }
+    "#);
+    let out = run_axiom(&["verify", "--strict", "--json", path_str(&path)]);
+    let reports: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let r = &reports[0];
+    assert_eq!(r["status"], "ContractViolation", "{r}");
+    let model = &r["counter_example_exact"];
+    assert_eq!(model["x"], json!({"kind":"Int","value":"9007199254740993"}));
+    assert_eq!(model["lo"]["value"], "-9223372036854775808");
+    assert_eq!(model["hi"]["value"], "9223372036854775807");
+    assert_eq!(
+        model["money"],
+        json!({"kind":"DecimalMicros","value":"-1234567"})
+    );
+    assert!(r["counter_example"].is_object());
+    let failed = r["obligations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["outcome"]["Failed"].is_object())
+        .unwrap();
+    assert_eq!(&failed["outcome"]["Failed"]["counter_example_exact"], model);
+    let decoded: axiom_diagnostics::DiagnosticReport = serde_json::from_value(r.clone()).unwrap();
+    assert_eq!(
+        &serde_json::to_value(decoded).unwrap()["counter_example_exact"],
+        model
+    );
+}
+
+#[test]
+fn exact_models_render_in_text_and_sarif() {
+    let dir = TestDir::new("exact_report");
+    let path=dir.write("err.ax","fn wrong(x: Int, money: Decimal) -> Int requires { x == 9007199254740993, money == -1.234567d } ensures { result == 0 } { x }");
+    for format in ["text", "sarif"] {
+        let out = run_axiom(&["verify", "--strict", "--format", format, path_str(&path)]);
+        assert_fail(&out, format);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("wrong")
+                && text.contains("9007199254740993 (Int)")
+                && text.contains("-1234567 (DecimalMicros)"),
+            "{text}"
+        );
+    }
+}

@@ -336,74 +336,87 @@ pub fn parse_z3_output(stdout: &str) -> Result<Z3Result, String> {
 /// Extracts variable assignments from SMT-LIB2 model S-expressions.
 /// e.g. `(model (define-fun x () Real 10.5) (define-fun y () Int (- 5)))`
 fn parse_z3_model(output: &str) -> CounterExample {
-    let mut model = HashMap::new();
-    let lines: Vec<&str> = output.lines().collect();
-
-    for i in 0..lines.len() {
-        let line = lines[i].trim();
-        if line.starts_with("(define-fun ") {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                let var_name = parts[1].to_string();
-                if var_name == "result" {
-                    continue; // Skip the derived result variable
-                }
-
-                // Value might be on the same line or next line
-                if let Some(val) = extract_numeric_value(line) {
-                    model.insert(var_name, val);
-                } else if i + 1 < lines.len() {
-                    if let Some(val) = extract_numeric_value(lines[i + 1].trim()) {
-                        model.insert(var_name, val);
-                    }
-                }
+    use crate::smtlib2::{parse_sexp_script, SExp};
+    use crate::ModelValue;
+    fn numeral(value: &SExp, real: bool) -> Option<String> {
+        match value {
+            SExp::Atom(n)
+                if n.parse::<i64>().is_ok()
+                    || real
+                        && n.split_once('.').is_some_and(|(a, b)| {
+                            !a.is_empty()
+                                && !b.is_empty()
+                                && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+                        }) =>
+            {
+                Some(n.clone())
             }
+            SExp::List(items) => match items.as_slice() {
+                [op, n] if op.as_atom() == Some("-") => {
+                    if !real {
+                        return format!("-{}", n.as_atom()?)
+                            .parse::<i64>()
+                            .ok()
+                            .map(|v| v.to_string());
+                    }
+                    Some(format!("-{}", numeral(n, true)?))
+                }
+                [op, a, b] if real && op.as_atom() == Some("/") => {
+                    Some(format!("{}/{}", numeral(a, true)?, numeral(b, true)?))
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
-
-    model
+    fn collect(form: &SExp, values: &mut crate::counterexample::Assignments) {
+        let SExp::List(items) = form else {
+            return;
+        };
+        if items.first().and_then(SExp::as_atom) != Some("define-fun") {
+            if items
+                .first()
+                .and_then(SExp::as_atom)
+                .is_none_or(|s| s == "model")
+            {
+                for item in items {
+                    collect(item, values);
+                }
+            }
+            return;
+        }
+        let [_, SExp::Atom(name), SExp::List(args), sort, value] = items.as_slice() else {
+            return;
+        };
+        if !args.is_empty() || name == "result" {
+            return;
+        }
+        let parsed = match sort.as_atom() {
+            Some("Int") => numeral(value, false).map(ModelValue::Int),
+            Some("Real") => numeral(value, true).map(ModelValue::Real),
+            Some("Bool") => value
+                .as_atom()
+                .and_then(|s| s.parse().ok())
+                .map(ModelValue::Bool),
+            _ => None,
+        };
+        values.insert(name.clone(), parsed.unwrap_or(ModelValue::Unavailable));
+    }
+    let mut values = Default::default();
+    for form in parse_sexp_script(output).unwrap_or_default() {
+        collect(&form, &mut values);
+    }
+    CounterExample::from_model(values)
 }
 
-fn extract_numeric_value(text: &str) -> Option<f64> {
-    let text = text.trim().trim_end_matches(')').trim();
-
-    // Check for negative numbers like `(- 10.5)` or `(- 5)`
-    if text.contains("(- ") {
-        if let Some(start) = text.find("(- ") {
-            let sub = &text[start + 3..].trim_end_matches(')').trim();
-            if let Ok(n) = sub.parse::<f64>() {
-                return Some(-n);
-            }
-        }
+#[test]
+fn malformed_or_composite_values_are_not_guessed_from_embedded_numerals() {
+    let Z3Result::Sat(ce)=parse_z3_output("sat\n(model (define-fun x () Int (bogus 7)) (define-fun y () Int (- 9007199254740993)) (define-fun xs () (Seq Int) (seq.unit 42)))").unwrap() else {panic!()};
+    assert_eq!(ce.exact_i64("y"), Some(-9007199254740993));
+    for key in ["x", "xs"] {
+        assert_eq!(ce.assignments()[key], crate::ModelValue::Unavailable);
+        assert!(!ce.contains_key(key));
     }
-
-    // Check for rational division like `(/ 1.0 2.0)`
-    if text.contains("(/ ") {
-        if let Some(start) = text.find("(/ ") {
-            let sub = &text[start + 3..].trim_end_matches(')').trim();
-            let div_parts: Vec<&str> = sub.split_whitespace().collect();
-            if div_parts.len() == 2 {
-                if let (Ok(num), Ok(den)) =
-                    (div_parts[0].parse::<f64>(), div_parts[1].parse::<f64>())
-                {
-                    if den != 0.0 {
-                        return Some(num / den);
-                    }
-                }
-            }
-        }
-    }
-
-    // Direct float/int parse
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if let Some(last) = tokens.last() {
-        let cleaned = last.trim_matches(|c| c == '(' || c == ')');
-        if let Ok(n) = cleaned.parse::<f64>() {
-            return Some(n);
-        }
-    }
-
-    None
 }
 
 /// A sealed, read-only solver binary stored in a content-addressed sandbox path.

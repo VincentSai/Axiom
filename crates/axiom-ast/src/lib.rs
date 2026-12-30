@@ -519,6 +519,14 @@ pub struct Module {
 }
 
 impl Module {
+    /// Contracts checked by the proof, submission and emission gates. Ghost helpers
+    /// with only preconditions are checked at use sites, never on their own.
+    pub fn has_effective_contracts(&self, function: &FunctionDecl) -> bool {
+        !function.ensures.is_empty()
+            || (!function.is_ghost && !function.requires.is_empty())
+            || self.type_has_record_invariants(&function.return_type)
+    }
+
     /// Cycle-safe recursive check returning `true` if `ty` is a `Record` with invariants,
     /// contains a nested `Record` field with invariants, is an `Enum` with a variant payload
     /// containing a `Record` with invariants, or is `Option<T>` / `Result<T, E>` whose inner
