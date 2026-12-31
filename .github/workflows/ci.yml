@@ -227,6 +227,103 @@ jobs:
           sarif-file: ${{ runner.temp }}/action_dogfood.sarif.json
           upload-sarif: 'false'
 
+  mcp:
+    name: MCP and independent Rust host (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, windows-2025 ]
+    defaults:
+      run:
+        shell: bash
+    env:
+      MCP_PYTHON: '3.12.10'
+      PYTHONOPTIMIZE: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - name: Check out the commit under test
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ env.MCP_PYTHON }}
+          architecture: x64
+
+      - name: Set up the offline Agent runtime
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.19.0'
+          package-manager-cache: false
+
+      - name: Verify the official Z3 and MCP wheels and install the SDK
+        run: |
+          python -m pip --isolated download --quiet --only-binary=:all: --no-deps --require-hashes \
+            --dest target/mcp-wheels -r tools/mcp_verify/ci-wheels.txt
+          python -m pip --isolated install --quiet --only-binary=:all: \
+            target/mcp-wheels/mcp-*.whl -r tools/mcp_verify/requirements.txt
+
+      - name: Build the checked-out Axiom CLI
+        run: |
+          rustc --version
+          cargo generate-lockfile
+          cargo build --quiet --locked --release -p axiom-cli
+
+      - name: Check solver identity and lock this build
+        run: |
+          python - <<'PY'
+          from tools.mcp_verify.ci import prepare
+          prepare()
+          PY
+
+      - name: Exercise real MCP stdio, cancellation, links and toolchain failures
+        run: |
+          python - <<'PY'
+          import subprocess, sys
+          from tools.mcp_verify.ci import locked_tools
+          with locked_tools() as tools:
+              smoke = subprocess.run([sys.executable, "tools/mcp_verify/smoke.py",
+                                      "--axiom", tools.paths["axiom"]], capture_output=True, timeout=600)
+              if smoke.returncode or not smoke.stdout.rstrip().endswith(b"workspace snapshot OK"):
+                  sys.exit("MCP stdio smoke failed or did not finish")
+              print("MCP stdio and failure handling passed")
+          PY
+
+      - name: Check rejection, exact witnesses, repair, strict proof and 500 Rust host cases
+        run: |
+          python - <<'PY'
+          from tools.mcp_verify.ci import locked_tools, run_tests
+          with locked_tools():
+              run_tests("examples/mcp_credit_agent", {
+                  "test_workflow.CreditLoop.test_real_mcp_rejection_repair_and_host",
+                  "test_workflow.CreditLoop.test_external_agent_replay",
+                  "test_workflow.CreditLoop.test_pins_are_mandatory",
+                  "test_workflow.ToolchainChecks.test_refuse_chocolatey_shim_at_pin_and_load",
+                  "test_blind.BlindRun.test_external_agent_sees_only_public_context_and_uses_rejection",
+                  "test_blind.BlindRun.test_five_isolated_business_cases_have_independent_rust_oracles",
+                  "test_blind_summary.BlindSummary.test_conflicting_or_false_acceptance_cannot_enter_the_report",
+              })
+          PY
+
+      - name: Run offline feedback, protocol and evaluation regressions
+        run: |
+          python - <<'PY'
+          from tools.mcp_verify.ci import locked_tools, run_tests
+          with locked_tools():
+              run_tests("examples/benchmark_hole_eval", {
+                  "test_feedback.Feedback.test_compact_repair_uses_the_same_credit_failures_and_reproves",
+                  "test_protocol.Protocol.test_feedback_pair_uses_actual_repair_prompts_and_one_fixed_failure",
+                  "test_protocol.Protocol.test_credit_repair_recalls_exact_cap_and_overflow_models",
+                  "test_run_eval.TestRunEvalBudgetAndAblation.test_toolchain_drift_stops_before_submission_and_preserves_charged_call",
+              })
+          PY
+
   examples-and-benchmarks:
     name: Examples (Wasm -> TS) & Zero-API Benchmark Validators
     runs-on: ubuntu-latest

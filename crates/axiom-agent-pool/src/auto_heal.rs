@@ -69,6 +69,26 @@ pub enum StopReason {
     InfrastructureError,
 }
 
+/// Selects the presentation of an existing rejection, never the proof policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackMode {
+    #[default]
+    Full,
+    Compact,
+}
+
+impl std::str::FromStr for FeedbackMode {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(Self::Full),
+            "compact" => Ok(Self::Compact),
+            _ => Err("expected full or compact"),
+        }
+    }
+}
+
 /// Unknown usage stays unknown. A missing provider counter never means zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -91,6 +111,12 @@ impl TokenUsage {
 /// Aggregated outcome of an auto-heal workflow execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoHealOutcome {
+    #[serde(default)]
+    pub feedback_mode: FeedbackMode,
+    /// UTF-8 bytes of the system and user text for each attempted prompt.
+    /// Custom strategies that receive only a diagnostic do not send prompts.
+    #[serde(default)]
+    pub prompt_bytes: Vec<usize>,
     pub hole_id: String,
     pub success: bool,
     pub final_solution: Option<String>,
@@ -312,8 +338,12 @@ impl WitnessMemory {
                 "witness",
                 &(&report.id, &report.kind, counter_example.assignments()),
             );
+            // The lifetime set counts omissions. Only the bounded window
+            // determines whether this model is present in the next prompt.
             if !self.seen.insert(key) {
-                continue;
+                self.reports.retain(|old| {
+                    old.id != report.id || old.kind != report.kind || old.outcome != report.outcome
+                });
             }
             self.reports.push(report);
             if self.reports.len() > Self::LIMIT {
@@ -348,8 +378,25 @@ impl RepairFeedback {
         Some(message)
     }
 
-    pub fn prompt(&self) -> String {
+    fn prompt(&self, mode: FeedbackMode) -> String {
         let task = &self.task;
+        if mode == FeedbackMode::Compact && self.message.is_some() {
+            let mut diagnostic = self.summary().unwrap_or_default();
+            if let Some(candidate) = &self.candidate {
+                // Keep evidence intact. Omit the entire optional expression at
+                // the byte limit instead of cutting inside a literal or token.
+                if candidate.len() > 2048 {
+                    diagnostic.push_str(&format!(
+                        "\nPrevious expression omitted ({} bytes).",
+                        candidate.len()
+                    ));
+                } else {
+                    diagnostic.push_str(&format!("\nPrevious expression: {candidate}"));
+                }
+            }
+            diagnostic.push_str("\nKeep models separate. Fix only the expression. Keep contracts and permissions unchanged.");
+            return build_prompt(task, None, None, &[], Some(&diagnostic), mode);
+        }
         match self.candidate.as_deref() {
             Some(candidate) => build_hole_prompt_with_obligations(
                 task,
@@ -357,9 +404,85 @@ impl RepairFeedback {
                 self.message.as_deref(),
                 &self.obligations,
             ),
-            None => build_prompt(task, None, None, &[], self.summary().as_deref()),
+            None => build_prompt(
+                task,
+                None,
+                None,
+                &[],
+                self.summary().as_deref(),
+                FeedbackMode::Full,
+            ),
         }
     }
+}
+
+pub(crate) struct RepairOptions {
+    pub max_steps: usize,
+    pub enhance: bool,
+    pub mode: FeedbackMode,
+    pub secrets: Vec<String>,
+}
+
+impl RepairOptions {
+    // Redact the presentation only. Verification always sees the original AST.
+    fn redact(&self, mut text: String) -> String {
+        for secret in &self.secrets {
+            text = text.replace(secret, "[REDACTED]");
+        }
+        let delimiter = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.');
+        let mut result = String::with_capacity(text.len());
+        let mut credential_follows = false;
+        for part in text.split_inclusive(delimiter) {
+            let token = part.trim_end_matches(delimiter);
+            if token.is_empty() {
+                result.push_str(part);
+                continue;
+            }
+            let value = token.trim_end_matches('.');
+            if (value.starts_with("sk-") && value.len() >= 19)
+                || (value.starts_with("AIza") && value.len() >= 24)
+                || (credential_follows && value.len() >= 12)
+            {
+                result.push_str("[REDACTED]");
+                result.push_str(&part[value.len()..]);
+            } else {
+                result.push_str(part);
+            }
+            credential_follows = matches!(
+                value.to_ascii_lowercase().as_str(),
+                "bearer" | "x-api-key" | "x-goog-api-key" | "api_key" | "api-key" | "apikey"
+            ) || (value.eq_ignore_ascii_case("key") && part.ends_with('='));
+        }
+        result
+    }
+}
+
+pub(crate) fn run_prompt_repair(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    options: RepairOptions,
+    system: &str,
+    mut generate: impl FnMut(bool, &str, &mut TokenUsage) -> Result<String, PoolError>,
+) -> Result<AutoHealOutcome, PoolError> {
+    let mut sizes = Vec::new();
+    let mut outcome = run_repair(
+        pool,
+        hole_id,
+        options.max_steps,
+        options.enhance,
+        |_, feedback, usage| {
+            let prompt = options.redact(feedback.prompt(options.mode));
+            sizes.push(system.len() + prompt.len());
+            generate(feedback.message.is_some(), &prompt, usage)
+        },
+    )?;
+    for step in &mut outcome.history {
+        step.candidate_solution = options.redact(std::mem::take(&mut step.candidate_solution));
+        step.reason = step.reason.take().map(|reason| options.redact(reason));
+    }
+    outcome.feedback_mode = options.mode;
+    outcome.prompt_bytes = sizes;
+    Ok(outcome)
 }
 
 // Strict submission still seals and verifies its own solver. Pin the source
@@ -609,6 +732,8 @@ pub(crate) fn run_repair(
 
     let success = final_solution.is_some();
     Ok(AutoHealOutcome {
+        feedback_mode: FeedbackMode::Full,
+        prompt_bytes: Vec::new(),
         hole_id: hole_id.to_string(),
         success,
         final_solution,
@@ -686,6 +811,7 @@ pub fn build_hole_prompt_with_obligations(
         counter_example,
         failed_obligations,
         None,
+        FeedbackMode::Full,
     )
 }
 
@@ -695,6 +821,7 @@ fn build_prompt(
     counter_example: Option<&str>,
     failed_obligations: &[ObligationReport],
     diagnostic: Option<&str>,
+    mode: FeedbackMode,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str("You are an expert formal verification coding agent writing pure expressions in the Axiom language.\n\n");
@@ -774,15 +901,17 @@ fn build_prompt(
         }
     }
 
-    prompt.push_str("\nAxiom Syntax Rules:\n");
-    prompt.push_str("  - Pure `if cond { a } else { b }` expressions ALWAYS require braces `{ ... }` and an `else` branch (NEVER write `if ... then ...` or `cond ? a : b`).\n");
-    prompt.push_str("  - Use `0.0d` suffix for Decimal literals; NEVER mix Decimal with Float, and NEVER mix Decimal with Int in `+`, `-`, `%` (only `*` and `/` allow Decimal/Int scaling).\n");
-    prompt.push_str("  - Use `Enum.Variant` dot syntax for constructors and `match` patterns (e.g., `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`, `Fee.Flat(1.0d)`, `match x { Pat => expr, _ => fallback }`). `match` takes a SINGLE value (NO tuple matching `match (a, b)` — use nested `match`), and NO record destructuring (`match v { Type { a, b } => ... }` is invalid — use dot access `v.a`, `v.b`).\n");
-    prompt.push_str("  - Records: construct `Type { field: val }` and immutable update `{ ...rec, field: val }` or `Type { ...rec, field: val }`.\n");
-    prompt.push_str("  - Blocks: `{ let a = e; tail }` (no loops, no mutation, no `return`).\n");
-    prompt.push_str("  - Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.\n");
-    prompt.push_str("  - Overflow-safe scaled division: `mul_div_floor(a, b, c)` computes exact `floor(a * b / c)` for `Int` or `Decimal` `a` (with `Int` `b`, `c`, requiring `c > 0`), returning the same type as `a`.\n");
-
+    if mode == FeedbackMode::Full {
+        prompt.push_str("\nAxiom Syntax Rules:\n");
+        prompt.push_str("  - Pure `if cond { a } else { b }` expressions ALWAYS require braces `{ ... }` and an `else` branch (NEVER write `if ... then ...` or `cond ? a : b`).\n");
+        prompt.push_str("  - Use `0.0d` suffix for Decimal literals; NEVER mix Decimal with Float, and NEVER mix Decimal with Int in `+`, `-`, `%` (only `*` and `/` allow Decimal/Int scaling).\n");
+        prompt.push_str("  - Use `Enum.Variant` dot syntax for constructors and `match` patterns (e.g., `Option.Some(v)`, `Option.None`, `Result.Ok(v)`, `Result.Err(e)`, `Fee.Flat(1.0d)`, `match x { Pat => expr, _ => fallback }`). `match` takes a SINGLE value (NO tuple matching `match (a, b)` — use nested `match`), and NO record destructuring (`match v { Type { a, b } => ... }` is invalid — use dot access `v.a`, `v.b`).\n");
+        prompt.push_str("  - Records: construct `Type { field: val }` and immutable update `{ ...rec, field: val }` or `Type { ...rec, field: val }`.\n");
+        prompt
+            .push_str("  - Blocks: `{ let a = e; tail }` (no loops, no mutation, no `return`).\n");
+        prompt.push_str("  - Lists & quantifiers: `[a, b]`, `len(xs)`, `xs[i]`, `push(xs, v)`, `concat(xs, ys)`, `forall i in start..end { pred }`.\n");
+        prompt.push_str("  - Overflow-safe scaled division: `mul_div_floor(a, b, c)` computes exact `floor(a * b / c)` for `Int` or `Decimal` `a` (with `Int` `b`, `c`, requiring `c > 0`), returning the same type as `a`.\n");
+    }
     prompt.push_str("\nFormal Contracts:\n");
     prompt.push_str("  Requires (Preconditions):\n");
     for req in &task.contracts.requires {
@@ -834,6 +963,11 @@ fn append_obligations(prompt: &mut String, failed_obligations: &[ObligationRepor
                 ob.id, ob.kind, ob.description
             ));
             match &ob.outcome {
+                ObligationOutcome::Failed { counter_example }
+                    if counter_example.assignments().is_empty() =>
+                {
+                    prompt.push_str("      Counter-Example: unavailable\n");
+                }
                 ObligationOutcome::Failed { counter_example } => {
                     prompt.push_str(&format!("      Counter-Example: {}\n", counter_example));
                 }
@@ -960,7 +1094,7 @@ pub(crate) fn solve_and_heal_mock(
     pool: &mut AgentTaskPool,
     hole_id: &str,
     task: &HoleTask,
-    max_steps: usize,
+    options: RepairOptions,
 ) -> Result<AutoHealOutcome, PoolError> {
     let param_name = task
         .parameters
@@ -968,15 +1102,15 @@ pub(crate) fn solve_and_heal_mock(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "x".to_string());
 
-    solve_and_heal_with_strategy(pool, hole_id, max_steps, move |step, ce| {
-        if step == 0 || ce.is_none() {
-            param_name.clone()
+    run_prompt_repair(pool, hole_id, options, "", move |repair, _, _| {
+        if !repair {
+            Ok(param_name.clone())
         } else {
             // 反例自愈：构建具有分支防护的正确解
-            format!(
+            Ok(format!(
                 "match {} < 0 {{ true => -{}, false => {} }}",
                 param_name, param_name, param_name
-            )
+            ))
         }
     })
 }
@@ -984,14 +1118,13 @@ pub(crate) fn solve_and_heal_mock(
 pub(crate) fn solve_and_heal_codex(
     pool: &mut AgentTaskPool,
     hole_id: &str,
-    max_steps: usize,
-    enhance: bool,
+    options: RepairOptions,
 ) -> Result<AutoHealOutcome, PoolError> {
     let codex_bin = find_codex_binary().ok_or_else(|| {
         PoolError::CasFailure("codex-cli executable not found in PATH or npm default".into())
     })?;
 
-    run_repair(pool, hole_id, max_steps, enhance, |_, feedback, _| {
-        call_codex_cli(&feedback.prompt(), &codex_bin).map_err(PoolError::CasFailure)
+    run_prompt_repair(pool, hole_id, options, "", |_, prompt, _| {
+        call_codex_cli(prompt, &codex_bin).map_err(PoolError::CasFailure)
     })
 }

@@ -232,6 +232,15 @@ def apply_v3_context_ablation(
 classify_axiom_step_failure = evidence.axiom_step_failure
 
 
+def exact_inputs(obligation):
+    outcome = obligation.get("outcome")
+    if not isinstance(outcome, dict) or not isinstance(outcome.get("Failed"), dict):
+        return {}
+    model = outcome["Failed"].get("counter_example_exact") or {}
+    return {name: value for name, value in model.items()
+            if value.get("kind") in ("Int", "DecimalMicros", "Bool", "Real") and "value" in value}
+
+
 class WitnessMemory:
     """Retain distinct, obligation-local solver assignments within one repair context."""
     def __init__(self):
@@ -239,26 +248,26 @@ class WitnessMemory:
         self.models = []
 
     def observe(self, dto):
+        current = set()
         for ob in dto.get("failed_obligations", []):
-            outcome = ob.get("outcome")
-            if not isinstance(outcome, dict) or not isinstance(outcome.get("Failed"), dict):
-                continue
-            model = outcome["Failed"].get("counter_example_exact") or {}
-            exact = {name: value for name, value in model.items()
-                     if value.get("kind") in ("Int", "DecimalMicros", "Bool", "Real") and "value" in value}
+            exact = exact_inputs(ob)
             if not exact:
                 continue
             witness = dict(id=ob["id"], kind=ob["kind"], inputs=exact)
             key = hashlib.sha256(json.dumps(witness, sort_keys=True).encode()).digest()
-            if key in self.seen:
+            if key in current:
                 continue
+            current.add(key)
             self.seen.add(key)
+            if witness in self.models:
+                self.models.remove(witness)
             self.models.append(witness)
             if len(self.models) > 4:
-                # Prefer evicting the oldest redundant kind, retaining the latest model.
+                # Evict prior evidence first, preferring a repeated kind.
+                older = max(0, len(self.models) - len(current))
                 kinds = [next(iter(m["kind"])) if isinstance(m["kind"], dict) else m["kind"]
                          for m in self.models]
-                oldest = next((i for i, kind in enumerate(kinds) if kind in kinds[i+1:]), 0)
+                oldest = next((i for i in range(older or len(kinds)) if kinds[i] in kinds[i+1:]), 0)
                 self.models.pop(oldest)
 
     def feedback(self):
@@ -267,22 +276,49 @@ class WitnessMemory:
         message = "\nConfirmed witnesses " + json.dumps(self.models, separators=(",", ":"))
         omitted = len(self.seen) - len(self.models)
         if omitted:
-            message += f"\nOmitted {omitted} earlier witnesses."
+            noun = "witness" if omitted == 1 else "witnesses"
+            message += f"\nOmitted {omitted} earlier {noun}."
         return message
+
+
+def first_failure_identity(call, entry, candidate, dto, secrets):
+    """Fingerprint diagnostic evidence before rendering it in either mode.
+
+    Exclude process paths, timings, database events and formatted solver text.
+    """
+    evidence_fields = ("status", "error_kind", "repair_hint", "syntax", "counter_example_exact")
+    diagnostic = {k: dto[k] for k in evidence_fields if dto.get(k) is not None}
+    diagnostic["obligations"] = [
+        dict(id=ob["id"], kind=ob["kind"], description=ob.get("description"),
+             inputs=ob["outcome"]["Failed"].get("counter_example_exact"))
+        for ob in dto.get("failed_obligations", [])
+    ]
+    encoded = json.dumps(redact_obj(diagnostic, secrets), sort_keys=True, separators=(",", ":"))
+    source = "pool_submit" if entry["submitted"] else "strict_parse" if dto.get("syntax") else "builtin_gate"
+    return dict(call=call, hole_id=entry["hole_id"], kind=entry["failure_kind"], source=source,
+                candidate_digest=hashlib.sha256(candidate.encode()).hexdigest(),
+                diagnostic_digest=hashlib.sha256(encoded.encode()).hexdigest())
 
 
 def format_axiom_submit_feedback(
     sub_dto: Dict[str, Any],
     *,
     include_repair_hint: bool = True,
+    feedback_mode: str = "full",
 ) -> str:
-    fb_parts = [f"Status: {sub_dto.get('status')}"]
-    if sub_dto.get("error_kind") in ("effect_violation", "type_error"):
+    compact = feedback_mode == "compact"
+    fb_parts = [] if compact else [f"Status: {sub_dto.get('status')}"]
+    syntax = sub_dto.get("syntax")
+    if compact and syntax:
+        fb_parts.append(f"parse_error {syntax['kind']} {syntax['structure']} "
+                        f"at {syntax['line']}:{syntax['column']} {syntax.get('context', '')}")
+    elif sub_dto.get("error_kind") in ("effect_violation", "type_error"):
         # A raw rejection can name capabilities that are outside the hole's authority.
-        fb_parts.append(f"Diagnostic: {sub_dto['error_kind']}. Keep this signature and all permissions fixed.")
+        fb_parts.append(sub_dto["error_kind"] if compact else
+                        f"Diagnostic: {sub_dto['error_kind']}. Keep this signature and all permissions fixed.")
         if not sub_dto.get("repair_hint"):
             fb_parts.append("Specific repair unknown. Use only in-scope inputs and authorized operations.")
-    elif sub_dto.get("reason"):
+    elif sub_dto.get("reason") and not (compact and sub_dto.get("failed_obligations")):
         fb_parts.append(f"Reason: {sub_dto['reason']}")
     if include_repair_hint and sub_dto.get("repair_hint"):
         fb_parts.append(f"Repair Hint: {sub_dto['repair_hint']}")
@@ -291,7 +327,15 @@ def format_axiom_submit_feedback(
     if sub_dto.get("failed_obligations"):
         failed = [{k: ob.get(k) for k in ("id", "kind", "description")}
                   for ob in sub_dto["failed_obligations"]]
-        fb_parts.append("Failed Obligations: " + json.dumps(failed, ensure_ascii=False))
+        if compact:
+            fb_parts.append("Failed (id, kind, constraint) " + json.dumps(
+                [[f["id"], f["kind"], f["description"]] for f in failed],
+                ensure_ascii=False, separators=(",", ":")))
+        else:
+            fb_parts.append("Failed Obligations: " + json.dumps(failed, ensure_ascii=False))
+        missing = [ob["id"] for ob in sub_dto["failed_obligations"] if not exact_inputs(ob)]
+        if missing:
+            fb_parts.append("No exact input model for " + ", ".join(missing))
     return "\n".join(fb_parts)
 
 RUST_SYSTEM_PROMPT = """\
@@ -2021,6 +2065,7 @@ def build_axiom_hole_prompt(
     hole_task: Dict[str, Any],
     last_candidate: Optional[str],
     feedback: Optional[str],
+    feedback_mode: str = "full",
 ) -> str:
     """Build Axiom hole prompt matching `crates/axiom-agent-pool/src/auto_heal.rs`."""
     lines = [
@@ -2079,13 +2124,18 @@ def build_axiom_hole_prompt(
         lines.append(f"    - {ens}")
 
     if feedback:
-        lines.append("\n==================================================")
-        lines.append("PREVIOUS AXIOM VERIFICATION FAILURE FEEDBACK:")
-        if last_candidate:
-            lines.append(f"Previous Candidate Expression: {last_candidate}")
-        lines.append(feedback)
-        lines.append("Fix the expression so ALL contracts, types, effects, and invariants hold.")
-        lines.append("==================================================")
+        details = [f"Previous Candidate Expression: {last_candidate}"] if last_candidate else []
+        details.append(feedback)
+        if feedback_mode == "full":
+            lines.extend([
+                "\n==================================================",
+                "PREVIOUS AXIOM VERIFICATION FAILURE FEEDBACK:",
+                *details,
+                "Fix the expression so ALL contracts, types, effects, and invariants hold.",
+                "==================================================",
+            ])
+        else:
+            lines.extend(["\nRepair only the expression. Keep the contract and permissions fixed.", *details])
 
     lines.append(
         "\nOutput ONLY the raw Axiom pure expression for the hole. No `fn`, no markdown, no prose."
@@ -2163,6 +2213,7 @@ class TaskBudget:
             return None, "preflight_blocked"
 
         entry.update(estimated_prompt_tokens=estimate, usage_reported=False)
+        entry["prompt_bytes"] = len(system_prompt.encode()) + len(user_prompt.encode())
         self.history.append(entry)
         if self.mock:
             if "hole_id" in entry:
@@ -2481,6 +2532,8 @@ def run_axiom_hole_arm_task(
     is_mock = args.engine == "mock"
     run_cli = cli_runner(getattr(args, "chain", None))
     paired = getattr(args, "mode", "ab") == "t06"
+    feedback_mode = getattr(args, "feedback_mode", "full")
+    first_failure = None
     repeats = switches = 0
     holes = [] if paired and not is_mock else get_task_holes(task)
     oracle_path = (suite_dir / task["hidden_oracle"]).resolve()
@@ -2547,7 +2600,9 @@ def run_axiom_hole_arm_task(
                     failure_category = repair.check_context()
                     if failure_category:
                         break
-                user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
+                user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback, feedback_mode)
+                # Charge and send the same sanitized text, including any previous expression.
+                user_prompt = redact_text(user_prompt, secrets)
                 mock_text = None
                 if is_mock:
                     mock_text = hole["reference_expr"]
@@ -2564,7 +2619,9 @@ def run_axiom_hole_arm_task(
                         mock_text = "Err(EscrowError.InvalidTransition)"
                     if paired and args.t06_replay == "nested" and budget.steps < len(T06_NESTED_REPLAY):
                         mock_text = T06_NESTED_REPLAY[budget.steps]
-                history_entry = {"hole_id": hid, "step": step, "strategy_switch": switch_pending}
+                history_entry = {"hole_id": hid, "step": step, "strategy_switch": switch_pending,
+                                 "feedback_mode": feedback_mode if last_feedback else None,
+                                 "feedback_bytes": len((last_feedback or "").encode())}
                 previous_calls = budget.steps
                 text, failure_category = budget.request(history_entry, system_prompt, user_prompt, mock_text)
                 switches += int(switch_pending and budget.steps > previous_calls)
@@ -2605,12 +2662,16 @@ def run_axiom_hole_arm_task(
                     break
 
                 history_entry["failure_kind"] = classify_axiom_step_failure(history_entry, sub_dto)
-                if sub_dto.get("reason"):
-                    history_entry["reason"] = str(sub_dto["reason"])[:240]
-                if sub_dto.get("repair_hint") and not disable_repair_hint:
-                    history_entry["repair_hint"] = str(sub_dto["repair_hint"])[:240]
+                if first_failure is None:
+                    first_failure = first_failure_identity(budget.steps, history_entry, cand_expr, sub_dto, secrets)
+                for field in ("reason", "repair_hint"):
+                    if not sub_dto.get(field) or (field == "repair_hint" and disable_repair_hint):
+                        continue
+                    summary = redact_text(str(sub_dto[field]), secrets)
+                    history_entry[field] = (summary if len(summary) <= 240 else
+                                            f"[{field} omitted from history, {len(summary.encode())} bytes]")
                 last_feedback = format_axiom_submit_feedback(
-                    sub_dto, include_repair_hint=not disable_repair_hint
+                    sub_dto, include_repair_hint=not disable_repair_hint, feedback_mode=feedback_mode
                 )
                 repair.witnesses.observe(sub_dto)
                 last_feedback += repair.witnesses.feedback()
@@ -2686,6 +2747,7 @@ def run_axiom_hole_arm_task(
         all_proved = hidden_passed = False
         if budget.history and "status" not in budget.history[-1]:
             budget.history[-1].update(failure_kind=failure_category, proved=False)
+    repairs = [step for step in budget.history if step["feedback_mode"] is not None]
     false_positive = all_proved and failure_category == "false_positive_weak_contract_or_spec_gap"
     infrastructure = failure_category in {
         "cli_error", "cli_timeout", "solver_unknown", "solver_skipped", "insufficient_evidence",
@@ -2696,7 +2758,15 @@ def run_axiom_hole_arm_task(
         "id": task["id"],
         "suite": task.get("suite"),
         "arm": "axiom-hole",
+        "hole_ids": [hole["hole_id"] for hole in holes],
+        "interrupted": bool(budget.interruption),
         "model_calls": budget.steps,
+        "feedback_mode": feedback_mode,
+        "first_failure": first_failure,
+        "repair_calls": len(repairs),
+        "prompt_bytes": sum(h["prompt_bytes"] for h in budget.history),
+        "repair_prompt_bytes": sum(h["prompt_bytes"] for h in repairs),
+        "feedback_bytes": sum(h["feedback_bytes"] for h in repairs),
         "strict_submissions": sum(h.get("submitted") is True for h in budget.history),
         "duplicate_candidates": sum("duplicate_of" in h for h in budget.history),
         "builtin_used": sum(bool(h.get("submitted") and h.get("uses_mul_div_floor")) for h in budget.history),
@@ -2864,6 +2934,10 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
         if summary["stop_counts"]:
             lines.append(f"  Strict submissions {summary['strict_submissions']}, "
                          f"duplicate candidates {summary['duplicate_candidates']}, stops {summary['stop_counts']}.")
+            for r in report["results_by_arm"][arm]:
+                lines.append(f"- {r['id']} · {r['feedback_mode']} feedback · {r['repair_calls']} repair calls · "
+                             f"{r['prompt_bytes']} prompt bytes total · {r['repair_prompt_bytes']} repair prompt bytes · "
+                             f"{r['feedback_bytes']} diagnostic bytes")
         if report["protocol"] == "ablation":
             controls = report["controls_by_arm"][arm]
             for row in report["results_by_arm"][arm]:
@@ -2993,9 +3067,14 @@ def run_ab_mode(
             if args.round_id:
                 row["pair_id"] = hashlib.sha256(json.dumps([task["id"], args.round_id]).encode()).hexdigest()[:20]
                 files = get_task_ax_files(suite_dir, task) + [suite_dir / task["hidden_oracle"]]
-                row["task_digest"] = hashlib.sha256(json.dumps([
+                task_inputs = [
                     (str(p.relative_to(suite_dir)), hashlib.sha256(p.read_bytes()).hexdigest()) for p in files
-                ]).encode()).hexdigest()
+                ]
+                if is_mock:
+                    # A null replay entry selects the current hole's local reference.
+                    # Include the effective arm-specific order and answers only in the hash.
+                    task_inputs.append(("mock_holes", get_task_holes(task)))
+                row["task_digest"] = hashlib.sha256(json.dumps(task_inputs).encode()).hexdigest()
             fields = evidence.observation(row, arm, args.max_tokens_budget, is_mock, row["hidden_oracle_passed"])
             row["total_tokens"] = fields.pop("tokens")
             row.update(fields)
@@ -3023,7 +3102,10 @@ def run_ab_mode(
         "banner": DRY_RUN_BANNER if is_mock else None,
         "is_real_llm": not is_mock,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "schema_version": 4,
+        "schema_version": 5,
+        "feedback_mode": args.feedback_mode,
+        "price_input_per_1m": args.price_input_per_1m,
+        "price_output_per_1m": args.price_output_per_1m,
         "round_id": args.round_id,
         "repair_policy": "strict-ast-witness4-site-retry1",
         "host_toolchain": getattr(args, "host_toolchain", None),
@@ -3139,6 +3221,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2).")
     parser.add_argument("--max-steps", type=int, help="Steps per hole (ab default 3), or total calls per arm in t06 (default 8).")
     parser.add_argument("--disable-repeat-hints",action="store_true")
+    parser.add_argument("--feedback-mode", choices=("full", "compact"), default="full",
+                        help="Format Axiom verification feedback on repair requests (default full).")
     parser.add_argument("--round-id", help="Matched round identifier shared across the four settings.")
     parser.add_argument("--replay-candidates", type=Path,
                         help="Offline axiom-hole JSON array. Each call consumes one expression, or null for the reference.")

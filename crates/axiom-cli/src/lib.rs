@@ -411,6 +411,9 @@ pub enum PoolAction {
         /// Maximum self-healing iterations.
         #[arg(long, default_value_t = 3)]
         max_steps: usize,
+        /// Render repair feedback as full or compact. The first prompt is unchanged.
+        #[arg(long, default_value = "full")]
+        feedback_mode: axiom_agent_pool::auto_heal::FeedbackMode,
         /// Keep the regular diagnostic even after a repeated syntax failure.
         #[arg(long)]
         no_repeat_hints: bool,
@@ -2566,6 +2569,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             temperature,
             timeout_secs,
             max_steps,
+            feedback_mode,
             no_repeat_hints,
             db,
             strict,
@@ -2594,11 +2598,12 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 timeout_secs,
                 max_steps,
             };
-            let outcome = axiom_agent_pool::llm::solve_and_heal_report(
+            let outcome = axiom_agent_pool::llm::solve_and_heal_report_with_feedback(
                 &mut pool,
                 &hole,
                 &config,
                 !no_repeat_hints,
+                feedback_mode,
             )
             .map_err(CliError::Pool)?;
 
@@ -2686,6 +2691,8 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     println!("  Infrastructure: {reason}");
                 }
                 println!("  Model calls: {}", outcome.model_calls);
+                println!("  Feedback mode: {:?}", outcome.feedback_mode);
+                println!("  Prompt bytes per call: {:?}", outcome.prompt_bytes);
                 println!("  Strict submissions: {}", outcome.strict_submissions);
                 println!("  Duplicate candidates: {}", outcome.duplicate_candidates);
                 println!("  Strategy switches: {}", outcome.strategy_switches);

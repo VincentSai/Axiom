@@ -1,0 +1,8 @@
+# The two direct wheels for CI. Download with --no-deps --require-hashes.
+# https://pypi.org/project/mcp/1.30.0/#files
+mcp==1.30.0 --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0
+# https://github.com/Z3Prover/z3/releases/expanded_assets/z3-5.5.0
+# https://pypi.org/project/z3-solver/5.5.0.0/#files
+z3-solver==5.5.0.0 \
+    --hash=sha256:fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060 \
+    --hash=sha256:da263914d924fae7893d4c85a6fcecfe5fd114a6db44919d38ed7b7ff7efef5c

@@ -247,7 +247,13 @@ fn bounded_witness_memory_deduplicates_models_and_marks_omissions() {
             );
             assert!(message.contains("1 omitted"), "{message}");
         }
-        ["5", "6", "0"][i].into()
+        if i == 2 {
+            assert!(
+                feedback.unwrap().contains("f::ensures_0"),
+                "current failure must return to memory"
+            );
+        }
+        ["5", "1", "0"][i].into()
     })
     .unwrap();
     assert!(out.success && out.history[2].proved);

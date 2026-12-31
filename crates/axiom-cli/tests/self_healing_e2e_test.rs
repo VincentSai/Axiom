@@ -6,6 +6,53 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn solve_compacts_only_repair_requests_and_preserves_strict_results() {
+    let temp = TestDirectory::new();
+    let path = temp.write(
+        "abs.ax",
+        "fn abs(x: Int) -> Int requires { x >= -100 } ensures { result >= 0 } { ?body }",
+    );
+    let solve = |mode: &[&str]| {
+        let mut args = vec![
+            "pool",
+            "solve",
+            path_text(&path),
+            "--hole",
+            "body",
+            "--engine",
+            "mock",
+            "--strict",
+            "--json",
+            "--max-steps",
+            "2",
+        ];
+        args.extend_from_slice(mode);
+        let output = axiom(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let full = solve(&[]);
+    assert_eq!(full["feedback_mode"], "full");
+    let compact = solve(&["--feedback-mode", "compact"]);
+    assert_eq!(compact["feedback_mode"], "compact");
+    for report in [&full, &compact] {
+        assert_eq!(report["prompt_bytes"].as_array().unwrap().len(), 2);
+        assert_eq!(report["strict_submissions"], 2);
+        assert_eq!(report["history"][0]["proved"], false);
+        assert_eq!(report["history"][1]["proved"], true);
+    }
+    assert_eq!(compact["prompt_bytes"][0], full["prompt_bytes"][0]);
+    assert!(
+        compact["prompt_bytes"][1].as_u64().unwrap() < full["prompt_bytes"][1].as_u64().unwrap()
+    );
+    assert_eq!(full["final_solution"], compact["final_solution"]);
+}
+
+#[test]
 fn missing_configured_solver_stops_before_requesting_a_candidate() {
     let temp = TestDirectory::new();
     let source = temp.write(

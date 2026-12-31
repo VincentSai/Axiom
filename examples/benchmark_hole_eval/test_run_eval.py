@@ -290,6 +290,7 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
             row, = json.loads(out.read_text("utf8"))["results_by_arm"]["axiom-hole"]
             self.assertEqual((post.call_count, row["strict_submissions"], row["total_tokens"]), (1, 0, 130))
             self.assertEqual((row["stop_reason"], row["failure_category"]), ("infrastructure_error", "toolchain_drift"))
+            self.assertTrue(row["interrupted"])
             self.assertNotEqual(rc, 0)
 
     def test_submission_failure_stops_calls_and_keeps_unpriced_usage(self):

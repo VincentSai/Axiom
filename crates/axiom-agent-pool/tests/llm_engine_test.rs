@@ -937,6 +937,103 @@ fn helper(x: Int) -> Int {
 }
 
 #[test]
+fn both_prompt_modes_redact_credentials_before_measuring_or_sending() {
+    use axiom_agent_pool::auto_heal::FeedbackMode;
+    use axiom_agent_pool::llm::solve_and_heal_report_with_feedback;
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key = "AXIOM_LOOPBACK_PROMPT_KEY";
+    let _guard = EnvVarGuard::set(key, "local-private-value");
+    for mode in [FeedbackMode::Full, FeedbackMode::Compact] {
+        let (url, requests) = spawn_mock_server(
+            ["1 /* sk-private-credential-1234567890 */", "0"]
+                .map(|s| MockResponse::json(200, "OK", &openai_chat_reply(s)))
+                .into(),
+        );
+        let mut pool = AgentTaskPool::from_source(
+            "/// local-private-value must not be sent to the worker.
+             fn clear() -> Int ensures { result == 0 } { ?body }",
+        )
+        .unwrap();
+        let config = SolveConfig {
+            engine: "openai-compat".into(),
+            base_url: Some(url),
+            max_steps: 2,
+            api_key_env: Some(key.into()),
+            ..Default::default()
+        };
+        let outcome =
+            solve_and_heal_report_with_feedback(&mut pool, "body", &config, true, mode).unwrap();
+        assert!(outcome.success);
+        let calls = requests.join().unwrap();
+        for (step, call) in calls.iter().enumerate() {
+            assert!(!call.body.contains("local-private-value"));
+            assert!(!call.body.contains("sk-private-credential"));
+            let body: serde_json::Value = serde_json::from_str(&call.body).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            let actual = messages
+                .iter()
+                .map(|m| m["content"].as_str().unwrap().len())
+                .sum::<usize>();
+            assert_eq!(actual, outcome.prompt_bytes[step]);
+        }
+        assert!(calls[1].body.contains("[REDACTED]"));
+        assert!(!serde_json::to_string(&outcome)
+            .unwrap()
+            .contains("sk-private-credential"));
+    }
+}
+
+#[test]
+fn compact_repair_keeps_models_separate_and_omits_whole_long_expressions() {
+    use axiom_agent_pool::auto_heal::FeedbackMode;
+    use axiom_agent_pool::llm::solve_and_heal_report_with_feedback;
+    let candidate = format!("1 /*{}*/", "long-note".repeat(500));
+    let (url, requests) = spawn_mock_server(
+        [candidate.as_str(), "0"]
+            .map(|text| MockResponse::json(200, "OK", &openai_chat_reply(text)))
+            .into(),
+    );
+    let mut pool = AgentTaskPool::from_source(
+        "fn repair(x: Int) -> Int
+         requires { x == 9223372036854775807 || x == -9007199254740993 }
+         ensures { result == 0 || x > 0, result == 0 || x < 0 } { ?body }",
+    )
+    .unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 2,
+        ..Default::default()
+    };
+    let outcome = solve_and_heal_report_with_feedback(
+        &mut pool,
+        "body",
+        &config,
+        true,
+        FeedbackMode::Compact,
+    )
+    .unwrap();
+    assert!(
+        outcome.success && pool.assemble_verified_module().is_ok(),
+        "{outcome:?}"
+    );
+    let requests = requests.join().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    let prompt = body["messages"][1]["content"].as_str().unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(outcome.prompt_bytes[1], system.len() + prompt.len());
+    assert!(prompt.contains("?body") && prompt.contains("result == 0 || x > 0"));
+    let (_, failures) = prompt.split_once("repair::ensures_0").unwrap();
+    let (first, second) = failures.split_once("repair::ensures_1").unwrap();
+    assert!(first.contains("EnsuresClause(0)") && first.contains("x = -9007199254740993 (Int)"));
+    assert!(!first.contains("9223372036854775807"));
+    assert!(
+        second.contains("EnsuresClause(1)") && second.contains("x = 9223372036854775807 (Int)")
+    );
+    assert!(prompt.contains("expression omitted") && !prompt.contains("long-note"));
+}
+
+#[test]
 fn exact_feedback_preserves_independent_inputs_in_the_next_request() {
     let _lock = ENV_LOCK.lock().unwrap();
     let key = "AXIOM_TEST_REPLAY_KEY";

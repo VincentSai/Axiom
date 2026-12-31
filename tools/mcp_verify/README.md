@@ -112,3 +112,33 @@ results. It sends cancellation notifications and uses rustc to build a
 temporary fixture that simulates incomplete results, binary replacement and
 a cancelled candidate submission. The link test needs
 permission to create a symlink or a Windows directory junction in a temporary directory.
+
+## Windows and Linux CI
+
+The [MCP job](../../.github/workflows/ci.yml) builds the checked-out CLI on
+Windows 2025 and Ubuntu 24.04 with Python 3.12.10, MCP 1.30.0 and Node 24.19.0.
+The [wheel pins](ci-wheels.txt) cover the SDK and both official x64
+[Z3 5.5.0 wheels](https://github.com/Z3Prover/z3/releases/expanded_assets/z3-5.5.0).
+Before execution, [CI](ci.py) checks the extracted solver's SHA-256. It then
+checks the path, digest and version reported by `solver-info`. When updating
+Z3, verify the upstream wheel and executable digests for both platforms.
+
+Each job keeps one private toolchain lock in runner temp. Logs retain versions
+and digests. Separate steps run the real stdio smoke, the Agent repair and
+500-case Rust host checks, and offline evaluation regressions. Discovery runs
+all `test_*.py` files in `examples/mcp_credit_agent` and
+`examples/benchmark_hole_eval`. Missing tools, a missing or changed lock,
+an empty suite, skipped tests or a missing required success fail the job.
+No model service, API key or publishing permission is needed.
+
+To regression-test the job itself, replay its Python steps in a disposable
+checkout after setup. Start each case from the same clean build and lock.
+Each of the following nine runs must exit nonzero.
+
+| Change in the disposable copy | Steps to replay separately | Expected failure |
+| --- | --- | --- |
+| Remove `mcp.lock.json` from runner temp | stdio, Agent, evaluation | Missing build lock |
+| Append a space to the lock, keeping its original digest | stdio, Agent, evaluation | Lock digest mismatch |
+| Leave the evaluation test directory empty | evaluation | Zero cases |
+| Keep only `test_blind_summary.py` among Agent tests | Agent | Required host checks missing even when every remaining test passes |
+| Keep only `test_feedback.py` among evaluation tests and unset `AXIOM_BIN` inside the locked block before discovery | evaluation | Skipped cases |

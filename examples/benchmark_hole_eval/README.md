@@ -369,6 +369,33 @@ obligation, kind and typed values. Earlier omissions are counted. T07 uses
 the latest type or effect diagnosis and preserves the original permissions.
 Both run normal strict assembly and host tests after a successful repair.
 
+## Compare repair feedback
+
+Full feedback is the default. Use `--feedback-mode compact` with
+`axiom pool solve` or the Axiom arm of `run_eval.py` to shorten follow-up
+requests. The initial request, contract, permissions, witness limit and
+strict verification policy stay the same. Prompt sizes count UTF-8 bytes
+in the system and user messages, excluding the provider's wire format.
+
+For a reproducible offline comparison, save `["false", null]` as
+`target/feedback-script.json`. This gives T03 a type error followed by
+the local repair fixture. Use the same toolchain lock and round ID twice.
+
+```sh
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --task t03_safe_capped_credit --engine mock --dry-run-mock --toolchain-lock target/credit.lock.json --round-id t03-1 --replay-candidates target/feedback-script.json --feedback-mode full --out-json target/full.json --out-md target/full.md
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --task t03_safe_capped_credit --engine mock --dry-run-mock --toolchain-lock target/credit.lock.json --round-id t03-1 --replay-candidates target/feedback-script.json --feedback-mode compact --out-json target/compact.json --out-md target/compact.md
+python examples/benchmark_hole_eval/summarize_runs.py target/full.json target/compact.json --out-json target/feedback.json --out-md target/feedback.md
+```
+
+Use a new round ID for each independent pair. Keep the task, initial
+rejection, replay, model, toolchain, memory policy, stop rules and budgets
+fixed. Report strict repair and hidden host acceptance separately. Count
+usage from failed and interrupted attempts in the cost per host success.
+With no successes the ratio is undefined. Dollar amounts require matching
+provider totals and input/output breakdowns, plus both per-million prices.
+Local estimates measure the replay only. Estimated preflight can overshoot
+the token target, and replay outcomes do not measure model performance.
+
 ## Paired mul_div_floor ablation
 
 ```sh

@@ -28,6 +28,160 @@ class Protocol(unittest.TestCase):
         path.write_text(json.dumps(dict(results_by_arm={arm: rows}, **fields)), encoding="utf8")
         return path
 
+    def feedback_report(self, mode, round_id="one", *, result="success", failure=None,
+                        usage=(100, 20), prices=(2, 6), **settings):
+        initial = dict(call=1, kind="type_error", hole_id="credit", source="pool_submit",
+                       candidate_digest="a" * 64, diagnostic_digest=failure or "b" * 64)
+        passed = result == "success"
+        inp, out = usage
+        total = inp + out if None not in usage else None
+        history = [dict(step=1, hole_id="credit", status="REJECTED", proved=False,
+                        failure_kind="type_error", feedback_mode=None, prompt_bytes=160,
+                        feedback_bytes=0, usage_reported=True, prompt_tokens=40,
+                        completion_tokens=10, total_tokens=50),
+                   dict(step=2, hole_id="credit", feedback_mode=mode, proved=passed,
+                        status="ACCEPTED" if passed else "REJECTED", submitted=True,
+                        prompt_bytes=200, feedback_bytes=40, usage_reported=total is not None,
+                        prompt_tokens=inp-40 if inp is not None else None,
+                        completion_tokens=out-10 if out is not None else None,
+                        total_tokens=total-50 if total is not None else None)]
+        row = dict(id="credit", task_digest="c"*64, pair_id=round_id, model_calls=2, steps=2,
+                   hole_ids=["credit"], hidden_tests_passed=int(passed), hidden_tests_failed=0,
+                   feedback_mode=mode, first_failure=initial, local_pass_at_1=False,
+                   local_pass_final=passed, hidden_oracle_passed=passed, repair_calls=1,
+                   prompt_bytes=360, repair_prompt_bytes=200, feedback_bytes=40,
+                   interrupted=result == "interrupted", failure_category=None if passed else result,
+                   usage_reported=total is not None, token_source="provider" if total is not None else "unknown",
+                   total_tokens=total, prompt_tokens=inp, completion_tokens=out, history=history)
+        fields = dict(schema_version=5, protocol="ab", round_id=round_id,
+                      timestamp_utc=round_id, feedback_mode=mode, is_real_llm=True, replay=None,
+                      engine="openai-compat", endpoint_digest="e"*64, model="fixture", suite_name="local",
+                      temperature=0, max_steps=3, timeout_secs=30, max_tokens_budget=1000,
+                      budget_mode="hard-preflight", repair_policy="strict-ast-witness4-site-retry1",
+                      toolchain_pins={"axiom":"1"*64, "solver":"2"*64}, host_toolchain="3"*64,
+                      price_input_per_1m=prices[0], price_output_per_1m=prices[1],
+                      ablation_controls=dict(disable_repair_hint=False, disable_v3_context=False,
+                                             disable_repeat_hints=False, disable_mul_div_floor_hint=False,
+                                             forbid_mul_div_floor=False))
+        fields.update(settings)
+        return self.write_report(mode + round_id, [row], **fields)
+
+    def test_feedback_pairs_require_strict_final_evidence_for_every_hole(self):
+        paths = []
+        for index in range(5):
+            pair = [self.feedback_report(m, str(index)) for m in ("full", "compact")]
+            doc = json.loads(pair[0].read_text("utf8"))
+            row, = doc["results_by_arm"]["axiom-hole"]
+            if index == 0:
+                row["history"][-1].update(proved=False, status="REJECTED")
+            elif index == 1:
+                row["hole_ids"].append("other")
+            elif index == 2:
+                row["hidden_tests_passed"] = 0
+            elif index == 3:
+                row["history"][-1].pop("feedback_mode")
+            else:
+                row["history"][-1]["feedback_bytes"] = row["feedback_bytes"] = 0
+            pair[0].write_text(json.dumps(doc), encoding="utf8")
+            paths.extend(pair)
+        report, _ = self.invoke("summarize_runs.py", *paths)
+        self.assertEqual(report["feedback"]["paired"], 0)
+        self.assertEqual(report["feedback"]["unpaired"]["incomplete"], 5)
+
+    def test_feedback_pairs_reject_mismatches_and_show_unpaired_observations(self):
+        paths = [self.feedback_report("full", "solo")]
+        for i, change in enumerate([dict(failure="d"*64), dict(max_steps=9),
+                                    dict(repair_policy="different"), dict(seed=6),
+                                    dict(host_toolchain="4"*64), dict(temperature=0.5)]):
+            paths.extend([self.feedback_report("full", str(i)),
+                          self.feedback_report("compact", str(i), **change)])
+        paths += [self.feedback_report("full", "incomplete", toolchain_pins=None),
+                  self.feedback_report("compact", "incomplete", toolchain_pins=None)]
+        report, md = self.invoke("summarize_runs.py", *paths)
+        feedback = report["feedback"]
+        self.assertEqual(feedback["paired"], 0)
+        self.assertEqual(feedback["unpaired"], {"missing_partner": 1, "first_failure_mismatch": 2,
+                                                "settings_mismatch": 10, "incomplete": 2})
+        self.assertEqual(len(feedback["unmatched"]), 15)
+        self.assertIn("first_failure_mismatch", md)
+        self.assertIn("settings_mismatch", md)
+
+    def test_feedback_pairs_charge_failures_and_interruptions_even_without_savings(self):
+        paths = []
+        for n, result in enumerate(["success", "call_budget_exhausted", "interrupted"]):
+            paths.append(self.feedback_report("full", str(n), result=result))
+            paths.append(self.feedback_report("compact", str(n), usage=(120, 20),
+                                             result="interrupted" if n == 2 else "call_budget_exhausted"))
+        report, md = self.invoke("summarize_runs.py", *paths)
+        panel, = report["feedback"]["groups"]
+        self.assertEqual(panel["paired"], 3)
+        self.assertEqual(panel["saved_tokens"], -60)
+        full = panel["full"]
+        self.assertEqual((full["completed"], full["interrupted"], full["repair_rate"]), (2, 1, .5))
+        self.assertEqual((full["calls"], full["repair_calls"], full["tokens_per_success"]), (6, 3, 360))
+        self.assertEqual(full["token_sources"], {"provider": 3})
+        self.assertAlmostEqual(full["usd_per_success"], .00096)
+        self.assertIn("0.00096", md)
+        self.assertIn("Tokens saved -60", md)
+        self.assertIsNone(panel["compact"]["tokens_per_success"])
+        self.assertIsNone(panel["compact"]["usd_per_success"])
+
+    def test_feedback_solver_timeout_charges_the_call_without_scoring_the_repair(self):
+        full = self.feedback_report("full", result="cli_timeout")
+        doc = json.loads(full.read_text("utf8"))
+        row, = doc["results_by_arm"]["axiom-hole"]
+        row["stop_reason"] = "infrastructure_error"
+        step = row["history"][-1]
+        step.pop("status")
+        step["failure_kind"] = "cli_timeout"
+        for has_stop_reason in (True, False):
+            if not has_stop_reason:
+                row.pop("stop_reason")
+            full.write_text(json.dumps(doc), encoding="utf8")
+            report, _ = self.invoke("summarize_runs.py", full, self.feedback_report("compact"))
+            panel, = report["feedback"]["groups"]
+            self.assertEqual((panel["full"]["tokens"], panel["full"]["calls"]), (120, 2))
+            self.assertEqual((panel["full"]["completed"], panel["full"]["interrupted"]), (0, 1))
+            self.assertIsNone(panel["full"]["repair_rate"])
+            group, = [g for g in report["groups"] if g["feedback_mode"] == "full"]
+            self.assertEqual((group["interrupted"], group["final"], group["hidden"]), (1, [0, 0], [0, 0]))
+
+    def test_feedback_pairs_do_not_price_partial_inconsistent_or_estimated_usage(self):
+        def edit(path, change):
+            doc = json.loads(path.read_text("utf8"))
+            change(doc["results_by_arm"]["axiom-hole"][0])
+            path.write_text(json.dumps(doc), encoding="utf8")
+
+        full = self.feedback_report("full")
+        compact = self.feedback_report("compact", usage=(None, None), result="interrupted")
+        other = [self.feedback_report(m, "paid") for m in ("full", "compact")]
+        # An inconsistent call can be hidden by a superficially balanced run total.
+        edit(full, lambda r: r["history"][1].update(prompt_tokens=2))
+        report, md = self.invoke("summarize_runs.py", full, compact, *other)
+        group, = report["feedback"]["groups"]
+        self.assertIsNone(group["full"]["usd_per_success"])
+        self.assertIsNone(group["compact"]["tokens_per_success"])
+        self.assertIsNone(group["compact"]["usd_per_success"])
+        self.assertEqual(group["compact"]["known_tokens"], 170)
+        self.assertEqual(group["compact"]["token_sources"], {"unknown": 1, "provider": 1})
+        self.assertIsNone(group["saved_tokens"])
+        self.assertIn("known_tokens", md)
+        self.assertIn("unknown", md)
+
+        paths = [self.feedback_report(m, prices=(2, None)) for m in ("full", "compact")]
+        report, _ = self.invoke("summarize_runs.py", *paths)
+        group, = report["feedback"]["groups"]
+        self.assertEqual(group["saved_tokens"], 0)
+        self.assertIsNone(group["compact"]["usd_per_success"])
+        edit(paths[0], lambda r: r.update(steps=0, model_calls=0, first_failure=None, history=[],
+                                         usage_reported=False, token_source="no_request",
+                                         total_tokens=0, prompt_tokens=0, completion_tokens=0,
+                                         local_pass_final=False, hidden_oracle_passed=False,
+                                         failure_category="preflight_blocked"))
+        report, _ = self.invoke("summarize_runs.py", *paths)
+        self.assertEqual(report["feedback"]["paired"], 0)
+        self.assertIn("no_request", [row["token_source"] for row in report["feedback"]["unmatched"]])
+
     def replay(self, task, candidates, *args):
         path = self.root / "script.json"
         path.write_text(json.dumps(candidates), encoding="utf8")
@@ -35,6 +189,33 @@ class Protocol(unittest.TestCase):
                            "--axiom-bin", os.environ["AXIOM_BIN"], "--arms", "axiom-hole",
                            "--task", task, "--replay-candidates", path,
                            "--max-steps", str(len(candidates)), *args)
+
+    @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
+    def test_feedback_pair_uses_actual_repair_prompts_and_one_fixed_failure(self):
+        files = []
+        for mode in ("full", "compact"):
+            doc, _ = self.replay("t03_safe_capped_credit", ["false", None],
+                                 "--round-id", "round1", "--feedback-mode", mode)
+            path = self.root / (mode + ".json")
+            path.write_text(json.dumps(doc), encoding="utf8")
+            files.append(path)
+        report, md = self.invoke("summarize_runs.py", *files, files[0])
+        self.assertEqual(report["duplicates"], 1)
+        self.assertEqual(len(report["groups"]), 2)
+        panel, = report["feedback"]["groups"]
+        self.assertEqual(panel["paired"], 1)
+        full, compact = panel["full"], panel["compact"]
+        for arm in (full, compact):
+            self.assertEqual((arm["calls"], arm["repair_calls"]), (2, 1))
+            self.assertEqual((arm["strict_passes"], arm["host_passes"]), (1, 1))
+            self.assertEqual(arm["repair_rate"], 1.0)
+            self.assertIsNone(arm["usd_per_success"])
+            self.assertEqual(arm["token_sources"], {"estimate": 1})
+        self.assertGreater(full["repair_prompt_bytes"], compact["repair_prompt_bytes"])
+        self.assertGreater(panel["saved_tokens"], 0)
+        self.assertIn("Paired repair feedback", md)
+        self.assertIn(str(compact["repair_prompt_bytes"]), md)
+        self.assertNotIn("formal verification coding agent", md)
 
     @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
     def test_credit_repair_recalls_exact_cap_and_overflow_models(self):

@@ -1,6 +1,7 @@
 """Aggregate offline Axiom reports without copying prompts, errors, or file paths."""
 import argparse
 from collections import Counter, defaultdict
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -31,20 +32,28 @@ def count(value):
     return value if type(value) is int and value >= 0 else None
 
 
+BASE_SETTINGS = ("suite_name", "engine", "model", "budget_mode", "max_steps",
+                 "max_tokens_budget", "temperature", "timeout_secs", "ablation_controls")
+
+
+def fixed_settings(doc):
+    return {key: doc.get(key) for key in BASE_SETTINGS + (
+        "protocol", "replay", "schema_version", "base_url", "toolchain_pins", "host_toolchain",
+        "repair_policy", "controls_by_arm", "endpoint_digest", "seed", "price_input_per_1m", "price_output_per_1m")}
+
+
 def configuration(doc, source):
-    keys = ("suite_name", "engine", "model", "budget_mode", "max_steps",
-            "max_tokens_budget", "temperature", "timeout_secs", "ablation_controls")
-    cfg = {key: doc.get(key) for key in keys + ("protocol", "replay", "schema_version", "base_url", "toolchain_pins",
-                                               "host_toolchain", "repair_policy", "controls_by_arm", "endpoint_digest")}
+    cfg = dict(fixed_settings(doc), feedback_mode=doc.get("feedback_mode"))
     mode = "unclassified"
     if doc.get("is_real_llm") is False or doc.get("engine") == "mock" or doc.get("replay"):
         mode = "mock"
     elif doc.get("is_real_llm") is True:
         mode = "real"
     cfg["mode"] = mode
-    if any(k not in doc for k in keys) or mode == "unclassified":
+    if any(k not in doc for k in BASE_SETTINGS) or mode == "unclassified":
         cfg["isolated"] = source
     return dict(config=digest(cfg), model=label(doc.get("model")), mode=mode,
+                feedback_mode=label(doc.get("feedback_mode")),
                 engine=label(doc.get("engine")), budget_mode=label(doc.get("budget_mode")),
                 max_steps=count(doc.get("max_steps")) or None, max_tokens=count(doc.get("max_tokens_budget")) or None,
                 schema=count(doc.get("schema_version", 1)) or None, protocol=label(doc.get("protocol")))
@@ -63,6 +72,11 @@ def sample(row, source, round_id, config, arm, maximum):
     mock = {"mock": True, "real": False}.get(config["mode"])
     legacy_mode = config["budget_mode"] if config["schema"] in (1, 2) else None
     sample_evidence = evidence.observation(row, arm, maximum, mock, hidden, legacy_budget_mode=legacy_mode)
+    # Preserve the failure class and bill, but exclude unavailable verdicts
+    # from both ordinary and paired rates. Older runs can lack a stop reason.
+    if (row.get("stop_reason") == "infrastructure_error" or sample_evidence["result_class"] in
+            ("infrastructure_error", "cli_timeout", "cli_error", "toolchain_drift", "context_changed")):
+        hidden = None
     history = row.get("history")
     repeats = count(row.get("repeated_errors"))
     errors = None
@@ -190,6 +204,195 @@ class AblationPairs:
                     settings_conflicts=sum(len(settings) > 1 for settings in self.configurations.values()))
 
 
+def reported_cost(doc, row, source):
+    """Only bill reconciled provider measurements at explicit per-million prices."""
+    if source != "provider":
+        return None
+    prices = (doc.get("price_input_per_1m"), doc.get("price_output_per_1m"))
+    if any(type(p) not in (int, float) or not math.isfinite(p) or p < 0 for p in prices):
+        return None
+    inputs, outputs = row.get("prompt_tokens"), row.get("completion_tokens")
+    if count(inputs) is None or count(outputs) is None or inputs + outputs != row["total_tokens"]:
+        return None
+    for step in row["history"]:
+        prompt, completion = count(step.get("prompt_tokens")), count(step.get("completion_tokens"))
+        if (prompt is None or completion is None or step.get("usage_reported") is not True
+                or prompt + completion != count(step.get("total_tokens"))):
+            return None
+    if (sum(step["prompt_tokens"] for step in row["history"]) != inputs
+            or sum(step["completion_tokens"] for step in row["history"]) != outputs):
+        return None
+    return (Decimal(str(prices[0])) * inputs + Decimal(str(prices[1])) * outputs) / 1_000_000
+
+
+def feedback_totals(rows):
+    def total(field):
+        values = [item[field] for item in rows]
+        return sum(values) if None not in values else None
+
+    completed = [row for row in rows if row["hidden"] is not None and row["final"] is not None]
+    strict = sum(row["final"] for row in completed)
+    hosts = sum(row["hidden"] for row in completed)
+    tokens = total("tokens")
+    cost = total("cost")
+    return dict(runs=len(rows), completed=len(completed), interrupted=len(rows)-len(completed),
+                calls=total("calls"), repair_calls=total("repair_calls"),
+                prompt_bytes=total("prompt_bytes"), repair_prompt_bytes=total("repair_prompt_bytes"),
+                feedback_bytes=total("feedback_bytes"), strict_passes=strict, host_passes=hosts,
+                repair_rate=strict / len(completed) if completed else None,
+                token_sources=dict(Counter(row["token_source"] for row in rows)),
+                known_tokens=total("known_tokens"),
+                tokens=tokens, tokens_per_success=tokens / hosts if hosts and tokens is not None else None,
+                usd_per_success=float(cost / hosts) if hosts and cost is not None else None)
+
+
+class FeedbackPairs:
+    def __init__(self):
+        self.settings = {}
+        self.rounds = defaultdict(lambda: defaultdict(dict))
+        self.unmatched = []
+
+    def exclude(self, row, reason):
+        self.unmatched.append(dict(task=row["task"], arm=row["arm"], source=row["source"],
+                                   feedback=row["feedback"], reason=reason, calls=row["calls"],
+                                   token_source=row["token_source"], tokens=row["tokens"]))
+
+    @staticmethod
+    def invalid(doc, row, mode, config):
+        def sha(value):
+            return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
+
+        controls = doc.get("ablation_controls")
+        pins = doc.get("toolchain_pins")
+        required = ("protocol", "schema_version", "suite_name", "model", "engine", "repair_policy",
+                    "round_id", "max_steps", "timeout_secs")
+        if (not all(doc.get(key) for key in required) or mode not in ("full", "compact")
+                or row.get("feedback_mode") != mode or not row.get("pair_id")
+                or not sha(row.get("task_digest")) or not sha(doc.get("host_toolchain"))
+                or not isinstance(pins, dict) or not all(sha(pins.get(k)) for k in ("axiom", "solver"))
+                or not isinstance(controls, dict) or not all(type(controls.get(k)) is bool for k in (
+                    "disable_v3_context", "disable_repeat_hints", "disable_repair_hint",
+                    "disable_mul_div_floor_hint", "forbid_mul_div_floor"))
+                or type(doc.get("temperature")) not in (float, int) or not math.isfinite(doc["temperature"])
+                or not count(doc["max_steps"]) or not count(doc["timeout_secs"])
+                or "max_tokens_budget" not in doc or doc.get("budget_mode") not in
+                    ("hard-preflight", "soft-between-steps")
+                or doc["max_tokens_budget"] is not None and not count(doc["max_tokens_budget"])
+                or config["mode"] == "unclassified"
+                or config["mode"] == "mock" and (doc.get("is_real_llm") is not False or not doc.get("replay"))
+                or config["mode"] == "real" and not sha(doc.get("endpoint_digest"))):
+            return "incomplete"
+        first = row.get("first_failure")
+        if first is None:
+            return "no_initial_rejection"
+        if (not isinstance(first, dict) or not count(first.get("call")) or not first.get("hole_id")
+                or first.get("source") not in ("strict_parse", "pool_submit", "builtin_gate")
+                or not sha(first.get("candidate_digest")) or not sha(first.get("diagnostic_digest"))):
+            return "incomplete"
+        history = row.get("history")
+        if (not isinstance(history, list) or not all(isinstance(h, dict) for h in history)
+                or len(history) != count(row.get("model_calls")) or len(history) != count(row.get("steps"))
+                or first["call"] > len(history) or row.get("local_pass_at_1") is not False):
+            return "incomplete"
+        start = history[first["call"]-1]
+        if (start.get("status") != "REJECTED" or start.get("proved") is not False
+                or start.get("failure_kind") != first.get("kind") or not first.get("kind")
+                or start.get("hole_id") != first["hole_id"]
+                or any(h.get("proved") is not True for h in history[:first["call"]-1])):
+            return "incomplete"
+        holes = row.get("hole_ids")
+        if (not isinstance(holes, list) or not holes or not all(isinstance(h, str) and h for h in holes)
+                or len(set(holes)) != len(holes)):
+            return "incomplete"
+        # An initial attempt has no feedback. A new hole can start only after
+        # a strict acceptance of the current hole, including on split tasks.
+        solved = 0
+        attempt = 1
+        repairs = []
+        for h in history:
+            size = count(h.get("prompt_bytes"))
+            feedback = count(h.get("feedback_bytes"))
+            if (solved >= len(holes) or h.get("hole_id") != holes[solved] or count(h.get("step")) != attempt
+                    or not size or feedback is None or feedback > size or bool(feedback) != (attempt > 1)
+                    or h.get("feedback_mode") != (mode if attempt > 1 else None)):
+                return "incomplete"
+            if attempt > 1:
+                repairs.append(h)
+            if h.get("proved") is True:
+                if h.get("status") != "ACCEPTED" or h.get("submitted") is not True:
+                    return "incomplete"
+                solved += 1
+                attempt = 1
+            else:
+                attempt += 1
+        if (type(row.get("local_pass_final")) is not bool or type(row.get("hidden_oracle_passed")) is not bool
+                or row["local_pass_final"] and solved != len(holes)
+                or row["hidden_oracle_passed"] and (
+                    not row["local_pass_final"] or not count(row.get("hidden_tests_passed"))
+                    or count(row.get("hidden_tests_failed")) != 0 or row.get("failure_category") is not None
+                    or row.get("interrupted"))):
+            return "incomplete"
+        if (len(repairs) != count(row.get("repair_calls"))
+                or sum(h["prompt_bytes"] for h in history) != count(row.get("prompt_bytes"))
+                or sum(h["prompt_bytes"] for h in repairs) != count(row.get("repair_prompt_bytes"))
+                or sum(h["feedback_bytes"] for h in repairs) != count(row.get("feedback_bytes"))):
+            return "incomplete"
+        return None
+
+    def add(self, doc, row, config, arm, result):
+        mode = doc.get("feedback_mode")
+        if arm not in ("axiom-hole", "t06-single", "t06-split") or "feedback_mode" not in doc:
+            return
+        reading = dict(result, task=label(row["id"]), arm=arm, feedback=label(mode))
+        problem = self.invalid(doc, row, mode, config)
+        if problem:
+            self.exclude(reading, problem)
+            return
+        fixed = fixed_settings(doc)
+        group = digest([row["id"], arm, row["task_digest"], config["mode"], fixed])
+        self.settings[group] = dict(config=group, arm=arm, task=label(row["id"]),
+                                    model=config["model"], mode=config["mode"])
+        key = digest([row["id"], arm, doc["round_id"], row["pair_id"]])
+        reading["initial"] = digest(row["first_failure"])
+        measured = [h["total_tokens"] for h in row["history"]
+                    if count(h.get("total_tokens")) is not None
+                    and (config["mode"] == "mock" or h.get("usage_reported") is True)]
+        reading["known_tokens"] = sum(measured)
+        if len(measured) != len(row["history"]) or sum(measured) != reading["tokens"]:
+            reading.update(token_source="unknown", tokens=None)
+        reading["cost"] = reported_cost(doc, row, reading["token_source"])
+        for name in ("repair_calls", "prompt_bytes", "repair_prompt_bytes", "feedback_bytes"):
+            reading[name] = count(row.get(name))
+        self.rounds[key][group].setdefault(mode, []).append(reading)
+
+    def report(self):
+        paired = defaultdict(list)
+        for variants in self.rounds.values():
+            for group, cells in variants.items():
+                if any(len(values) != 1 for values in cells.values()):
+                    problem = "ambiguous"
+                elif len(cells) != 2:
+                    problem = "settings_mismatch" if len(variants) > 1 else "missing_partner"
+                elif cells["full"][0]["initial"] != cells["compact"][0]["initial"]:
+                    problem = "first_failure_mismatch"
+                else:
+                    paired[group].append({mode: rows[0] for mode, rows in cells.items()})
+                    continue
+                for rows in cells.values():
+                    for row in rows:
+                        self.exclude(row, problem)
+        groups = []
+        for group, pairs in sorted(paired.items()):
+            full = feedback_totals([p["full"] for p in pairs])
+            compact = feedback_totals([p["compact"] for p in pairs])
+            saved = (full["tokens"] - compact["tokens"] if pairs and
+                     None not in (full["tokens"], compact["tokens"]) else None)
+            groups.append(dict(**self.settings[group], paired=len(pairs), full=full, compact=compact,
+                               saved_tokens=saved))
+        return dict(groups=groups, paired=sum(g["paired"] for g in groups),
+                    unpaired=dict(Counter(row["reason"] for row in self.unmatched)), unmatched=self.unmatched)
+
+
 def summarize(key, rows):
     def fraction(field):
         values = [r[field] for r in rows if r["hidden"] is not None and r[field] is not None]
@@ -216,6 +419,7 @@ def summarize(key, rows):
 def aggregate(paths):
     groups = defaultdict(list)
     pairs = AblationPairs()
+    feedback = FeedbackPairs()
     keys, seen = {}, {}
     duplicates = unreadable = 0
     for path in paths:
@@ -244,7 +448,7 @@ def aggregate(paths):
                     unreadable += 1
                     continue
                 group = digest([config, arm, row["id"], row.get("task_digest")])
-                identity = (group, digest(stamp))
+                identity = (group, digest([stamp, doc.get("round_id"), row.get("pair_id")]))
                 if identity in seen:
                     if seen[identity] != digest(row):
                         raise SystemExit("Conflicting observations for the same task, arm and round")
@@ -259,7 +463,9 @@ def aggregate(paths):
                 result = sample(row, source, round_id, config, arm, maximum)
                 groups[group].append(result)
                 pairs.add(doc, row, config, arm, controls, result)
+                feedback.add(doc, row, config, arm, result)
     return dict(duplicates=duplicates, unreadable_or_incomplete=unreadable, ablation=pairs.report(),
+                feedback=feedback.report(),
                 groups=[summarize(keys[g], groups[g]) for g in sorted(groups)])
 
 
@@ -289,10 +495,22 @@ def markdown(report):
         lines += ["", f"## {g['task']} / {g['arm']} / {g['mode']} / {g['model']}", "",
                   f"{g['engine']} · {g['budget_mode']} · protocol {g['protocol']} · schema {show(g['schema'])} "
                   f"· config {g['config']} · steps {show(g['max_steps'])} · tokens {target}", "",
-                  f"Execution {g['execution_mode']} · budget {g['budget_method']} · mul_div_floor {g['mul_div_floor']}", "",
+                  f"Execution {g['execution_mode']} · budget {g['budget_method']} · mul_div_floor {g['mul_div_floor']} · feedback {g['feedback_mode']}", "",
                   f"Outcomes {g['result_counts']} · budgets {g['budget_counts']} · stops {g['stop_counts']}", ""]
         lines += table([g], "runs interrupted first final hidden repeat switches budget_exhausted calls strict_submissions duplicate_candidates tokens tokens_per_success".split())
         lines += [""] + table(g["rounds"], "round source first final hidden result_class stop_reason budget_status calls strict_submissions duplicate_candidates token_source tokens repeats parse_errors switches".split())
+    lines += ["", "## Paired repair feedback", "",
+              "Savings subtract compact from full. Rates count completed repairs. "
+              "Cost per success divides all paired usage by host acceptances.", ""]
+    feedback = report["feedback"]
+    lines += [f"Pairs {feedback['paired']} · Unpaired observations {feedback['unpaired']}", ""]
+    if feedback["unmatched"]:
+        lines += table(feedback["unmatched"], "task arm source feedback reason calls token_source tokens".split()) + [""]
+    for panel in feedback["groups"]:
+        lines += [f"### {panel['task']} / {panel['arm']} / {panel['mode']} / {panel['model']} / {panel['config']}", "",
+                  f"Paired rounds {panel['paired']} · Tokens saved {show(panel['saved_tokens'])}", ""]
+        lines += table([dict(feedback=name, **panel[name]) for name in ("full", "compact")],
+                       "feedback completed interrupted calls repair_calls prompt_bytes repair_prompt_bytes feedback_bytes strict_passes host_passes repair_rate token_sources known_tokens tokens tokens_per_success usd_per_success".split())
     lines += ["", "## Paired mul_div_floor observations", "",
               "Hint contrasts subtract hidden-hint from shown-hint runs. Permission contrasts subtract "
               "forbidden from allowed runs. Interaction is hint_when_allowed minus hint_when_forbidden "

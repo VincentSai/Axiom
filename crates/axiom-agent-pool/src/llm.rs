@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auto_heal::{
-    clean_expression_output, run_repair, solve_and_heal_codex, solve_and_heal_mock,
-    AutoHealOutcome, TokenUsage,
+    clean_expression_output, run_prompt_repair, solve_and_heal_codex, solve_and_heal_mock,
+    AutoHealOutcome, FeedbackMode, RepairOptions, TokenUsage,
 };
 use crate::{AgentTaskPool, PoolError};
 
@@ -253,22 +253,52 @@ pub fn solve_and_heal_report(
     config: &SolveConfig,
     enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
+    solve_and_heal_report_with_feedback(pool, hole_id, config, enhance, FeedbackMode::Full)
+}
+
+/// Render subsequent requests in the selected mode while preserving the first prompt.
+pub fn solve_and_heal_report_with_feedback(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    config: &SolveConfig,
+    enhance: bool,
+    mode: FeedbackMode,
+) -> Result<AutoHealOutcome, PoolError> {
     let task = pool
         .task_for_hole(hole_id)
         .cloned()
         .ok_or_else(|| PoolError::UnknownHole(hole_id.to_string()))?;
 
+    let secrets = [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AXIOM_LLM_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    ]
+    .into_iter()
+    .chain(config.api_key_env.as_deref().map(str::trim))
+    .filter_map(read_nonempty_env)
+    .collect();
+    let options = RepairOptions {
+        max_steps: config.max_steps,
+        enhance,
+        mode,
+        secrets,
+    };
     let engine = config.engine.trim();
     match engine.to_ascii_lowercase().as_str() {
-        "mock" => solve_and_heal_mock(pool, hole_id, &task, config.max_steps),
-        "codex" => solve_and_heal_codex(pool, hole_id, config.max_steps, enhance),
+        "mock" => solve_and_heal_mock(pool, hole_id, &task, options),
+        "codex" => solve_and_heal_codex(pool, hole_id, options),
         _ => {
             let provider = LlmProvider::parse(engine).ok_or_else(|| {
                 PoolError::CasFailure(format!(
                     "unsupported auto-heal engine `{engine}` (available: {AVAILABLE_ENGINES})"
                 ))
             })?;
-            solve_and_heal_llm(pool, hole_id, provider, config, enhance)
+            solve_and_heal_llm(pool, hole_id, provider, config, options)
         }
     }
 }
@@ -278,18 +308,17 @@ fn solve_and_heal_llm(
     hole_id: &str,
     provider: LlmProvider,
     config: &SolveConfig,
-    enhance: bool,
+    options: RepairOptions,
 ) -> Result<AutoHealOutcome, PoolError> {
     let resolved = resolve_provider_config(provider, config)?;
 
-    run_repair(
+    run_prompt_repair(
         pool,
         hole_id,
-        config.max_steps,
-        enhance,
-        |_, feedback, usage| {
-            let user_prompt = feedback.prompt();
-            let raw_response = call_llm_provider(&resolved, SYSTEM_PROMPT, &user_prompt, usage)?;
+        options,
+        SYSTEM_PROMPT,
+        |_, user_prompt, usage| {
+            let raw_response = call_llm_provider(&resolved, SYSTEM_PROMPT, user_prompt, usage)?;
             if resolved
                 .api_key
                 .as_deref()
