@@ -14,9 +14,47 @@ pub struct SyntaxDiagnostic {
     pub site_id: String,
 }
 
+// Normalize trivia outside literals, retaining token content. Returning the
+// lexical state also protects lines that begin inside a multiline string.
+fn prefix(text: &str) -> (String, bool) {
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if quoted {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else if ch == '/' && chars.peek() == Some(&'/') {
+            chars.by_ref().take_while(|c| *c != '\n').for_each(drop);
+        } else if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            loop {
+                match chars.next() {
+                    Some('*') if chars.peek() == Some(&'/') => {
+                        chars.next();
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return (out, true),
+                }
+            }
+        } else if !ch.is_whitespace() && ch != '\u{feff}' {
+            quoted = ch == '"';
+            out.push(ch);
+        }
+    }
+    (out, quoted)
+}
+
 impl SyntaxDiagnostic {
     pub fn new(error: &ParseError, source: &str) -> Self {
-        let site = error.separator_site();
+        let site = error.separator_site().map(|site| site.name());
         let line = error.line;
         let column = error.column;
         let before = source
@@ -27,12 +65,20 @@ impl SyntaxDiagnostic {
         let current = source[before..].split(['\r', '\n']).next().unwrap_or("");
         let at = column.saturating_sub(1);
         let end = before + current.chars().take(at).map(char::len_utf8).sum::<usize>();
-        let normalized: String = source[..end]
+        let (normalized, _) = prefix(&source[..end]);
+        let next = source[end..]
             .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect::<String>();
+        let token = if next.is_empty() {
+            source[end..].chars().next().into_iter().collect()
+        } else {
+            next
+        };
         let position = normalized.chars().count();
-        let site_id = axiom_db::compute_hash("syntax", &(site, &normalized)).to_string();
+        let site_id =
+            axiom_db::compute_hash("syntax", &(site, &normalized, &token, &error.message))
+                .to_string();
         let lower = current.to_ascii_lowercase();
         let sensitive = [
             "//", "/*", "*/", "sk-", "bearer", "api_key", "api-key", "token", "secret", "password",
@@ -40,7 +86,7 @@ impl SyntaxDiagnostic {
         ]
         .iter()
         .any(|s| lower.contains(&s.to_ascii_lowercase()));
-        let context = if sensitive || source[..before].rfind("/*") > source[..before].rfind("*/") {
+        let context = if sensitive || prefix(&source[..before]).1 {
             "[redacted]".to_string()
         } else {
             let mut quoted = false;

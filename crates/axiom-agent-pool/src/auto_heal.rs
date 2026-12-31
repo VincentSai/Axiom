@@ -133,12 +133,34 @@ impl RepairTracker {
         self.previous = None;
     }
 
-    pub fn feedback(
+    pub fn rejection(
         &mut self,
+        step: usize,
         err: &PoolError,
-        candidate: &str,
+        candidate: String,
         can_switch: bool,
-    ) -> (String, String) {
+    ) -> (String, HealStepRecord) {
+        let (feedback, reason) = self.feedback(err, &candidate, can_switch);
+        (
+            feedback,
+            HealStepRecord {
+                step,
+                candidate_solution: if matches!(err, PoolError::Parse(_)) {
+                    "[invalid expression]".into()
+                } else {
+                    candidate
+                },
+                status: SubmitStatus::Rejected,
+                counter_example: None,
+                reason: Some(reason),
+                proved: false,
+                failure_kind: Some(classify_pool_error_kind(err)),
+                failed_obligations: Vec::new(),
+            },
+        )
+    }
+
+    fn feedback(&mut self, err: &PoolError, candidate: &str, can_switch: bool) -> (String, String) {
         let (mut feedback, reason) = format_rejection_feedback(err, candidate);
         let PoolError::Parse(error) = err else {
             self.reset();
@@ -272,22 +294,8 @@ where
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (feedback, reason) =
-                    tracker.feedback(&err, &candidate, enhance && step + 1 < max_steps);
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
-                        "[invalid expression]".into()
-                    } else {
-                        candidate.clone()
-                    },
-                    status: SubmitStatus::Rejected,
-                    counter_example: None,
-                    reason: Some(reason),
-                    proved: false,
-                    failure_kind: Some(classify_pool_error_kind(&err)),
-                    failed_obligations: Vec::new(),
-                };
+                let (feedback, record) =
+                    tracker.rejection(step, &err, candidate, enhance && step + 1 < max_steps);
                 last_feedback = Some(feedback);
                 history.push(record);
             }
@@ -723,22 +731,8 @@ pub(crate) fn solve_and_heal_codex(
                 if matches!(err, PoolError::Parse(_)) {
                     last_cand = None;
                 }
-                let (feedback, reason) =
-                    tracker.feedback(&err, &candidate, enhance && step + 1 < max_steps);
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
-                        "[invalid expression]".into()
-                    } else {
-                        candidate.clone()
-                    },
-                    status: SubmitStatus::Rejected,
-                    counter_example: None,
-                    reason: Some(reason),
-                    proved: false,
-                    failure_kind: Some(classify_pool_error_kind(&err)),
-                    failed_obligations: Vec::new(),
-                };
+                let (feedback, record) =
+                    tracker.rejection(step, &err, candidate, enhance && step + 1 < max_steps);
                 last_counter_example = Some(feedback);
                 last_failed_obligations.clear();
                 history.push(record);

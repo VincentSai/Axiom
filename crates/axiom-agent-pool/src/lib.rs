@@ -1560,17 +1560,20 @@ pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Opti
                     .to_string(),
             );
         }
-        PoolError::Parse(e) if e.separator_site().is_some() => {
-            return Some(
-                match e.separator_site() {
-                    Some("match_arm") => "Separate match arms with commas.",
-                    Some("record_field") => "Separate record fields with commas.",
-                    _ => "Separate call arguments with commas.",
-                }
-                .into(),
-            )
+        PoolError::Parse(e) => {
+            use axiom_parser::SeparatorSite;
+            if let Some(site) = e.separator_site() {
+                return Some(
+                    match site {
+                        SeparatorSite::MatchArm => "Separate match arms with commas.",
+                        SeparatorSite::RecordField => "Separate record fields with commas.",
+                        SeparatorSite::CallArgument => "Separate call arguments with commas.",
+                    }
+                    .into(),
+                );
+            }
         }
-        PoolError::Parse(_) | PoolError::TypeError(_) => {}
+        PoolError::TypeError(_) => {}
         _ => return None,
     }
 

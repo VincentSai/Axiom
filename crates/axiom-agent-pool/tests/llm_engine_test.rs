@@ -807,3 +807,31 @@ fn exact_feedback_preserves_independent_inputs_in_the_next_request() {
         assert!(ob.contains("money = -1234567 (DecimalMicros)"));
     }
 }
+
+#[test]
+fn provider_echo_never_enters_repair_history() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let key_env = "AXIOM_TEST_ECHO_KEY";
+    let secret = "opaque-value-35216";
+    let _guard = EnvVarGuard::set(key_env, secret);
+    let (base_url, server) = spawn_mock_server(vec![MockResponse::json(
+        200,
+        "OK",
+        &openai_chat_reply(&format!("f(\"multi\n{secret}\" 2)")),
+    )]);
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+    let outcome = solve_and_heal_with_config(
+        &mut pool,
+        "abs_impl",
+        &SolveConfig {
+            engine: "openai-compat".into(),
+            base_url: Some(base_url),
+            api_key_env: Some(key_env.into()),
+            max_steps: 1,
+            ..Default::default()
+        },
+    );
+    server.join().unwrap();
+    assert!(outcome.is_err());
+    assert!(!format!("{outcome:?}").contains(secret));
+}

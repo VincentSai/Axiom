@@ -208,7 +208,7 @@ fn repeated_separator_failures_switch_only_the_next_allowed_prompt() {
                 }
                 match i {
                     0 => "match x { 0 => 1 _ => 2 } // sk-private".into(),
-                    1 => "match x {\r\n 0=>1   _=>2 }".into(),
+                    1 => "match x {\r\n 0=>1 /* trivia */  _=>2 }".into(),
                     2 => "match x { _ => f(1 2) }".into(),
                     _ => "x".into(),
                 }

@@ -59,6 +59,18 @@ class Protocol(unittest.TestCase):
         self.assertEqual(sum(g["interrupted"] for g in groups), 1)
         self.assertTrue(all(g["tokens_per_success"] is None for g in groups if not g["hidden"][0]))
 
+    def test_legacy_provider_error_and_independent_hidden_grade(self):
+        path=self.root / "legacy.json"
+        path.write_text(json.dumps(dict(engine="openai", is_real_llm=True, results_by_arm={
+            "rust-monolith":[dict(id="t06", local_pass_final=False, hidden_oracle_passed=True,
+                                  usage_reported=True, total_tokens=0, failure_category="api_error")]
+        })),encoding="utf8")
+        result,_=self.invoke("summarize_runs.py",path)
+        group=result["groups"][0]
+        self.assertEqual(group["hidden"],[1,1])
+        self.assertIsNone(group["tokens"])
+        self.assertIsNone(group["tokens_per_success"])
+
     @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
     def test_t06_shared_limits_and_replay(self):
         def run(*args):

@@ -22,6 +22,13 @@ observations still match the original disagreement. Minimality is relative
 to these reductions. `--known` takes a JSON array of confirmed signatures.
 Known divergences are counted separately. No signatures are accepted by default.
 Timeout, rejection, unknown proof, unsupported encoding and tool failures fail
-the run. CI runs the normal and injected checks with `AXIOM_BIN` set.
+the run.
+
+The CI smoke test exercises normal runs, fault injection, shrinking and
+replay. Run the following from the repository root after building the CLI.
+
+```sh
+AXIOM_BIN=target/release/axiom python -m unittest tools/test_ordered_differential.py examples/benchmark_hole_eval/test_protocol.py
+```
 
 See [the local MCP server](mcp_verify/README.md) for read-only verification.

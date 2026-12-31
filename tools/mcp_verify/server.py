@@ -55,20 +55,30 @@ def decision(code, rows, solver):
     proved = 0
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get("status"), str)
+                or not isinstance(row.get("diagnosis"), str) or not row["diagnosis"]
                 or type(row.get("has_contracts")) is not bool):
             return failure("incomplete", solver)
         status = row["status"]
         obligations = row.get("obligations", [])
         if not isinstance(obligations, list) or any(
-                not isinstance(o, dict) or "outcome" not in o for o in obligations):
+                not isinstance(o, dict) or not isinstance(o.get("id"), str) or not o["id"]
+                or not o.get("kind") or not o.get("description") or "outcome" not in o
+                for o in obligations):
             return failure("incomplete", solver)
         failed.extend(o for o in obligations if o["outcome"] != "Proved")
         if status == "Proved":
-            if (not row.get("function_name") or not obligations
-                    or not row.get("solver_version") or row.get("solver_sha256") != solver["sha256"]
-                    or not row.get("obligations_checked")
-                    or len(obligations) < row["obligations_checked"]
-                    or any(o["outcome"] != "Proved" for o in obligations)):
+            checked = row.get("obligations_checked")
+            name = row.get("function_name")
+            # The CLI reports the precondition checks separately from the
+            # combined query's obligation count.
+            if (not isinstance(name, str) or not name or not row["has_contracts"]
+                    or row.get("solver_version") != solver["version"]
+                    or row.get("solver_sha256") != solver["sha256"]
+                    or row.get("solver_path") != solver["path"]
+                    or type(checked) is not int or checked <= 0
+                    or len(obligations) < checked
+                    or any(o["outcome"] != "Proved" or not o["id"].startswith(name + "::")
+                           for o in obligations)):
                 return failure("incomplete", solver)
             proved += 1
         elif status == "Skipped" and not row.get("function_name"):
@@ -96,6 +106,7 @@ async def verify(args, path):
         with anyio.fail_after(args.timeout):
             code, solver = await command(args.axiom, env, "solver-info", "--json")
             if (code or not isinstance(solver, dict) or solver.get("available") is not True or
+                    not solver.get("version") or not solver.get("path") or
                     not re.fullmatch("[a-fA-F0-9]{64}", solver.get("sha256") or "")):
                 return failure("solver_unavailable")
             code, rows = await command(args.axiom, env, "verify", source, "--strict", "--json",

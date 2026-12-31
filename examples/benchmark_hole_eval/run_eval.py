@@ -1864,10 +1864,6 @@ def call_llm_api(
         p_tok = usage.get("prompt_tokens")
         c_tok = usage.get("completion_tokens")
         t_tok = usage.get("total_tokens")
-        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0) or (type(t_tok) is int and t_tok >= 0)
-        p_i = int(p_tok or 0)
-        c_i = int(c_tok or 0)
-        t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
 
     elif engine == "anthropic":
         url = base_url or DEFAULT_ENDPOINTS["anthropic"]
@@ -1889,10 +1885,7 @@ def call_llm_api(
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         p_tok = usage.get("input_tokens")
         c_tok = usage.get("output_tokens")
-        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0)
-        p_i = int(p_tok or 0)
-        c_i = int(c_tok or 0)
-        t_i = p_i + c_i
+        t_tok = None
 
     elif engine == "gemini":
         clean_base = (base_url or DEFAULT_ENDPOINTS["gemini"]).strip().rstrip("/")
@@ -1923,14 +1916,22 @@ def call_llm_api(
         p_tok = usage.get("promptTokenCount")
         c_tok = usage.get("candidatesTokenCount")
         t_tok = usage.get("totalTokenCount")
-        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0) or (type(t_tok) is int and t_tok >= 0)
-        p_i = int(p_tok or 0)
-        c_i = int(c_tok or 0)
-        t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
 
     else:
         raise RuntimeError(f"unsupported LLM engine `{engine}`")
 
+    if any(s and s in content for s in [api_key, *secrets]):
+        raise RuntimeError("Provider response contained a configured credential and was discarded.")
+    # Keep a conservative lower bound for diagnostics, never rely on contradictory usage.
+    def valid(value):
+        return type(value) is int and value >= 0
+
+    p_i = p_tok if valid(p_tok) else 0
+    c_i = c_tok if valid(c_tok) else 0
+    t_i = max(p_i + c_i, t_tok if valid(t_tok) else 0)
+    usage_reported = (all(value is None or valid(value) for value in (p_tok, c_tok, t_tok))
+                      and ((valid(t_tok) and t_tok >= p_i + c_i)
+                           or (t_tok is None and valid(p_tok) and valid(c_tok))))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "text": content,
@@ -2137,6 +2138,7 @@ def run_rust_arm_task(
                     max_completion_tokens=max_completion_tokens,
                 )
             except Exception as exc:
+                usage_reported_all = False
                 error_category = "api_error"
                 history.append({"step": step, "error": redact_text(str(exc), secrets)})
                 break

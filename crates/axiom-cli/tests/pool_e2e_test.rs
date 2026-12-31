@@ -482,6 +482,8 @@ fn strict_submit_locates_the_inner_separator_in_the_original_candidate() {
     let file = dir.join("candidate.ax");
     for (input, structure, col) in [
         ("match x { 1 => 0\r\n  _ => 1 }", "match_arm", 3),
+        ("let\tv = f(1\r\n  2); v", "call_argument", 3),
+        ("f(\"multi\r\nopaque\" 2)", "call_argument", 9),
         ("match x { _ => R { a: 1\r\n  b: 2 } }", "record_field", 3),
         (
             "match x { _ => outer(inner(\r\n  \"中\" 2)) }",
@@ -512,7 +514,7 @@ fn strict_submit_locates_the_inner_separator_in_the_original_candidate() {
             let out = cmd.output().unwrap();
             assert!(!out.status.success());
             let body = String::from_utf8(if json { out.stdout } else { out.stderr }).unwrap();
-            assert!(!body.contains("sk-secret"));
+            assert!(!body.contains("sk-secret") && !body.contains("opaque"));
             body
         };
         let dto: serde_json::Value = serde_json::from_str(&invoke(true)).unwrap();

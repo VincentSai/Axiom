@@ -140,6 +140,17 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
             self.assertEqual(got_exp.name, "rustc")
             self.assertEqual(got_exp, Path(os.path.abspath(str(link))))
 
+    def test_unreliable_provider_totals_do_not_grant_extra_budget(self):
+        for total in (-1, True, 4):
+            reply = {"choices": [{"message": {"content": "ok"}}],
+                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": total}}
+            with mock.patch.object(run_eval, "http_post_json", return_value=reply):
+                result = run_eval.call_llm_api(engine="openai-compat", model="m", base_url="https://example.invalid",
+                    api_key="dummy", proxy=None, temperature=0, timeout_secs=10,
+                    system_prompt="s", user_prompt="u", secrets=[], max_completion_tokens=25)
+            self.assertFalse(result["usage_reported"])
+            self.assertGreaterEqual(result["total_tokens"], 15)
+
     def test_call_llm_api_clamps_provider_max_completion_tokens(self) -> None:
         captured: list[dict] = []
 

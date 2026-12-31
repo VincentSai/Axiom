@@ -33,5 +33,7 @@ python tools/mcp_verify/smoke.py --axiom target/release/axiom
 ```
 
 The official SDK client starts temporary servers and compares results with
-strict CLI calls. The link test needs permission to create a symlink or
+strict CLI calls. It sends a cancellation notification and uses rustc to build
+a temporary fixture that returns malformed proof reports. The link test needs
+permission to create a symlink or
 a Windows directory junction in a temporary directory.

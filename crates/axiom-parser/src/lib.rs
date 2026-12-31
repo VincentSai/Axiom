@@ -96,12 +96,38 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeparatorSite {
+    MatchArm,
+    RecordField,
+    CallArgument,
+}
+
+impl SeparatorSite {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MatchArm => "match_arm",
+            Self::RecordField => "record_field",
+            Self::CallArgument => "call_argument",
+        }
+    }
+
+    fn message(self) -> String {
+        format!("expected `,` between {} entries", self.name())
+    }
+}
+
 impl ParseError {
-    /// The grammar site that requested a comma, independent of surrounding syntax.
-    pub fn separator_site(&self) -> Option<&'static str> {
-        ["match_arm", "record_field", "call_argument"]
-            .into_iter()
-            .find(|site| self.message == format!("expected `,` between {site} entries"))
+    /// Keep the public three-field error compatible. Both the parser and the
+    /// decoder use the same closed set of sites and one message constructor.
+    pub fn separator_site(&self) -> Option<SeparatorSite> {
+        [
+            SeparatorSite::MatchArm,
+            SeparatorSite::RecordField,
+            SeparatorSite::CallArgument,
+        ]
+        .into_iter()
+        .find(|site| self.message == site.message())
     }
 }
 
@@ -1227,8 +1253,9 @@ fn parse_expr_inner(source: &str, allow_legacy_raw: bool) -> Result<Expr, ParseE
     }
 
     parser.offset = start_offset;
+    let starts_with_let = parser.starts_word("let");
     let block_result = parser.parse_block_contents();
-    if !allow_legacy_raw && source[start_offset..].starts_with("let ") {
+    if !allow_legacy_raw && starts_with_let {
         if let Err(err) = &block_result {
             return Err(err.clone());
         }
@@ -1820,7 +1847,7 @@ impl<'a> Parser<'a> {
                         if self.consume_char(')') {
                             break;
                         }
-                        self.expect_separator("call_argument")?;
+                        self.expect_separator(SeparatorSite::CallArgument)?;
                     }
                 }
                 expr = Expr::Call {
@@ -1950,7 +1977,7 @@ impl<'a> Parser<'a> {
                 if self.consume_char('}') {
                     break;
                 }
-                self.expect_separator("match_arm")?;
+                self.expect_separator(SeparatorSite::MatchArm)?;
                 if self.consume_char('}') {
                     break;
                 }
@@ -2080,7 +2107,7 @@ impl<'a> Parser<'a> {
             let updates = if self.consume_char('}') {
                 Vec::new()
             } else {
-                self.expect_separator("record_field")?;
+                self.expect_separator(SeparatorSite::RecordField)?;
                 self.parse_record_fields()?
             };
             Ok(Expr::RecordUpdate {
@@ -2179,7 +2206,7 @@ impl<'a> Parser<'a> {
             let updates = if self.consume_char('}') {
                 Vec::new()
             } else {
-                self.expect_separator("record_field")?;
+                self.expect_separator(SeparatorSite::RecordField)?;
                 self.parse_record_fields()?
             };
             Ok(Expr::RecordUpdate {
@@ -2207,7 +2234,7 @@ impl<'a> Parser<'a> {
             if self.consume_char('}') {
                 break;
             }
-            self.expect_separator("record_field")?;
+            self.expect_separator(SeparatorSite::RecordField)?;
             if self.consume_char('}') {
                 break;
             }
@@ -2379,14 +2406,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_separator(&mut self, structure: &str) -> Result<(), ParseError> {
+    fn expect_separator(&mut self, structure: SeparatorSite) -> Result<(), ParseError> {
         if self.consume_char(',') {
             return Ok(());
         }
         if matches!(self.peek_char(), None | Some(')' | ']' | '}')) {
             return Err(self.error("expected a closing delimiter"));
         }
-        Err(self.error(format!("expected `,` between {structure} entries")))
+        Err(self.error(structure.message()))
     }
 
     fn expect_char(&mut self, expected: char) -> Result<(), ParseError> {

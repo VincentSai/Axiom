@@ -43,18 +43,21 @@ def configuration(doc, source):
                 schema=count(doc.get("schema_version")) or 1, protocol=label(doc.get("protocol")))
 
 
-def sample(row, source, round_id, mode):
+def sample(row, source, round_id, mode, arm):
     # Reject partial positive rows. An interrupted observation has no measured outcome.
     hidden = row.get("hidden_oracle_passed")
     if (type(hidden) is not bool or row.get("interrupted") or row.get("completed") is False
             or row.get("failure_category") in ("interrupted", "cancelled")
-            or (hidden and row.get("local_pass_final") is not True)):
+            or (hidden and not arm.startswith("rust-") and row.get("local_pass_final") is not True)):
         hidden = None
     tokens = count(row.get("total_tokens"))
     if row.get("usage_reported") is not True and not (
             mode == "mock" and row.get("token_source") == "estimate"):
         tokens = None
     history = row.get("history")
+    if (row.get("failure_category") in ("api_error", "usage_unavailable")
+            or isinstance(history, list) and any(isinstance(h, dict) and "error" in h for h in history)):
+        tokens = None
     repeats = count(row.get("repeated_errors"))
     errors = None
     if isinstance(history, list) and repeats is not None:
@@ -123,7 +126,7 @@ def aggregate(paths):
                     continue
                 seen[identity] = digest(row)
                 keys[group] = dict(**config, arm=label(arm), task=label(row["id"]))
-                groups[group].append(sample(row, source, round_id, config["mode"]))
+                groups[group].append(sample(row, source, round_id, config["mode"], arm))
     return dict(duplicates=duplicates, unreadable_or_incomplete=unreadable,
                 groups=[summarize(keys[g], groups[g]) for g in sorted(groups)])
 

@@ -74,11 +74,14 @@ def evaluate(program, cases, wrapped, args, deadline):
             f.write("\nfn main() {\n")
             for value, outer, _ in cases:
                 arg = "None" if value is None else f"Some({str(value).lower()})"
-                unwrap = ".unwrap()" if wrapped else ""
-                f.write(f"let result = choose({arg},{str(outer).lower()}){unwrap};\n")
+                f.write(f"let result = choose({arg},{str(outer).lower()});\n")
+                if wrapped:
+                    f.write('if let Some(result) = result {\n')
                 if args.inject_fault:
                     f.write("let mut result=result; result.push(-1);\n")
                 f.write('println!("{:?}",result);\n')
+                if wrapped:
+                    f.write('} else { println!("null"); }\n')
             f.write("}\n")
         observed = {}
         for profile, flags in [("debug", []), ("release", ["-O"])]:

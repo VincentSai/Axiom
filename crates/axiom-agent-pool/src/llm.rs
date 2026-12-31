@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auto_heal::{
-    build_hole_prompt_with_obligations, classify_healing_kind, classify_pool_error_kind,
-    classify_smt_failure_kind, clean_expression_output, solve_and_heal_codex, solve_and_heal_mock,
-    AutoHealOutcome, HealStepRecord, RepairTracker,
+    build_hole_prompt_with_obligations, classify_healing_kind, classify_smt_failure_kind,
+    clean_expression_output, solve_and_heal_codex, solve_and_heal_mock, AutoHealOutcome,
+    HealStepRecord, RepairTracker,
 };
-use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
+use crate::{AgentTaskPool, HoleStatus, PoolError};
 
 /// All canonical engine names accepted by [`solve_and_heal_with_config`].
 pub const AVAILABLE_ENGINES: &str = "mock, codex, openai, anthropic, gemini, ollama, openai-compat";
@@ -289,6 +289,15 @@ fn solve_and_heal_llm(
         );
 
         let raw_response = call_llm_provider(&resolved, SYSTEM_PROMPT, &user_prompt)?;
+        if resolved
+            .api_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty() && raw_response.contains(key))
+        {
+            return Err(PoolError::CasFailure(
+                "Provider response contained a configured credential and was discarded.".into(),
+            ));
+        }
         let candidate = clean_expression_output(&raw_response);
         if candidate.is_empty() {
             return Err(PoolError::CasFailure(format!(
@@ -339,22 +348,12 @@ fn solve_and_heal_llm(
                 if matches!(err, PoolError::Parse(_)) {
                     last_cand = None;
                 }
-                let (feedback, reason) =
-                    tracker.feedback(&err, &candidate, enhance && step + 1 < config.max_steps);
-                let record = HealStepRecord {
+                let (feedback, record) = tracker.rejection(
                     step,
-                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
-                        "[invalid expression]".into()
-                    } else {
-                        candidate.clone()
-                    },
-                    status: SubmitStatus::Rejected,
-                    counter_example: None,
-                    reason: Some(reason),
-                    proved: false,
-                    failure_kind: Some(classify_pool_error_kind(&err)),
-                    failed_obligations: Vec::new(),
-                };
+                    &err,
+                    candidate,
+                    enhance && step + 1 < config.max_steps,
+                );
                 last_feedback = Some(feedback);
                 last_failed_obligations.clear();
                 history.push(record);
