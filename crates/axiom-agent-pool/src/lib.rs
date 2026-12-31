@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use axiom_ast::merge::{merge_modules_3way, AstConflictReport};
 use axiom_smt::cascade::verify_dependent_closure;
 
+mod syntax;
+pub use syntax::SyntaxDiagnostic;
 pub mod auto_heal;
 pub mod llm;
 
@@ -83,6 +85,8 @@ pub struct SubmitOutcomeDto {
     pub error_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repair_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<SyntaxDiagnostic>,
 }
 
 impl SubmitOutcomeDto {
@@ -104,7 +108,16 @@ impl SubmitOutcomeDto {
             | PoolError::CasFailure(_)
             | PoolError::ModuleVerificationFailed { .. } => return None,
         };
-        let repair_hint = diagnose_pool_error_hint(err, candidate_source);
+        let syntax = if let PoolError::Parse(e) = err {
+            Some(SyntaxDiagnostic::new(e, candidate_source))
+        } else {
+            None
+        };
+        let repair_hint = diagnose_pool_error_hint(err, candidate_source).or_else(|| {
+            syntax
+                .as_ref()
+                .map(|_| "Check the expression and delimiters at the indicated position.".into())
+        });
         Some(Self {
             hole: hole_id.to_string(),
             status: SubmitStatus::Rejected,
@@ -116,7 +129,12 @@ impl SubmitOutcomeDto {
             cas_events: Vec::new(),
             counter_example: None,
             counter_example_exact: None,
-            reason: Some(err.to_string()),
+            reason: Some(
+                syntax
+                    .as_ref()
+                    .map_or_else(|| err.to_string(), |s| format!("Syntax parse error: {s}")),
+            ),
+            syntax,
             conflict_report: None,
             failed_obligations: Vec::new(),
             error_kind: Some(error_kind.to_string()),
@@ -247,6 +265,7 @@ impl SubmitOutcome {
             failed_obligations: self.failed_obligations.clone(),
             error_kind: None,
             repair_hint: None,
+            syntax: None,
         }
     }
 }
@@ -1541,6 +1560,16 @@ pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Opti
                     .to_string(),
             );
         }
+        PoolError::Parse(e) if e.separator_site().is_some() => {
+            return Some(
+                match e.separator_site() {
+                    Some("match_arm") => "Separate match arms with commas.",
+                    Some("record_field") => "Separate record fields with commas.",
+                    _ => "Separate call arguments with commas.",
+                }
+                .into(),
+            )
+        }
         PoolError::Parse(_) | PoolError::TypeError(_) => {}
         _ => return None,
     }
@@ -1639,9 +1668,7 @@ pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Opti
     }
 
     // Semicolon `;` instead of comma `,` between `match` arms.
-    if has_semicolon_between_match_arms(candidate_source)
-        || (candidate_source.contains("match") && msg_lower.contains("expected `,`"))
-    {
+    if msg_lower.contains("expected `,`") && has_semicolon_between_match_arms(candidate_source) {
         return Some(
             "Separate `match` arms with commas `,` (not semicolons `;`): `match x { Pat => a, _ => b }`."
                 .to_string(),

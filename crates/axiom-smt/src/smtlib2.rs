@@ -2192,6 +2192,21 @@ pub fn generate_structured_smtlib2_with_module(
     func: &FunctionDecl,
     module: Option<&Module>,
 ) -> Result<StructuredSmtQuery, String> {
+    generate_structured(func, module, None)
+}
+
+pub fn generate_typed_smtlib2(
+    func: &FunctionDecl,
+    typed: &axiom_ast::TypedModule,
+) -> Result<StructuredSmtQuery, String> {
+    generate_structured(func, Some(typed.module()), Some(typed))
+}
+
+fn generate_structured(
+    func: &FunctionDecl,
+    module: Option<&Module>,
+    typed: Option<&axiom_ast::TypedModule>,
+) -> Result<StructuredSmtQuery, String> {
     if !func.effects.is_empty() {
         return Err(format!("function `{}` has side effects", func.name));
     }
@@ -2228,7 +2243,7 @@ pub fn generate_structured_smtlib2_with_module(
 
     let mut ctx = SmtContext::from_module(effective_module);
     ctx.current_func = Some(func);
-    ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)));
+    ctx.type_env = Some(axiom_ast::TypeEnv::new(effective_module, Some(func)).with_types(typed));
 
     let mut preamble = String::new();
     preamble.push_str("; Axiom Formal Verification Query for: ");

@@ -1,0 +1,18 @@
+{
+  "t06_pending": {
+    "target_function": "transition_pending",
+    "reference_expr": "match event { EscrowEvent.Fund => if amount < 10.0d || amount > 100000000.0d { Err(EscrowError.AmountOutOfRange) } else if amount > e.buyer_balance { Err(EscrowError.InsufficientBuyerFunds) } else if e.held + amount > 1000000000.0d { Err(EscrowError.BalanceLimitExceeded) } else { Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance - amount, seller_balance: e.seller_balance, held: e.held + amount, state: EscrowState.Funded }) }, EscrowEvent.Dispute => Err(EscrowError.InvalidTransition), EscrowEvent.Release => Err(EscrowError.InvalidTransition), EscrowEvent.Refund => Err(EscrowError.InvalidTransition) }"
+  },
+  "t06_funded": {
+    "target_function": "transition_funded",
+    "reference_expr": "match event { EscrowEvent.Fund => Err(EscrowError.InvalidTransition), EscrowEvent.Dispute => Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance, seller_balance: e.seller_balance, held: e.held, state: EscrowState.Disputed }), EscrowEvent.Release => if e.seller_balance + e.held > 1000000000.0d { Err(EscrowError.BalanceLimitExceeded) } else { Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance, seller_balance: e.seller_balance + e.held, held: 0.0d, state: EscrowState.Released }) }, EscrowEvent.Refund => if e.buyer_balance + e.held > 1000000000.0d { Err(EscrowError.BalanceLimitExceeded) } else { Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance + e.held, seller_balance: e.seller_balance, held: 0.0d, state: EscrowState.Refunded }) } }"
+  },
+  "t06_disputed": {
+    "target_function": "transition_disputed",
+    "reference_expr": "match event { EscrowEvent.Fund => Err(EscrowError.InvalidTransition), EscrowEvent.Dispute => Err(EscrowError.InvalidTransition), EscrowEvent.Release => if e.seller_balance + e.held > 1000000000.0d { Err(EscrowError.BalanceLimitExceeded) } else { Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance, seller_balance: e.seller_balance + e.held, held: 0.0d, state: EscrowState.Released }) }, EscrowEvent.Refund => if e.buyer_balance + e.held > 1000000000.0d { Err(EscrowError.BalanceLimitExceeded) } else { Ok(Escrow { id: e.id, buyer_balance: e.buyer_balance + e.held, seller_balance: e.seller_balance, held: 0.0d, state: EscrowState.Refunded }) } }"
+  },
+  "t06_terminal": {
+    "target_function": "transition_terminal",
+    "reference_expr": "Err(EscrowError.InvalidTransition)"
+  }
+}

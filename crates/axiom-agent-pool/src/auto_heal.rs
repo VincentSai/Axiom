@@ -64,6 +64,10 @@ pub struct AutoHealOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healing_kind: Option<HealingKind>,
     pub history: Vec<HealStepRecord>,
+    #[serde(default)]
+    pub repeated_errors: usize,
+    #[serde(default)]
+    pub strategy_switches: usize,
 }
 
 pub(crate) fn classify_pool_error_kind(err: &PoolError) -> HealFailureKind {
@@ -116,12 +120,56 @@ pub fn classify_healing_kind(history: &[HealStepRecord], success: bool) -> Optio
     }
 }
 
+/// One tracker per solve call. A different error or successful parse ends the streak.
+#[derive(Default)]
+pub(crate) struct RepairTracker {
+    previous: Option<String>,
+    pub repeated: usize,
+    pub switches: usize,
+}
+
+impl RepairTracker {
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
+    pub fn feedback(
+        &mut self,
+        err: &PoolError,
+        candidate: &str,
+        can_switch: bool,
+    ) -> (String, String) {
+        let (mut feedback, reason) = format_rejection_feedback(err, candidate);
+        let PoolError::Parse(error) = err else {
+            self.reset();
+            return (feedback, reason);
+        };
+        let diag = crate::SyntaxDiagnostic::new(error, candidate);
+        let previous = self.previous.replace(diag.site_id.clone());
+        if previous.as_ref() == Some(&diag.site_id) {
+            self.repeated += 1;
+            if can_switch {
+                let example = match diag.structure.as_str() {
+                    "match_arm" => "match flag { true => 1, false => 0 }",
+                    "record_field" => "Point { x: 1, y: 2 }",
+                    "call_argument" => "combine(first, second)",
+                    _ => "Check the innermost expression and close each delimiter.",
+                };
+                feedback.push_str(&format!("\nMinimal example: {example}\nRepair the expression only. Keep the contract unchanged."));
+                self.switches += 1;
+            }
+        }
+        (feedback, reason)
+    }
+}
+
 pub(crate) fn format_rejection_feedback(err: &PoolError, candidate: &str) -> (String, String) {
     let base = match err {
-        PoolError::Parse(parse_err) => (
-            format!("Syntax parse error: {parse_err}"),
-            "Expression syntax parse error".to_string(),
-        ),
+        PoolError::Parse(parse_err) => {
+            let diagnostic = crate::SyntaxDiagnostic::new(parse_err, candidate);
+            let message = format!("Syntax parse error: {diagnostic}");
+            (message.clone(), message)
+        }
         PoolError::EffectViolation(msg) => (
             format!("Effect violation: {msg}"),
             format!("Effect violation: {msg}"),
@@ -133,7 +181,10 @@ pub(crate) fn format_rejection_feedback(err: &PoolError, candidate: &str) -> (St
         ),
         other => (other.to_string(), other.to_string()),
     };
-    if let Some(hint) = diagnose_pool_error_hint(err, candidate) {
+    if let Some(hint) = diagnose_pool_error_hint(err, candidate).or_else(|| {
+        matches!(err, PoolError::Parse(_))
+            .then(|| "Check the expression and delimiters at the indicated position.".into())
+    }) {
         (
             format!("{}\nRepair Hint: {hint}", base.0),
             format!("{} — Repair Hint: {hint}", base.1),
@@ -151,6 +202,19 @@ pub fn solve_and_heal_with_strategy<F>(
     pool: &mut AgentTaskPool,
     hole_id: &str,
     max_steps: usize,
+    strategy: F,
+) -> Result<AutoHealOutcome, PoolError>
+where
+    F: FnMut(usize, Option<&str>) -> String,
+{
+    solve_and_heal_with_strategy_options(pool, hole_id, max_steps, true, strategy)
+}
+
+pub fn solve_and_heal_with_strategy_options<F>(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    max_steps: usize,
+    enhance: bool,
     mut strategy: F,
 ) -> Result<AutoHealOutcome, PoolError>
 where
@@ -160,6 +224,7 @@ where
         return Err(PoolError::UnknownHole(hole_id.to_string()));
     }
 
+    let mut tracker = RepairTracker::default();
     let mut history = Vec::new();
     let mut last_feedback: Option<String> = None;
     let mut final_solution = None;
@@ -172,6 +237,7 @@ where
 
         match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
             Ok(outcome) => {
+                tracker.reset();
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
@@ -206,10 +272,15 @@ where
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
+                let (feedback, reason) =
+                    tracker.feedback(&err, &candidate, enhance && step + 1 < max_steps);
                 let record = HealStepRecord {
                     step,
-                    candidate_solution: candidate.clone(),
+                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
+                        "[invalid expression]".into()
+                    } else {
+                        candidate.clone()
+                    },
                     status: SubmitStatus::Rejected,
                     counter_example: None,
                     reason: Some(reason),
@@ -233,6 +304,8 @@ where
         final_solution,
         total_steps,
         healing_kind,
+        repeated_errors: tracker.repeated,
+        strategy_switches: tracker.switches,
         history,
     })
 }
@@ -571,6 +644,7 @@ pub(crate) fn solve_and_heal_codex(
     hole_id: &str,
     task: &HoleTask,
     max_steps: usize,
+    enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
     let codex_bin = find_codex_binary().ok_or_else(|| {
         PoolError::CasFailure("codex-cli executable not found in PATH or npm default".into())
@@ -580,6 +654,7 @@ pub(crate) fn solve_and_heal_codex(
         return Err(PoolError::UnknownHole(hole_id.to_string()));
     }
 
+    let mut tracker = RepairTracker::default();
     let mut history = Vec::new();
     let mut last_counter_example: Option<String> = None;
     let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
@@ -609,6 +684,7 @@ pub(crate) fn solve_and_heal_codex(
 
         match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
             Ok(outcome) => {
+                tracker.reset();
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
@@ -644,10 +720,18 @@ pub(crate) fn solve_and_heal_codex(
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
+                if matches!(err, PoolError::Parse(_)) {
+                    last_cand = None;
+                }
+                let (feedback, reason) =
+                    tracker.feedback(&err, &candidate, enhance && step + 1 < max_steps);
                 let record = HealStepRecord {
                     step,
-                    candidate_solution: candidate.clone(),
+                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
+                        "[invalid expression]".into()
+                    } else {
+                        candidate.clone()
+                    },
                     status: SubmitStatus::Rejected,
                     counter_example: None,
                     reason: Some(reason),
@@ -672,6 +756,8 @@ pub(crate) fn solve_and_heal_codex(
         final_solution,
         total_steps,
         healing_kind,
+        repeated_errors: tracker.repeated,
+        strategy_switches: tracker.switches,
         history,
     })
 }

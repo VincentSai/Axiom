@@ -4,6 +4,8 @@ pub mod analysis;
 pub mod capability;
 pub mod merge;
 pub mod type_env;
+mod typed_scale;
+pub use typed_scale::TypedModule;
 
 pub use capability::{FunctionCapabilitySummary, ModuleCapabilityMap};
 pub use type_env::TypeEnv;

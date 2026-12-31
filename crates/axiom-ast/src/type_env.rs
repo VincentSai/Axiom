@@ -12,6 +12,7 @@ use crate::{BinaryOperator, Expr, FunctionDecl, Literal, Module, Type, TypeDef, 
 pub struct TypeEnv<'a> {
     module: &'a Module,
     current_func: Option<&'a FunctionDecl>,
+    typed: Option<&'a crate::TypedModule<'a>>,
     scopes: Vec<HashMap<String, Type>>,
 }
 
@@ -29,8 +30,14 @@ impl<'a> TypeEnv<'a> {
         Self {
             module,
             current_func,
+            typed: None,
             scopes: vec![root_scope],
         }
+    }
+
+    pub fn with_types(mut self, typed: Option<&'a crate::TypedModule<'a>>) -> Self {
+        self.typed = typed.filter(|t| std::ptr::eq(t.module(), self.module));
+        self
     }
 
     /// 进入新的词法作用域块
@@ -185,6 +192,9 @@ impl<'a> TypeEnv<'a> {
 
     /// 推导任意表达式的静态类型
     pub fn infer_type(&self, expr: &Expr) -> Option<Type> {
+        if let Some(ty) = self.typed.and_then(|t| t.resolved_type(expr)) {
+            return Some(ty);
+        }
         match expr {
             Expr::Literal(lit) => match lit {
                 Literal::Int(_) => Some(Type::Int),

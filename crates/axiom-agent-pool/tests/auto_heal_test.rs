@@ -185,3 +185,40 @@ fn auto_heal_distinguishes_syntax_repair_from_smt_counterexample_repair() {
     assert_eq!(json["history"][1]["failure_kind"], "smt_counterexample");
     assert!(json["history"][2].get("failure_kind").is_none());
 }
+
+#[test]
+fn repeated_separator_failures_switch_only_the_next_allowed_prompt() {
+    use axiom_agent_pool::auto_heal::solve_and_heal_with_strategy_options;
+    for (limit, enabled, switched) in [(2, true, 0), (4, true, 1), (4, false, 0)] {
+        let mut pool =
+            AgentTaskPool::from_source("fn f(x: Int) -> Int ensures { result == x } { ?t06 }")
+                .unwrap();
+        let mut calls = 0;
+        let out = solve_and_heal_with_strategy_options(
+            &mut pool,
+            "t06",
+            limit,
+            enabled,
+            |i, feedback| {
+                calls += 1;
+                if i > 0 {
+                    let msg = feedback.unwrap();
+                    assert!(!msg.contains("sk-private"));
+                    assert_eq!(msg.contains("Minimal example"), i == 2 && enabled, "{msg}");
+                }
+                match i {
+                    0 => "match x { 0 => 1 _ => 2 } // sk-private".into(),
+                    1 => "match x {\r\n 0=>1   _=>2 }".into(),
+                    2 => "match x { _ => f(1 2) }".into(),
+                    _ => "x".into(),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, limit);
+        assert_eq!(out.success, limit == 4);
+        let report = serde_json::to_value(out).unwrap();
+        assert_eq!(report["repeated_errors"], 1);
+        assert_eq!(report["strategy_switches"], switched);
+    }
+}

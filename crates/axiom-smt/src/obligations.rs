@@ -175,6 +175,7 @@ pub(crate) fn verify_function_with_obligations_using_solver(
     worker: &mut Z3PersistentWorker,
     capabilities: &ModuleCapabilityMap,
     verify_integrity: bool,
+    typed: Option<&axiom_ast::TypedModule>,
 ) -> (SmtResult, Vec<ObligationReport>) {
     if is_uncontracted_ghost_helper(func, module) {
         return (
@@ -186,12 +187,13 @@ pub(crate) fn verify_function_with_obligations_using_solver(
         return (SmtResult::Skipped(skip_reason), Vec::new());
     }
 
-    verify_function_with_obligations_runner(
+    verify_resolved(
         func,
         module,
         sealed_solver,
         &mut |q| worker.run_query(q),
         verify_integrity,
+        typed,
     )
 }
 
@@ -254,6 +256,22 @@ impl VerificationBatch {
         check_strength: bool,
         max_mutants: usize,
     ) -> Vec<BatchVerificationEntry> {
+        self.verify_typed(
+            &axiom_ast::TypedModule::resolve(module),
+            functions,
+            check_strength,
+            max_mutants,
+        )
+    }
+
+    pub fn verify_typed(
+        self,
+        typed: &axiom_ast::TypedModule,
+        functions: &[&FunctionDecl],
+        check_strength: bool,
+        max_mutants: usize,
+    ) -> Vec<BatchVerificationEntry> {
+        let module = typed.module();
         if functions.is_empty() {
             return Vec::new();
         }
@@ -326,6 +344,7 @@ impl VerificationBatch {
                                     worker,
                                     capabilities,
                                     false,
+                                    Some(typed),
                                 );
                                 let f = if check_strength {
                                     Some(check_contract_strength_with_solver(
@@ -570,13 +589,35 @@ fn verify_function_with_obligations_runner(
     run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
     verify_integrity: bool,
 ) -> (SmtResult, Vec<ObligationReport>) {
+    verify_resolved(
+        func,
+        module,
+        sealed_solver,
+        run_query,
+        verify_integrity,
+        None,
+    )
+}
+
+fn verify_resolved(
+    func: &FunctionDecl,
+    module: &Module,
+    sealed_solver: &SealedSolverBinary,
+    run_query: &mut dyn FnMut(&str) -> Result<Z3Result, String>,
+    verify_integrity: bool,
+    typed: Option<&axiom_ast::TypedModule>,
+) -> (SmtResult, Vec<ObligationReport>) {
     let run_query = &mut |query: &str| -> Result<Z3Result, String> {
         match run_query(query)? {
             Z3Result::Sat(ce) => Ok(Z3Result::Sat(ce.with_types(func, Some(module)))),
             result => Ok(result),
         }
     };
-    let structured = match generate_structured_smtlib2_with_module(func, Some(module)) {
+    let query = match typed {
+        Some(t) => crate::smtlib2::generate_typed_smtlib2(func, t),
+        None => generate_structured_smtlib2_with_module(func, Some(module)),
+    };
+    let structured = match query {
         Ok(structured) => structured,
         Err(err) => {
             return (

@@ -841,3 +841,175 @@ fn exact_model_names_only_inputs_and_matches_reported_clause() {
 fn list_temporary_cannot_shadow_a_called_function() {
     check_rust_profiles(&TestDir::new("list-fn"),"fn __axiom_list() -> Int { 7 } fn create() -> List<Int> ensures { len(result) == 2 } { push([1],__axiom_list()) }","assert_eq!(create(),vec![1,7]);");
 }
+
+#[test]
+fn decimal_scale_differential() {
+    let source = r#"
+fn by_int(d: Decimal) -> Decimal
+requires { d >= -1.0d, d <= 1.0d }
+ensures { result == d } { let scaled = 3 * d; scaled / 3 }
+fn truncate(d: Decimal) -> Decimal
+requires { d >= -1.0d, d <= 1.0d }
+ensures { result == d / 2 } { let x = d * 2; x / 4 }
+fn by_decimal(d: Decimal) -> Decimal
+requires { d >= -1.0d, d <= 1.0d }
+ensures { result == d } { let x = d * 2.0d; x / 2.0d }
+fn inverse() -> Decimal ensures { result == 0.333333d } { 1 / 3.0d }
+"#;
+    let dir = TestDir::new("scale");
+    let file = dir.write("scale.ax", source);
+    assert_ok(
+        &run_axiom(&["verify", path_str(&file), "--strict"]),
+        "strict Decimal proof",
+    );
+    let module = axiom_parser::parse_module(source).unwrap();
+    let mut versions = Vec::new();
+    for enabled in [false, true] {
+        let typed = axiom_ast::TypedModule::measured(&module, enabled);
+        axiom_diagnostics::typecheck::check_typed_module(&typed).unwrap();
+        let after_check = typed.inference_counts();
+        let queries: Vec<_> = module
+            .functions
+            .iter()
+            .map(|f| {
+                axiom_smt::smtlib2::generate_typed_smtlib2(f, &typed)
+                    .unwrap()
+                    .combined_query
+            })
+            .collect();
+        let after_smt = typed.inference_counts();
+        let rust = axiom_transpiler::transpile_typed(&typed).unwrap();
+        let after_rust = typed.inference_counts();
+        eprintln!("typed={enabled} (inferred, reused) check={after_check:?} SMT={after_smt:?} Rust={after_rust:?}");
+        if enabled {
+            assert!(after_check.1 > 0 && after_smt.1 > after_check.1 && after_rust.1 > after_smt.1);
+        }
+        versions.push((queries, rust));
+    }
+    assert_eq!(versions[0], versions[1]);
+    check_rust_profiles(
+        &dir,
+        source,
+        r#"
+    for x in [-999999, -3,-1,0,1,3,999999] {
+        assert_eq!(by_int(x),x);
+        assert_eq!(truncate(x),x/2);
+        assert_eq!(by_decimal(x),x);
+    }
+    assert_eq!(inverse(),333333);
+    "#,
+    );
+}
+
+#[test]
+fn verified_capped_credit() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stdlib");
+    let dir = TestDir::new("credit");
+    let module = fs::read_to_string(root.join("capped_credit.ax")).unwrap();
+    let demo = fs::read_to_string(root.join("demo.ax")).unwrap();
+    let lib = dir.write("capped_credit.ax", &module);
+    let entry = dir.write("demo.ax", &demo);
+    for file in [&lib, &entry] {
+        let output = run_axiom(&[
+            "verify",
+            path_str(file),
+            "--strict",
+            "--fail-on-weak",
+            "--max-mutants",
+            "100",
+            "--json",
+        ]);
+        assert_ok(&output, "credit proof and strength");
+        let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        for row in rows {
+            assert_eq!(row["status"], "Proved");
+            let stats = &row["falsification"];
+            assert_eq!(stats["status"], "Strong");
+            assert_eq!(
+                stats["mutants_total_generated"].as_u64().unwrap(),
+                stats["mutants_killed"].as_u64().unwrap()
+                    + stats["mutants_equivalent"].as_u64().unwrap_or(0)
+            );
+        }
+    }
+    check_rust_profiles(
+        &dir,
+        &demo,
+        r#"
+        for (b,a,c,want) in [(3,0,10,3),(3,7,10,10),(3,8,10,10),(10,1,10,10),
+            (i64::MAX-1,i64::MAX,i64::MAX,i64::MAX),(0,0,0,0)] {
+            assert_eq!(deposit(b,a,c),want);
+        }
+    "#,
+    );
+    for args in ["-1,0,1", "1,-1,2", "2,0,1"] {
+        let bad = dir.write(
+            "bad.ax",
+            &format!(
+                r#"import "capped_credit.ax" as Credit;
+            fn bad() -> Int ensures {{ result >= 0 }} {{ Credit.capped_credit({args}) }}"#
+            ),
+        );
+        let output = run_axiom(&["verify", path_str(&bad), "--strict", "--json"]);
+        assert_fail(&output, "outside domain");
+        let msg = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            msg.contains("ContractViolation") && msg.contains("RequiresWellFormedness"),
+            "{msg}"
+        );
+    }
+    for guard in ["amount < cap - balance", "amount >= cap - balance - 1"] {
+        let wrong = module.replace("amount > cap - balance {", &format!("{guard} {{"));
+        let path = dir.write("wrong.ax", &wrong);
+        let output = run_axiom(&["verify", path_str(&path), "--strict", "--json"]);
+        assert_fail(&output, "incorrect implementation");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ContractViolation"));
+    }
+}
+
+#[test]
+fn decimal_scale_rejections() {
+    let dir = TestDir::new("scale-negative");
+    for (expr, status) in [
+        ("d / 0", "ContractViolation"),
+        ("d * 2", "ContractViolation"),
+        ("1 / 0.0d", "ContractViolation"),
+        ("d + 1", "TypeError"),
+        ("d - 1", "TypeError"),
+        ("d % 1", "TypeError"),
+        ("let f = 1.0; d * f", "TypeError"),
+    ] {
+        let path = dir.write(
+            "negative.ax",
+            &format!("fn bad(d: Decimal) -> Decimal ensures {{ result == result }} {{ {expr} }}"),
+        );
+        let module = axiom_parser::parse_module(&fs::read_to_string(&path).unwrap()).unwrap();
+        let legacy = axiom_ast::TypedModule::measured(&module, false);
+        let typed = axiom_ast::TypedModule::resolve(&module);
+        let checked = axiom_diagnostics::typecheck::check_typed_module;
+        assert_eq!(checked(&legacy), checked(&typed));
+        if status == "ContractViolation" {
+            let query = |ir: &axiom_ast::TypedModule| {
+                axiom_smt::smtlib2::generate_typed_smtlib2(&module.functions[0], ir)
+                    .unwrap()
+                    .combined_query
+            };
+            assert_eq!(query(&legacy), query(&typed));
+        }
+        let out = run_axiom(&["verify", path_str(&path), "--strict", "--json"]);
+        assert_fail(&out, "invalid scale");
+        let msg = String::from_utf8(out.stdout).unwrap();
+        assert!(msg.contains(status), "{msg}");
+        assert_fail(
+            &run_axiom(&["emit-rust", path_str(&path)]),
+            "invalid export",
+        );
+    }
+    let path = dir.write(
+        "float.ax",
+        "fn bad(x: Float) -> Float ensures { result == x } { x }",
+    );
+    let out = run_axiom(&["verify", path_str(&path), "--strict", "--json"]);
+    assert_fail(&out, "Float");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Skipped"));
+}

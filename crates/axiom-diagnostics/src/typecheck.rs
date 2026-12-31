@@ -454,9 +454,14 @@ pub fn validate_module_declarations_and_invariants(
 }
 
 pub fn check_module_types(module: &Module) -> Result<(), TypeError> {
+    check_typed_module(&axiom_ast::TypedModule::resolve(module))
+}
+
+pub fn check_typed_module(typed: &axiom_ast::TypedModule) -> Result<(), TypeError> {
+    let module = typed.module();
     let ctx = validate_module_declarations_and_invariants(module)?;
     for func in &module.functions {
-        check_function_types_with_ctx(func, &ctx)?;
+        check_typed_function(func, &ctx, Some(typed))?;
     }
     Ok(())
 }
@@ -480,6 +485,14 @@ pub fn check_function_types(func: &FunctionDecl) -> Result<(), TypeError> {
 pub fn check_function_types_with_ctx(
     func: &FunctionDecl,
     ctx: &ModuleContext,
+) -> Result<(), TypeError> {
+    check_typed_function(func, ctx, None)
+}
+
+pub(crate) fn check_typed_function(
+    func: &FunctionDecl,
+    ctx: &ModuleContext,
+    typed: Option<&axiom_ast::TypedModule>,
 ) -> Result<(), TypeError> {
     validate_unique_params(
         &func.params,
@@ -568,13 +581,18 @@ pub fn check_function_types_with_ctx(
         return Ok(());
     }
 
-    match infer_expr_type_with_expected(
-        &func.body,
-        &mut env,
-        ctx,
-        func.is_ghost,
-        Some(&func.return_type),
-    ) {
+    match typed
+        .and_then(|t| t.resolved_type(&func.body))
+        .map(Ok)
+        .unwrap_or_else(|| {
+            infer_expr_type_with_expected(
+                &func.body,
+                &mut env,
+                ctx,
+                func.is_ghost,
+                Some(&func.return_type),
+            )
+        }) {
         Ok(inferred) => {
             if !is_type_compatible(&func.return_type, &inferred) {
                 return Err(TypeError {

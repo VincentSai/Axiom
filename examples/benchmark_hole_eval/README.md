@@ -253,3 +253,49 @@ python3 examples/benchmark_hole_eval/run_eval.py \
 ```powershell
 python examples/benchmark_hole_eval/run_eval.py --mode ab --engine mock --dry-run-mock --arms "rust-micro,axiom-hole" --task t03_safe_capped_credit
 ```
+
+## T06 comparison and multi-round reports
+
+From the repository root, supply a built CLI with Z3 and rustc available.
+
+```sh
+python examples/benchmark_hole_eval/run_eval.py --mode t06 --engine mock --dry-run-mock --axiom-bin target/release/axiom --out-json target/paired.json --out-md target/paired.md
+python examples/benchmark_hole_eval/summarize_runs.py target/paired.json examples/benchmark_hole_eval/ablation_gpt4omini_full.json --out-json target/summary.json --out-md target/summary.md
+```
+
+`t06-single` uses the original T06. `t06-split` routes the same public entry
+point to four helpers, sharing one for terminal states. Both use the same hidden
+oracle. Reference expressions are local fixtures. The only task context sent
+to the Axiom arm comes from hole extraction and prior repair feedback.
+
+Set `--t06-replay repeat` for two consecutive syntax errors or `wrong` for an
+invalid transition. `--disable-repeat-hints` keeps counting repeats while
+disabling the alternative example. The corresponding CLI solve switch is
+`--no-repeat-hints`. Mock token counts are estimates. Mock runs provide no
+evidence about model quality.
+
+For a live run use the existing provider options and omit `--dry-run-mock`.
+Both arms inherit the same model, temperature and request timeout. Each has
+eight total calls and 30000 tokens by default, configurable with `--max-steps`
+and `--max-tokens-budget`. Every attempted hole consumes that arm's shared
+budget. Preflight estimates the prompt and caps the requested completion.
+Provider accounting may differ. Missing usage or a reported overrun stops
+the arm. First-pass success requires all holes to pass on their first attempt.
+Final hidden success additionally requires strict assembly, normal export
+and execution. Elapsed time includes local verification.
+
+Pass multiple JSON reports to `summarize_runs.py`. It groups by task, arm,
+model, provider, protocol, schema, endpoint, sampling, timeout, budgets and
+ablation settings. The source ID is a digest of canonical JSON. A run ID or
+timestamp identifies the round, falling back to the digest. Conflicting records
+for the same round abort. Re-imported observations count once. Older reports
+have a separate schema and incomplete configurations are isolated.
+
+Fractions count completed task runs with known outcomes. The repeat fraction
+counts consecutive same-site repetitions divided by all parse failures, within
+each hole. A zero denominator is undefined. Interrupted rows are listed outside
+success denominators. Budget failures count as failures. Cost per hidden success
+includes tokens from all attempts, including interrupted ones. Unknown usage or
+zero successes yield null. Missing metrics remain unknown. Malformed files and
+empty inputs are counted separately. Interpret variation across rounds before
+drawing conclusions.

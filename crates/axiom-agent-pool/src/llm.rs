@@ -24,8 +24,8 @@ use serde_json::{json, Value};
 
 use crate::auto_heal::{
     build_hole_prompt_with_obligations, classify_healing_kind, classify_pool_error_kind,
-    classify_smt_failure_kind, clean_expression_output, format_rejection_feedback,
-    solve_and_heal_codex, solve_and_heal_mock, AutoHealOutcome, HealStepRecord,
+    classify_smt_failure_kind, clean_expression_output, solve_and_heal_codex, solve_and_heal_mock,
+    AutoHealOutcome, HealStepRecord, RepairTracker,
 };
 use crate::{AgentTaskPool, HoleStatus, PoolError, SubmitStatus};
 
@@ -231,6 +231,15 @@ pub fn solve_and_heal_with_config(
     hole_id: &str,
     config: &SolveConfig,
 ) -> Result<AutoHealOutcome, PoolError> {
+    solve_and_heal_with_options(pool, hole_id, config, true)
+}
+
+pub fn solve_and_heal_with_options(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    config: &SolveConfig,
+    enhance: bool,
+) -> Result<AutoHealOutcome, PoolError> {
     let task = pool
         .task_for_hole(hole_id)
         .cloned()
@@ -239,14 +248,14 @@ pub fn solve_and_heal_with_config(
     let engine = config.engine.trim();
     match engine.to_ascii_lowercase().as_str() {
         "mock" => solve_and_heal_mock(pool, hole_id, &task, config.max_steps),
-        "codex" => solve_and_heal_codex(pool, hole_id, &task, config.max_steps),
+        "codex" => solve_and_heal_codex(pool, hole_id, &task, config.max_steps, enhance),
         _ => {
             let provider = LlmProvider::parse(engine).ok_or_else(|| {
                 PoolError::CasFailure(format!(
                     "unsupported auto-heal engine `{engine}` (available: {AVAILABLE_ENGINES})"
                 ))
             })?;
-            solve_and_heal_llm(pool, hole_id, &task, provider, config)
+            solve_and_heal_llm(pool, hole_id, &task, provider, config, enhance)
         }
     }
 }
@@ -257,9 +266,11 @@ fn solve_and_heal_llm(
     task: &axiom_hole_extractor::HoleTask,
     provider: LlmProvider,
     config: &SolveConfig,
+    enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
     let resolved = resolve_provider_config(provider, config)?;
 
+    let mut tracker = RepairTracker::default();
     let mut history = Vec::new();
     let mut last_feedback: Option<String> = None;
     let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
@@ -289,6 +300,7 @@ fn solve_and_heal_llm(
 
         match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
             Ok(outcome) => {
+                tracker.reset();
                 let dto = outcome.to_dto(hole_id);
                 let is_verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
@@ -324,10 +336,18 @@ fn solve_and_heal_llm(
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (feedback, reason) = format_rejection_feedback(&err, &candidate);
+                if matches!(err, PoolError::Parse(_)) {
+                    last_cand = None;
+                }
+                let (feedback, reason) =
+                    tracker.feedback(&err, &candidate, enhance && step + 1 < config.max_steps);
                 let record = HealStepRecord {
                     step,
-                    candidate_solution: candidate.clone(),
+                    candidate_solution: if matches!(err, PoolError::Parse(_)) {
+                        "[invalid expression]".into()
+                    } else {
+                        candidate.clone()
+                    },
                     status: SubmitStatus::Rejected,
                     counter_example: None,
                     reason: Some(reason),
@@ -352,6 +372,8 @@ fn solve_and_heal_llm(
         final_solution,
         total_steps,
         healing_kind,
+        repeated_errors: tracker.repeated,
+        strategy_switches: tracker.switches,
         history,
     })
 }

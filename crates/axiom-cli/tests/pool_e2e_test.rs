@@ -469,3 +469,67 @@ fn inc_pos(x: Int) -> Int
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn strict_submit_locates_the_inner_separator_in_the_original_candidate() {
+    let dir = temp_dir("syntax");
+    let path = dir.join("task.ax");
+    fs::write(
+        &path,
+        "fn f(x: Int) -> Int ensures { result == x } { ?body }",
+    )
+    .unwrap();
+    let file = dir.join("candidate.ax");
+    for (input, structure, col) in [
+        ("match x { 1 => 0\r\n  _ => 1 }", "match_arm", 3),
+        ("match x { _ => R { a: 1\r\n  b: 2 } }", "record_field", 3),
+        (
+            "match x { _ => outer(inner(\r\n  \"中\" 2)) }",
+            "call_argument",
+            7,
+        ),
+    ] {
+        fs::write(
+            &file,
+            format!("\r\n/* sk-secret-not-for-feedback */ {input}"),
+        )
+        .unwrap();
+        let invoke = |json: bool| {
+            let mut cmd = Command::new(axiom_bin());
+            cmd.args([
+                "pool",
+                "submit",
+                path.to_str().unwrap(),
+                "--strict",
+                "--hole",
+                "body",
+                "--expr",
+                file.to_str().unwrap(),
+            ]);
+            if json {
+                cmd.arg("--json");
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success());
+            let body = String::from_utf8(if json { out.stdout } else { out.stderr }).unwrap();
+            assert!(!body.contains("sk-secret"));
+            body
+        };
+        let dto: serde_json::Value = serde_json::from_str(&invoke(true)).unwrap();
+        let error = &dto["syntax"];
+        assert_eq!(error["structure"], structure, "{dto}");
+        assert_eq!(error["kind"], "missing_comma");
+        assert_eq!(error["line"], 3);
+        assert_eq!(error["column"], col);
+        assert!((1..=96).contains(&error["context"].as_str().unwrap().chars().count()));
+        if structure != "match_arm" {
+            assert!(!dto["repair_hint"].as_str().unwrap().contains("match"));
+        }
+        let text = invoke(false);
+        assert!(
+            text.contains(structure) && text.contains(&format!("3:{col}")),
+            "{text}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

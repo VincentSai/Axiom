@@ -47,6 +47,11 @@ impl From<ParseError> for TranspileError {
 }
 
 pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
+    transpile_typed(&axiom_ast::TypedModule::resolve(module))
+}
+
+pub fn transpile_typed(typed: &axiom_ast::TypedModule) -> Result<String, TranspileError> {
+    let module = typed.module();
     let mut output = String::new();
     let capabilities = ModuleCapabilityMap::from_module(module);
 
@@ -80,7 +85,7 @@ pub fn transpile_to_rust(module: &Module) -> Result<String, TranspileError> {
     for function in module.functions.iter().filter(|f| !f.is_ghost) {
         output.push_str(&transpile_function(
             function,
-            module,
+            typed,
             &func_effects,
             &enum_names,
             &capabilities,
@@ -381,11 +386,12 @@ struct TranspileContext<'a> {
 
 fn transpile_function(
     function: &FunctionDecl,
-    module: &Module,
+    typed: &axiom_ast::TypedModule,
     func_effects: &HashMap<&str, &[String]>,
     enum_names: &[&str],
     capabilities: &ModuleCapabilityMap,
 ) -> Result<String, TranspileError> {
+    let module = typed.module();
     let mut params_vec: Vec<String> = function
         .params
         .iter()
@@ -399,7 +405,7 @@ fn transpile_function(
 
     let params = params_vec.join(", ");
 
-    let type_env = axiom_ast::TypeEnv::new(module, Some(function));
+    let type_env = axiom_ast::TypeEnv::new(module, Some(function)).with_types(Some(typed));
     let ctx = TranspileContext {
         module,
         current_effects: &function.effects,
@@ -551,8 +557,17 @@ fn transpile_function(
             ));
         }
     } else {
+        // An Err-only (or None-only) body leaves the success payload ambiguous
+        // when runtime invariant checks access its fields before the return.
+        let annotation = if function.return_type.as_result_parts().is_some()
+            || function.return_type.as_option_inner().is_some()
+        {
+            format!(": {}", rust_type(&function.return_type))
+        } else {
+            String::new()
+        };
         body_code.push_str(&format!(
-            "    let result = {{\n        {body_expr}\n    }};\n"
+            "    let result{annotation} = {{\n        {body_expr}\n    }};\n"
         ));
         for ens in &runtime_ensures {
             let ens_str = transpile_expr(ens, &ctx)?;

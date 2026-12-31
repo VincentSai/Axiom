@@ -1864,7 +1864,7 @@ def call_llm_api(
         p_tok = usage.get("prompt_tokens")
         c_tok = usage.get("completion_tokens")
         t_tok = usage.get("total_tokens")
-        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int) or isinstance(t_tok, int)
+        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0) or (type(t_tok) is int and t_tok >= 0)
         p_i = int(p_tok or 0)
         c_i = int(c_tok or 0)
         t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
@@ -1889,7 +1889,7 @@ def call_llm_api(
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         p_tok = usage.get("input_tokens")
         c_tok = usage.get("output_tokens")
-        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int)
+        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0)
         p_i = int(p_tok or 0)
         c_i = int(c_tok or 0)
         t_i = p_i + c_i
@@ -1923,7 +1923,7 @@ def call_llm_api(
         p_tok = usage.get("promptTokenCount")
         c_tok = usage.get("candidatesTokenCount")
         t_tok = usage.get("totalTokenCount")
-        usage_reported = isinstance(p_tok, int) or isinstance(c_tok, int) or isinstance(t_tok, int)
+        usage_reported = (type(p_tok) is int and p_tok >= 0 and type(c_tok) is int and c_tok >= 0) or (type(t_tok) is int and t_tok >= 0)
         p_i = int(p_tok or 0)
         c_i = int(c_tok or 0)
         t_i = int(t_tok) if isinstance(t_tok, int) else (p_i + c_i)
@@ -2228,7 +2228,9 @@ def run_axiom_hole_arm_task(
     secrets: Sequence[str],
 ) -> Dict[str, Any]:
     is_mock = args.engine == "mock"
-    holes = get_task_holes(task)
+    paired = getattr(args, "mode", "ab") == "t06"
+    repeats = switches = 0
+    holes = [] if paired and not is_mock else get_task_holes(task)
     oracle_path = (suite_dir / task["hidden_oracle"]).resolve()
     oracle_src = oracle_path.read_text(encoding="utf-8")
 
@@ -2269,6 +2271,12 @@ def run_axiom_hole_arm_task(
             include_mul_div_floor_hint=not disable_mul_div_floor_hint
         )
         task_ax_files = sorted(tmp_root.rglob("*.ax"))
+        if paired and not is_mock:
+            # Only the extractor supplies live hole IDs. Never load split answers.
+            holes = [{"hole_id": hid} for hid in hole_task_map]
+            if not holes:
+                failure_category = "extract_holes_missing"
+                all_proved = False
 
         for hole in holes:
             hid = hole["hole_id"]
@@ -2285,7 +2293,13 @@ def run_axiom_hole_arm_task(
             last_cand: Optional[str] = None
             last_feedback: Optional[str] = None
 
+            last_site = None
+            switch_pending = False
             for step in range(1, args.max_steps + 1):
+                if paired and total_steps >= args.max_steps:
+                    failure_category = "call_budget_exhausted"
+                    budget_exhausted = True
+                    break
                 user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
                 allowed, max_completion_tokens = compute_request_budget(
                     args.max_tokens_budget, total_tokens, budget_mode, system_prompt, user_prompt
@@ -2296,15 +2310,30 @@ def run_axiom_hole_arm_task(
                     break
 
                 total_steps += 1
+                switches += int(switch_pending)
+                switch_pending = False
 
                 if is_mock:
                     t0 = time.perf_counter()
                     cand_expr = hole["reference_expr"]
+                    if paired and args.t06_replay == "repeat" and total_steps <= 2:
+                        cand_expr = "match event { EscrowEvent.Fund => 1 _ => 0 }"
+                    if paired and args.t06_replay == "wrong":
+                        cand_expr = "Err(EscrowError.InvalidTransition)"
+                    prompt_cost = estimate_tokens(system_prompt) + estimate_tokens(user_prompt)
+                    completion_cost = estimate_tokens(cand_expr)
+                    if max_completion_tokens is not None and completion_cost > max_completion_tokens:
+                        budget_exhausted = True
+                        failure_category = "token_budget_exhausted"
+                        total_tokens += prompt_cost + max_completion_tokens
+                        prompt_tokens += prompt_cost
+                        completion_tokens += max_completion_tokens
+                        break
                     call_res = {
                         "text": cand_expr,
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
+                        "prompt_tokens": prompt_cost,
+                        "completion_tokens": completion_cost,
+                        "total_tokens": prompt_cost + completion_cost,
                         "usage_reported": False,
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                     }
@@ -2324,6 +2353,7 @@ def run_axiom_hole_arm_task(
                             max_completion_tokens=max_completion_tokens,
                         )
                     except Exception as exc:
+                        usage_reported_all = False
                         failure_category = "api_error"
                         history.append({"hole_id": hid, "step": step, "error": redact_text(str(exc), secrets)})
                         break
@@ -2334,6 +2364,13 @@ def run_axiom_hole_arm_task(
                 total_latency_ms += call_res["latency_ms"]
                 if not call_res["usage_reported"]:
                     usage_reported_all = False
+                    if paired and not is_mock:
+                        failure_category = "usage_unavailable"
+                        break
+                if paired and total_tokens > args.max_tokens_budget:
+                    budget_exhausted = True
+                    failure_category = "token_budget_exhausted"
+                    break
 
                 cand_expr = extract_code_block(call_res["text"], "axiom")
                 last_cand = cand_expr
@@ -2393,6 +2430,15 @@ def run_axiom_hole_arm_task(
                 }
                 if isinstance(sub_dto, dict) and sub_dto.get("error_kind"):
                     history_entry["error_kind"] = sub_dto["error_kind"]
+                syntax = (sub_dto or {}).get("syntax") if isinstance(sub_dto, dict) else None
+                site = syntax.get("site_id") if syntax else None
+                repeated = site is not None and site == last_site
+                last_site = site
+                repeats += int(repeated)
+                if syntax:
+                    last_cand = None
+                    history_entry.update(syntax_kind=syntax["kind"], structure=syntax["structure"],
+                                         site_id=site, repeated_error=repeated)
                 if not proved:
                     history_entry["failure_kind"] = classify_axiom_step_failure(
                         history_entry, sub_dto if isinstance(sub_dto, dict) else None
@@ -2414,9 +2460,18 @@ def run_axiom_hole_arm_task(
                     last_feedback = format_axiom_submit_feedback(
                         sub_dto, include_repair_hint=not disable_repair_hint
                     )
+                    if repeated and not disable_repair_hint and not getattr(args, "disable_repeat_hints", False):
+                        example = {"match_arm": "match flag { true => 1, false => 0 }",
+                                   "record_field": "Point { x: 1, y: 2 }",
+                                   "call_argument": "combine(first, second)"}.get(syntax["structure"])
+                        if example:
+                            last_feedback += f"\nMinimal example: {example}\nKeep the contract unchanged."
+                            switch_pending = True
+                    last_feedback = redact_text(last_feedback, secrets)
                     failure_category = f"axiom_{str(sub_dto.get('status', 'rejected')).lower()}"
                 else:
-                    last_feedback = (err_sub or out_sub).strip()[:1200]
+                    last_cand = None
+                    last_feedback = "Strict submission returned no structured diagnostics. Check the expression."
                     failure_category = "axiom_parse_type_or_effect_error"
 
                 if args.max_tokens_budget is not None and total_tokens >= args.max_tokens_budget:
@@ -2425,6 +2480,8 @@ def run_axiom_hole_arm_task(
                     break
 
             if not hole_proved:
+                if paired and total_steps >= args.max_steps:
+                    budget_exhausted = True
                 all_proved = False
                 all_pass_at_1 = False
                 break
@@ -2456,17 +2513,22 @@ def run_axiom_hole_arm_task(
                     hidden_passed = bool(hid_res["passed"])
                     hidden_tests_passed = hid_res["tests_passed"]
                     hidden_tests_failed = hid_res["tests_failed"]
-                    failure_category = None if hidden_passed else "false_positive_weak_contract_or_spec_gap"
+                    failure_category = None if hidden_passed else (
+                        "false_positive_weak_contract_or_spec_gap" if hid_res["compiled"] else "rust_compile_failed"
+                    )
                 else:
-                    failure_category = f"emit_rust_failed:{err_em[:80]}"
+                    failure_category = "emit_rust_failed"
             else:
-                failure_category = f"assemble_failed:{err_asm[:80]}"
+                failure_category = "assemble_failed"
 
-    false_positive = all_proved and not hidden_passed
+    false_positive = all_proved and failure_category == "false_positive_weak_contract_or_spec_gap"
     return {
         "id": task["id"],
         "suite": task.get("suite"),
         "arm": "axiom-hole",
+        "repeated_errors": repeats,
+        "strategy_switches": switches,
+        "token_source": "estimate" if is_mock else ("provider" if usage_reported_all else "unknown"),
         "used_monolith_context": False,
         "local_pass_at_1": all_pass_at_1 and all_proved,
         "local_pass_final": all_proved,
@@ -2507,7 +2569,8 @@ def summarize_arm(
     tot_lat = sum(r["latency_ms"] for r in rows)
     avg_steps = sum(r["steps"] for r in rows) / n
     est_cost: Optional[float] = None
-    if price_in is not None and price_out is not None:
+    if (price_in is not None and price_out is not None
+            and all(row.get("usage_reported") for row in rows)):
         est_cost = round((p_tok / 1_000_000.0) * price_in + (c_tok / 1_000_000.0) * price_out, 6)
 
     failures = Counter(r["failure_category"] for r in rows if r["failure_category"])
@@ -2537,6 +2600,10 @@ def summarize_arm(
         "total_tokens": t_tok,
         "avg_tokens_per_task": round(t_tok / n, 1),
         "estimated_cost_usd": est_cost,
+        "total_calls": sum(r["steps"] for r in rows),
+        "elapsed_ms": round(sum(r.get("elapsed_ms", 0.0) for r in rows), 2),
+        "repeated_errors": sum(r.get("repeated_errors", 0) for r in rows),
+        "strategy_switches": sum(r.get("strategy_switches", 0) for r in rows),
         "avg_steps": round(avg_steps, 3),
         "avg_latency_ms": round(tot_lat / n, 2),
         "total_latency_ms": round(tot_lat, 2),
@@ -2550,7 +2617,12 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
     if not report["is_real_llm"]:
         lines.append(f"> **{DRY_RUN_BANNER}**")
         lines.append("")
-    lines.append("# Axiom v1.3.0 Fair Budget-Matched A/B Evaluation Report")
+    lines.append("# Axiom v1.3.0 Budget-Matched Evaluation Report")
+    if report.get("protocol") == "t06":
+        lines.append("One observation per arm cannot establish a stable advantage. "
+                     "Local first-pass success requires every hole on its first attempt.")
+        if not report["is_real_llm"]:
+            lines.append("Mock token counts are estimates. No provider requests were sent.")
     lines.append("")
     lines.append(f"- **Timestamp (UTC)**: `{report['timestamp_utc']}`")
     lines.append(f"- **Engine**: `{report['engine']}`")
@@ -2591,6 +2663,10 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
         )
     lines.append("")
 
+    for arm in report["arms"]:
+        summary = report["arm_summaries"][arm]
+        lines.append(f"- {arm} used {summary['total_calls']} calls, {summary['repeated_errors']} repeated errors, "
+                     f"{summary['strategy_switches']} strategy switches in {summary['elapsed_ms']} ms. Failures {summary['failure_breakdown']}.")
     lines.append("## Per-Task Breakdown")
     lines.append("")
     lines.append(
@@ -2640,7 +2716,7 @@ def run_ab_mode(
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     for arm in arms:
-        if arm not in VALID_ARMS:
+        if args.mode != "t06" and arm not in VALID_ARMS:
             print(f"ERROR: invalid arm `{arm}`. Valid arms: {', '.join(VALID_ARMS)}.", file=sys.stderr)
             return 2
 
@@ -2670,7 +2746,12 @@ def run_ab_mode(
     for arm in arms:
         print(f"\n--- Running Arm: {arm} (engine={engine}, model={args.model}, max_steps={args.max_steps}, budget={args.max_tokens_budget or 'unlimited'}) ---")
         for task in concrete_tasks:
-            if arm == "axiom-hole":
+            if arm == "t06-split":
+                split = (json.loads((suite_dir / "t06_split_reference.json").read_text(encoding="utf-8"))
+                         if is_mock else None)
+                task = dict(task, file="tasks/t06_split.ax", holes=split)
+            started = time.monotonic()
+            if arm in {"axiom-hole", "t06-single", "t06-split"}:
                 row = run_axiom_hole_arm_task(
                     task=task,
                     suite_dir=suite_dir,
@@ -2690,6 +2771,8 @@ def run_ab_mode(
                     api_key=api_key,
                     secrets=secrets,
                 )
+            row["arm"] = arm
+            row["elapsed_ms"] = round((time.monotonic() - started) * 1000, 2)
             results_by_arm[arm].append(row)
             tag = "PASS" if row["hidden_oracle_passed"] else ("FP! " if row["false_positive"] else "FAIL")
             print(
@@ -2705,6 +2788,9 @@ def run_ab_mode(
         "banner": DRY_RUN_BANNER if is_mock else None,
         "is_real_llm": not is_mock,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "schema_version": 2,
+        "protocol": args.mode,
+        "replay": args.t06_replay if is_mock and args.mode == "t06" else None,
         "suite_name": "axiom-v1.3.0-benchmark-hole-eval",
         "axiom_bin": str(axiom_bin),
         "rustc_bin": str(rustc_bin),
@@ -2720,6 +2806,7 @@ def run_ab_mode(
             "disable_mul_div_floor_hint": bool(args.disable_mul_div_floor_hint),
             "forbid_mul_div_floor": bool(args.forbid_mul_div_floor),
             "disable_repair_hint": bool(args.disable_repair_hint),
+            "disable_repeat_hints": args.disable_repeat_hints,
         },
         "timeout_secs": args.timeout_secs,
         "arms": arms,
@@ -2789,7 +2876,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["ab"],
+        choices=["ab","t06"],
         default=None,
         help="Live evaluation mode: `ab` (budget-matched Rust Monolith vs Rust Micro vs Axiom Hole).",
     )
@@ -2808,7 +2895,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key-env", default=None, help="Env var name holding provider API key.")
     parser.add_argument("--proxy", default=None, help="Optional HTTP/HTTPS proxy URL.")
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2).")
-    parser.add_argument("--max-steps", type=int, default=3, help="Max repair steps per task/hole (default: 3).")
+    parser.add_argument("--max-steps", type=int, help="Steps per hole (ab default 3), or total calls per arm in t06 (default 8).")
+    parser.add_argument("--disable-repeat-hints",action="store_true")
+    parser.add_argument("--t06-replay",choices=["reference","repeat","wrong"],default="reference",
+                        help="Offline T06 exercise using local fixtures only.")
     parser.add_argument(
         "--max-tokens-budget",
         type=int,
@@ -2851,7 +2941,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Filter to a single task ID (or `T09_small_vs_frontier_pack` to expand its member tasks).",
     )
     parser.add_argument("--out-json", default=None, help="Write structured JSON output path.")
-    parser.add_argument("--out-md", default=None, help="Write Markdown report output path (for --mode ab).")
+    parser.add_argument("--out-md", default=None, help="Write Markdown report output path for ab or t06.")
     parser.add_argument(
         "--dry-run-mock",
         action="store_true",
@@ -2883,8 +2973,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not args.validate_suite and args.mode != "ab":
-        parser.error("specify either --validate-suite or --mode ab")
+    if not args.validate_suite and not args.mode:
+        parser.error("specify --validate-suite or --mode")
+    if args.max_steps is None:
+        args.max_steps = 8 if args.mode == "t06" else 3
+    if args.t06_replay != "reference" and (args.engine != "mock" or args.mode != "t06"):
+        parser.error("fixtures require --mode t06 --engine mock --dry-run-mock")
+    if args.mode == "t06":
+        if args.budget_mode != "hard-preflight":
+            parser.error("t06 requires hard-preflight")
+        if args.max_tokens_budget is None:
+            args.max_tokens_budget = 30000
+        args.task = "t06_escrow_matrix"
+        args.arms = "t06-single,t06-split"
     if args.max_steps < 1:
         parser.error("--max-steps must be >= 1")
     if args.timeout_secs < 1:

@@ -1,0 +1,180 @@
+// Benchmark Task T06 (Suite S2: High-Dimensional Escrow Transition Matrix)
+// 5-state x 4-event escrow transition machine returning Result<Escrow, EscrowError>
+// with strict fund conservation (`total_funds`), deposit threshold guards
+// (`10.0d <= amount <= 100000000.0d`), and upper balance limit enforcement.
+
+type EscrowState =
+    | Pending
+    | Funded
+    | Disputed
+    | Released
+    | Refunded
+
+type EscrowEvent =
+    | Fund
+    | Dispute
+    | Release
+    | Refund
+
+type EscrowError =
+    | InvalidTransition
+    | AmountOutOfRange
+    | InsufficientBuyerFunds
+    | BalanceLimitExceeded
+
+type Escrow = {
+    id: Int,
+    buyer_balance: Decimal,
+    seller_balance: Decimal,
+    held: Decimal,
+    state: EscrowState,
+} invariant {
+    id > 0,
+    buyer_balance >= 0.0d,
+    seller_balance >= 0.0d,
+    held >= 0.0d,
+    buyer_balance <= 1000000000.0d,
+    seller_balance <= 1000000000.0d,
+    held <= 1000000000.0d,
+}
+
+ghost fn total_funds(e: Escrow) -> Decimal {
+    e.buyer_balance + e.seller_balance + e.held
+}
+
+fn transition_pending(e: Escrow, event: EscrowEvent, amount: Decimal) -> Result<Escrow, EscrowError>
+    requires { e.state == EscrowState.Pending }
+    ensures {
+        (result is Ok) => (match result {
+            Ok(next) => total_funds(next) == total_funds(e) && next.id == e.id,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Pending && event != EscrowEvent.Fund) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && (amount < 10.0d || amount > 100000000.0d)) => (result == Err(EscrowError.AmountOutOfRange)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount > e.buyer_balance) => (result == Err(EscrowError.InsufficientBuyerFunds)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount <= e.buyer_balance && e.held + amount > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount <= e.buyer_balance && e.held + amount <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance - amount && next.seller_balance == e.seller_balance && next.held == e.held + amount && next.state == EscrowState.Funded,
+            Err(_) => false,
+        }),
+    }
+{
+    ?t06_pending
+}
+
+fn transition_funded(e: Escrow, event: EscrowEvent, amount: Decimal) -> Result<Escrow, EscrowError>
+    requires { e.state == EscrowState.Funded }
+    ensures {
+        (result is Ok) => (match result {
+            Ok(next) => total_funds(next) == total_funds(e) && next.id == e.id,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Fund) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Dispute) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance && next.held == e.held && next.state == EscrowState.Disputed,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Release && e.seller_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Release && e.seller_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance + e.held && next.held == 0.0d && next.state == EscrowState.Released,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Refund && e.buyer_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Refund && e.buyer_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance + e.held && next.seller_balance == e.seller_balance && next.held == 0.0d && next.state == EscrowState.Refunded,
+            Err(_) => false,
+        }),
+    }
+{
+    ?t06_funded
+}
+
+fn transition_disputed(e: Escrow, event: EscrowEvent, amount: Decimal) -> Result<Escrow, EscrowError>
+    requires { e.state == EscrowState.Disputed }
+    ensures {
+        (result is Ok) => (match result {
+            Ok(next) => total_funds(next) == total_funds(e) && next.id == e.id,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Disputed && (event == EscrowEvent.Fund || event == EscrowEvent.Dispute)) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Release && e.seller_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Release && e.seller_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance + e.held && next.held == 0.0d && next.state == EscrowState.Released,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Refund && e.buyer_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Refund && e.buyer_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance + e.held && next.seller_balance == e.seller_balance && next.held == 0.0d && next.state == EscrowState.Refunded,
+            Err(_) => false,
+        }),
+    }
+{
+    ?t06_disputed
+}
+
+fn transition_terminal(e: Escrow, event: EscrowEvent, amount: Decimal) -> Result<Escrow, EscrowError>
+    requires { e.state == EscrowState.Released || e.state == EscrowState.Refunded }
+    ensures {
+        (result is Ok) => (match result {
+            Ok(next) => total_funds(next) == total_funds(e) && next.id == e.id,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Released) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Refunded) => (result == Err(EscrowError.InvalidTransition)),
+    }
+{
+    ?t06_terminal
+}
+
+fn transition_escrow(e: Escrow, event: EscrowEvent, amount: Decimal) -> Result<Escrow, EscrowError>
+    ensures {
+        (result is Ok) => (match result {
+            Ok(next) => total_funds(next) == total_funds(e) && next.id == e.id,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Pending && event != EscrowEvent.Fund) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && (amount < 10.0d || amount > 100000000.0d)) => (result == Err(EscrowError.AmountOutOfRange)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount > e.buyer_balance) => (result == Err(EscrowError.InsufficientBuyerFunds)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount <= e.buyer_balance && e.held + amount > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Pending && event == EscrowEvent.Fund && amount >= 10.0d && amount <= 100000000.0d && amount <= e.buyer_balance && e.held + amount <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance - amount && next.seller_balance == e.seller_balance && next.held == e.held + amount && next.state == EscrowState.Funded,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Fund) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Dispute) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance && next.held == e.held && next.state == EscrowState.Disputed,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Release && e.seller_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Release && e.seller_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance + e.held && next.held == 0.0d && next.state == EscrowState.Released,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Refund && e.buyer_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Funded && event == EscrowEvent.Refund && e.buyer_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance + e.held && next.seller_balance == e.seller_balance && next.held == 0.0d && next.state == EscrowState.Refunded,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Disputed && (event == EscrowEvent.Fund || event == EscrowEvent.Dispute)) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Release && e.seller_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Release && e.seller_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance && next.seller_balance == e.seller_balance + e.held && next.held == 0.0d && next.state == EscrowState.Released,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Refund && e.buyer_balance + e.held > 1000000000.0d) => (result == Err(EscrowError.BalanceLimitExceeded)),
+        (e.state == EscrowState.Disputed && event == EscrowEvent.Refund && e.buyer_balance + e.held <= 1000000000.0d) => (result is Ok && match result {
+            Ok(next) => next.id == e.id && next.buyer_balance == e.buyer_balance + e.held && next.seller_balance == e.seller_balance && next.held == 0.0d && next.state == EscrowState.Refunded,
+            Err(_) => false,
+        }),
+        (e.state == EscrowState.Released) => (result == Err(EscrowError.InvalidTransition)),
+        (e.state == EscrowState.Refunded) => (result == Err(EscrowError.InvalidTransition)),
+    }
+{
+    match e.state {
+        EscrowState.Pending => transition_pending(e, event, amount),
+        EscrowState.Funded => transition_funded(e, event, amount),
+        EscrowState.Disputed => transition_disputed(e, event, amount),
+        EscrowState.Released => transition_terminal(e, event, amount),
+        EscrowState.Refunded => transition_terminal(e, event, amount),
+    }
+}

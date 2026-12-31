@@ -33,7 +33,7 @@ use axiom_ffi_gen::{
 use axiom_hole_extractor::{extract_holes, extract_holes_with_sources, HoleTask};
 use axiom_parser::{load_module_with_imports, parse_module, LoadError, ParseError};
 use axiom_smt::{find_z3_executable, generate_smtlib2_with_module, resolve_solver_identity};
-use axiom_transpiler::{transpile_to_rust, TranspileError};
+use axiom_transpiler::{transpile_typed, TranspileError};
 use axiom_vfs::{export_database_module, export_module_to_source, format_source, VfsError};
 use axiom_wit::{generate_wit, generate_wit_guest_rust_glue, WitError};
 use bridge::generate_unity_bridge;
@@ -395,6 +395,9 @@ pub enum PoolAction {
         /// Maximum self-healing iterations.
         #[arg(long, default_value_t = 3)]
         max_steps: usize,
+        /// Keep the regular diagnostic even after a repeated syntax failure.
+        #[arg(long)]
+        no_repeat_hints: bool,
 
         /// Optional path to shared AST database file.
         #[arg(long)]
@@ -1997,6 +2000,14 @@ fn enforce_code_emission_gate(
     module: &axiom_ast::Module,
     unsafe_unverified: bool,
 ) -> Result<bool, CliError> {
+    enforce_typed_gate(&axiom_ast::TypedModule::resolve(module), unsafe_unverified)
+}
+
+fn enforce_typed_gate(
+    typed: &axiom_ast::TypedModule,
+    unsafe_unverified: bool,
+) -> Result<bool, CliError> {
+    let module = typed.module();
     // Always enforce effect isolation and static type soundness (including duplicate
     // declarations and ghost-call restrictions), even for uncontracted functions.
     if let Err(err) = check_module_effects(module) {
@@ -2005,7 +2016,7 @@ fn enforce_code_emission_gate(
 
     let holes = extract_holes(module);
     if holes.is_empty() {
-        if let Err(err) = axiom_diagnostics::typecheck::check_module_types(module) {
+        if let Err(err) = axiom_diagnostics::typecheck::check_typed_module(typed) {
             return Err(CliError::TypeError(format!(
                 "in `{}`: {}",
                 err.function_name, err.message
@@ -2033,7 +2044,13 @@ fn enforce_code_emission_gate(
         .any(|f| module.has_effective_contracts(f));
 
     if !axiom_diagnostics::evaluate_emit_gate(unsafe_unverified, has_contracted, false) {
-        let smt_results = axiom_smt::verify_module(module);
+        let functions: Vec<_> = module.functions.iter().collect();
+        let smt_results: std::collections::HashMap<_, _> =
+            axiom_smt::obligations::VerificationBatch::prepare()
+                .verify_typed(typed, &functions, false, 0)
+                .into_iter()
+                .map(|(name, result, _, _)| (name, result))
+                .collect();
         for f in &module.functions {
             let f_has_contracts = module.has_effective_contracts(f);
             let smt_result = smt_results.get(&f.name);
@@ -2077,9 +2094,10 @@ fn verify_and_transpile_module(
     module: &axiom_ast::Module,
     unsafe_unverified: bool,
 ) -> Result<String, CliError> {
-    let has_contracted = enforce_code_emission_gate(module, unsafe_unverified)?;
+    let typed = axiom_ast::TypedModule::resolve(module);
+    let has_contracted = enforce_typed_gate(&typed, unsafe_unverified)?;
 
-    let mut rust = transpile_to_rust(module).map_err(|source| CliError::Transpile {
+    let mut rust = transpile_typed(&typed).map_err(|source| CliError::Transpile {
         path: file.to_owned(),
         source,
     })?;
@@ -2305,15 +2323,12 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             json,
         } => {
             let solution_expr = if Path::new(&expr).exists() {
-                fs::read_to_string(&expr)
-                    .map_err(|source| CliError::ReadSource {
-                        path: PathBuf::from(&expr),
-                        source,
-                    })?
-                    .trim()
-                    .to_string()
+                fs::read_to_string(&expr).map_err(|source| CliError::ReadSource {
+                    path: PathBuf::from(&expr),
+                    source,
+                })?
             } else {
-                expr.trim().to_string()
+                expr
             };
             let policy = if strict {
                 PoolVerificationPolicy::StrictProved
@@ -2331,26 +2346,25 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 match pool.submit_solution_with_outcome(&hole, &solution_expr, "axiom-worker") {
                     Ok(outcome) => outcome,
                     Err(pool_err) => {
-                        if json {
-                            if let Some(dto) = axiom_agent_pool::SubmitOutcomeDto::from_pool_error(
-                                &hole,
-                                &pool_err,
-                                &solution_expr,
-                            ) {
-                                let json_str = serde_json::to_string_pretty(&dto)
-                                    .map_err(CliError::Serialize)?;
-                                println!("{json_str}");
-                                return Err(CliError::HoleVerificationRejected(
-                                    dto.reason.unwrap_or_else(|| pool_err.to_string()),
-                                ));
+                        if let Some(dto) = axiom_agent_pool::SubmitOutcomeDto::from_pool_error(
+                            &hole,
+                            &pool_err,
+                            &solution_expr,
+                        ) {
+                            if json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&dto)
+                                        .map_err(CliError::Serialize)?
+                                );
                             }
-                        } else if let Some(hint) =
-                            axiom_agent_pool::diagnose_pool_error_hint(&pool_err, &solution_expr)
-                        {
-                            eprintln!("Repair hint: {hint}");
-                            return Err(CliError::HoleVerificationRejected(format!(
-                                "{pool_err}\nRepair hint: {hint}"
-                            )));
+                            let mut message = dto.reason.unwrap_or_else(|| pool_err.to_string());
+                            if !json {
+                                if let Some(hint) = dto.repair_hint {
+                                    message.push_str(&format!("\nRepair hint: {hint}"));
+                                }
+                            }
+                            return Err(CliError::HoleVerificationRejected(message));
                         }
                         return Err(CliError::Pool(pool_err));
                     }
@@ -2447,6 +2461,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
             temperature,
             timeout_secs,
             max_steps,
+            no_repeat_hints,
             db,
             strict,
             apply,
@@ -2474,8 +2489,13 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 timeout_secs,
                 max_steps,
             };
-            let outcome = axiom_agent_pool::solve_and_heal_with_config(&mut pool, &hole, &config)
-                .map_err(CliError::Pool)?;
+            let outcome = axiom_agent_pool::llm::solve_and_heal_with_options(
+                &mut pool,
+                &hole,
+                &config,
+                !no_repeat_hints,
+            )
+            .map_err(CliError::Pool)?;
 
             if outcome.success && apply {
                 let sol = outcome.final_solution.as_deref().ok_or_else(|| {

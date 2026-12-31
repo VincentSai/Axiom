@@ -159,6 +159,7 @@ pub(crate) fn check_contract_strength_impl(
                     worker,
                     &axiom_ast::capability::ModuleCapabilityMap::from_module(&mutated_module),
                     false,
+                    None,
                 )
                 .0
             }

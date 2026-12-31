@@ -9,13 +9,13 @@ use axiom_ast::{BinaryOperator, Expr, Literal, Module, UnaryOperator};
 use axiom_effects::{check_module_effects, EffectError};
 use axiom_hole_extractor::extract_holes;
 use axiom_parser::parse_module;
-use axiom_smt::{verify_module_with_obligations, SmtResult, DEFAULT_MAX_MUTANTS};
+use axiom_smt::{obligations::VerificationBatch, SmtResult, DEFAULT_MAX_MUTANTS};
 pub use axiom_smt::{
     FalsificationReport, FalsificationStatus, ObligationKind, ObligationOutcome, ObligationReport,
     SurvivingMutant,
 };
 use serde::{Deserialize, Serialize};
-use typecheck::{check_function_types_with_ctx, validate_module_declarations_and_invariants};
+use typecheck::{check_typed_function, validate_module_declarations_and_invariants};
 
 /// Stable machine-readable outcomes produced by the diagnostics pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +252,7 @@ fn diagnose_module_impl(
         }
     };
 
+    let typed = axiom_ast::TypedModule::resolve(module);
     let mut holes_by_fn: HashMap<String, Vec<_>> = HashMap::new();
     for hole in extract_holes(module) {
         holes_by_fn
@@ -293,7 +294,7 @@ fn diagnose_module_impl(
             continue;
         }
 
-        if let Err(type_err) = check_function_types_with_ctx(function, &ctx) {
+        if let Err(type_err) = check_typed_function(function, &ctx, Some(&typed)) {
             slots.push(ReportSlot::Ready(Box::new(DiagnosticReport {
                 status: DiagnosticStatus::TypeError,
                 function_name: Some(type_err.function_name),
@@ -329,12 +330,12 @@ fn diagnose_module_impl(
 
     *verified = funcs_to_verify.len();
     let mut batch_results = if let Some((batch, _)) = editor {
-        batch.verify(module, &funcs_to_verify, false, 0)
+        batch.verify_typed(&typed, &funcs_to_verify, false, 0)
     } else if funcs_to_verify.is_empty() {
         Vec::new()
     } else {
-        verify_module_with_obligations(
-            module,
+        VerificationBatch::prepare().verify_typed(
+            &typed,
             &funcs_to_verify,
             check_contract_strength_flag,
             max_mutants.unwrap_or(DEFAULT_MAX_MUTANTS),
