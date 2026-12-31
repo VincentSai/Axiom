@@ -20,6 +20,40 @@ fn axiom_bin() -> PathBuf {
 }
 
 #[test]
+fn assembled_source_preserves_the_verified_candidate_in_a_larger_expression() {
+    let dir = temp_dir("nested-expression");
+    fs::write(
+        dir.join("task.ax"),
+        "// preserve this comment\nfn double_next(x: Int) -> Int\n\
+         requires { x >= 0, x <= 10 } ensures { result == 2 * (x + 1) } { 2 * ?term }",
+    )
+    .unwrap();
+    fs::write(dir.join("answers.json"), r#"{"term":"x + 1"}"#).unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(axiom_bin())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    run(&[
+        "pool",
+        "assemble",
+        "task.ax",
+        "--strict",
+        "--solutions",
+        "answers.json",
+        "-o",
+        "assembled.ax",
+    ]);
+    let assembled = fs::read_to_string(dir.join("assembled.ax")).unwrap();
+    assert!(assembled.contains("// preserve this comment"));
+    run(&["verify", "assembled.ax", "--strict"]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn inspect_candidate_identifies_syntax_trees_and_invalidates_changed_context() {
     let dir = temp_dir("inspect");
     let src = dir.join("task.ax");

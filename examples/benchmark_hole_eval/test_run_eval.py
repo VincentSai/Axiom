@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -22,6 +23,33 @@ import run_eval  # noqa: E402
 
 
 class TestRunEvalBudgetAndAblation(unittest.TestCase):
+    def test_host_success_requires_a_complete_nonempty_rust_test_run(self):
+        for report in ("", "running 1 test", "test result: ok. 1 passed; 0 failed;",
+                       "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;",
+                       "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out;"):
+            with self.subTest(report=report), mock.patch.object(
+                    run_eval, "run_cmd", return_value=(0, report, "", 1)):
+                result = run_eval.compile_and_run_rust_tests(Path("rustc"), "", "")
+                self.assertFalse(result["passed"])
+
+    def test_incomplete_responses_never_supply_candidates_even_with_parseable_text(self):
+        choice = {"message": {"content": "1"}}
+        for engine, reply in [
+            ("openai", {"choices": [dict(choice, finish_reason="tool_calls")]}),
+            ("openai-compat", {"choices": [dict(choice, finish_reason=None)]}),
+            ("ollama", {"choices": [choice], "error": {"message": "incomplete"}}),
+            ("ollama", {"choices": [{"message": {"content": 1}}]}),
+            ("anthropic", {"content": [{"type": "text", "text": "1"}], "stop_reason": "tool_use"}),
+            ("gemini", {"candidates": [{"content": {"parts": [{"text": "1"}]}, "finishReason": "OTHER"}]}),
+        ]:
+            with self.subTest(engine=engine, reply=reply), mock.patch.object(
+                    run_eval, "http_post_json", return_value=reply):
+                response = run_eval.call_llm_api(engine=engine, model="m", base_url="https://example.invalid",
+                    api_key=None, proxy=None, temperature=0, timeout_secs=10, system_prompt="s",
+                    user_prompt="u", secrets=[])
+                self.assertTrue(response["incomplete_response"])
+                self.assertEqual(response["text"], "")
+
     def test_hard_preflight_blocks_overshoot_and_clamps_completion_tokens(self) -> None:
         sys_p = "x" * 400  # 100 est tokens
         usr_p = "y" * 800  # 200 est tokens
@@ -303,7 +331,8 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
                                    proved=status == "ACCEPTED", **fields))
 
         def accepted(**changes):
-            fields = dict(solver="Z3", solver_version="5.5.0", obligations_checked=1)
+            fields = dict(solver="Z3", solver_version="5.5.0", obligations_checked=1, cas_events=[],
+                          upgraded_to_verified=False, counter_example=None, reason=None, conflict_report=None)
             return dto("ACCEPTED", **{**fields, **changes})
 
         for rc, output, category in [(-1, "", "cli_timeout"), (1, "", "cli_error"),
@@ -312,6 +341,12 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
                                      (0, accepted(counter_example="deposit = 1 (Int)"), "cli_error"),
                                      (0, accepted(error_kind="type_error"), "cli_error"),
                                      (0, accepted(obligations_checked=0), "cli_error"),
+                                     (0, accepted(cas_events=[{"CascadeVerificationFailed": {}}]), "cli_error"),
+                                     (0, accepted().replace('"proved": true', '"proved": false, "proved": true'), "cli_error"),
+                                     (1, dto("REJECTED", reason="SMT counterexample found violating contract",
+                                             counter_example="balance = 0 (Int)", cas_events=[], solver=None,
+                                             solver_version=None, obligations_checked=None, conflict_report=None,
+                                             upgraded_to_verified=False), "cli_error"),
                                      (1, dto("REJECTED", error_kind="cli_error", reason="tool error"), "cli_error"),
                                      (1, dto("REJECTED", error_kind="future", reason="unknown"), "cli_error"),
                                      (1, dto("REJECTED", error_kind="type_error", solver="Z3", reason="type"), "cli_error"),
@@ -348,6 +383,34 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
                 self.assertEqual(row["history"][0]["failure_kind"], category)
                 self.assertEqual(row["total_tokens"], 30)
                 self.assertIsNone(doc["arm_summaries"]["axiom-hole"]["estimated_cost_usd"])
+
+    def test_http_error_preserves_measured_usage_without_submitting_or_scoring_text(self):
+        task = next(t for t in run_eval.load_manifest(EVAL_DIR / "tasks.json")[1]
+                    if t["id"].startswith("t03_"))
+        binary = run_eval.find_axiom_bin(os.getenv("AXIOM_BIN"))
+        body = {"usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13},
+                "choices": [{"message": {"content": "balance"}}], "private": "do-not-log"}
+        opener = mock.Mock()
+        opener.open.side_effect = run_eval.urllib.error.HTTPError(
+            "https://example.invalid", 503, "do-not-log", {}, io.BytesIO(json.dumps(body).encode()))
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "run.json"
+            args = run_eval.build_parser().parse_args([
+                "--mode", "ab", "--engine", "ollama", "--max-steps", "2",
+                "--arms", "axiom-hole", "--out-json", str(out), "--out-md", str(out.with_suffix(".md"))])
+            with mock.patch.object(run_eval, "build_http_opener", return_value=opener), mock.patch("builtins.print"):
+                run_eval.run_ab_mode(binary, Path("unused"), EVAL_DIR / "tasks.json", [task], args)
+            doc = json.loads(out.read_text("utf8"))
+            row, = doc["results_by_arm"]["axiom-hole"]
+            self.assertEqual((opener.open.call_count, row["strict_submissions"]), (1, 0))
+            self.assertEqual((row["failure_category"], row["token_source"], row["total_tokens"]),
+                             ("api_error", "provider", 13))
+            summary = doc["arm_summaries"]["axiom-hole"]
+            self.assertEqual((summary["interrupted_tasks"], summary["total_tokens"]), (1, 13))
+            self.assertIsNone(summary["hidden_oracle_pass_rate"])
+            markdown = out.with_suffix(".md").read_text("utf8")
+            self.assertIn("unknown", markdown)
+            self.assertNotIn("do-not-log", json.dumps(doc) + markdown)
 
     def test_lost_provider_response_is_not_retried_outside_call_budget(self):
         opener = mock.Mock()

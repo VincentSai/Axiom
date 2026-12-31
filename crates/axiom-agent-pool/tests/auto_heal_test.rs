@@ -13,6 +13,19 @@ const ABS_HOLE_SKELETON: &str = r#"
 "#;
 
 #[test]
+fn legacy_success_reports_restore_the_stop_reason_and_call_count() {
+    use axiom_agent_pool::auto_heal::StopReason;
+    let outcome: AutoHealOutcome = serde_json::from_value(serde_json::json!({
+        "hole_id": "h", "success": true, "final_solution": "x", "total_steps": 1,
+        "history": [{"step": 0, "candidate_solution": "x", "status": "ACCEPTED", "proved": true}]
+    }))
+    .unwrap();
+    assert_eq!(outcome.stop_reason, StopReason::Success);
+    assert_eq!(outcome.model_calls, 1);
+    assert_eq!(outcome.usage.total_tokens, None);
+}
+
+#[test]
 fn test_auto_heal_recovers_from_counterexample_in_single_step() {
     let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).expect("skeleton should parse");
 

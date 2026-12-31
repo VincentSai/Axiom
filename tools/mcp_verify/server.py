@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 import anyio
@@ -14,6 +15,14 @@ from jsonschema import Draft202012Validator
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+
+# The host starts this server with python -I. Import only from the operator's
+# tools directory, never the client workspace or the process working directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from pool_evidence import complete_counterexample, strict_acceptance, unique_object
+finally:
+    sys.path.pop(0)
 
 
 def parse_pin(text):
@@ -84,13 +93,6 @@ def entry(root, name):
     except (ValueError, OSError, RuntimeError):
         pass
     return None
-
-
-def unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ToolError("incomplete")
-    return obj
 
 
 async def command(cli, env, *args):
@@ -231,11 +233,8 @@ def candidate_decision(code, row, hole, solver):
     if len({item["id"] for item in failed}) != len(failed):
         return failure("incomplete")
     if status == "ACCEPTED":
-        if (code or not row["proved"] or failed or type(checked) is not int or checked <= 0
-                or row["solver_version"] != solver["version"] or not row["solver"]
-                or row["solver"] != solver.get("backend") or row["cas_events"]
-                or row["reason"] is not None or row["counter_example"] is not None
-                or {"counter_example_exact", "error_kind", "syntax", "repair_hint"} & row.keys()):
+        if (not strict_acceptance(code, row) or row["solver_version"] != solver["version"]
+                or row["solver"] != solver.get("backend")):
             return failure("incomplete")
         category, status = "success", "proved"
     elif (code == 1 and not row["proved"] and row["reason"]
@@ -251,8 +250,7 @@ def candidate_decision(code, row, hole, solver):
                 and row["counter_example"] is None and "counter_example_exact" not in row
                 and (row["error_kind"] == "parse_error") == ("syntax" in row)):
             category, status = "candidate", ERROR_STATUS[row["error_kind"]]
-        elif (status == "REJECTED" and "error_kind" not in row and "counter_example_exact" in row
-              and row["counter_example"] is not None and failed and not unknown):
+        elif status == "REJECTED" and "error_kind" not in row and complete_counterexample(row):
             category, status = "candidate", "ContractViolation"
         elif status in ("PROVISIONAL", "UNKNOWN", "SKIPPED"):
             category = "unproved"

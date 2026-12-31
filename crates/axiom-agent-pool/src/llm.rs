@@ -739,6 +739,12 @@ fn call_llm_provider(
         )?
     };
 
+    // Even interrupted requests can carry billable usage. Never extract an
+    // expression until both HTTP status and completion markers are checked.
+    let response = serde_json::from_slice::<Value>(&body);
+    if let Ok(json) = &response {
+        *usage = response_usage(config.provider, json);
+    }
     if !(200..300).contains(&status) {
         let raw_text = String::from_utf8_lossy(&body);
         let sanitized = sanitize_error_text(&raw_text, config.api_key.as_deref());
@@ -748,39 +754,13 @@ fn call_llm_provider(
         )));
     }
 
-    let response_json: Value = serde_json::from_slice(&body).map_err(|err| {
+    let response_json = response.map_err(|err| {
         let sanitized = sanitize_error_text(&err.to_string(), config.api_key.as_deref());
         PoolError::CasFailure(format!(
             "LLM provider `{}` returned malformed JSON: {sanitized}",
             config.provider.canonical_name()
         ))
     })?;
-
-    let (data, input, output, total) = match config.provider {
-        LlmProvider::Gemini => (
-            &response_json["usageMetadata"],
-            "promptTokenCount",
-            "candidatesTokenCount",
-            "totalTokenCount",
-        ),
-        LlmProvider::Anthropic => (
-            &response_json["usage"],
-            "input_tokens",
-            "output_tokens",
-            "total_tokens",
-        ),
-        _ => (
-            &response_json["usage"],
-            "prompt_tokens",
-            "completion_tokens",
-            "total_tokens",
-        ),
-    };
-    usage.prompt_tokens = data[input].as_u64();
-    usage.completion_tokens = data[output].as_u64();
-    usage.total_tokens = data[total]
-        .as_u64()
-        .or_else(|| usage.prompt_tokens?.checked_add(usage.completion_tokens?));
 
     // Some compatible endpoints omit the finish marker. An explicit marker
     // must indicate a complete response even when the text happens to parse.
@@ -816,6 +796,63 @@ fn call_llm_provider(
             config.provider.canonical_name()
         ))
     })
+}
+
+fn response_usage(provider: LlmProvider, response: &Value) -> TokenUsage {
+    let (data, input, output, total) = match provider {
+        LlmProvider::Gemini => (
+            &response["usageMetadata"],
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "totalTokenCount",
+        ),
+        LlmProvider::Anthropic => (
+            &response["usage"],
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+        ),
+        _ => (
+            &response["usage"],
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        ),
+    };
+    if [input, output, total]
+        .iter()
+        .any(|&key| !data[key].is_null() && !data[key].is_u64())
+    {
+        return TokenUsage::default();
+    }
+    let prompt_tokens = data[input].as_u64();
+    let completion_tokens = data[output].as_u64();
+    let Some(sum) = prompt_tokens
+        .unwrap_or(0)
+        .checked_add(completion_tokens.unwrap_or(0))
+    else {
+        return TokenUsage::default();
+    };
+    let total_tokens = data[total].as_u64();
+    if total_tokens.is_some_and(|n| n < sum) {
+        return TokenUsage::default();
+    }
+    // Some providers include additional tokens in the total. In that case
+    // the breakdown is incomplete, and only the reported total is reliable.
+    if prompt_tokens.is_none()
+        || completion_tokens.is_none()
+        || total_tokens.is_some_and(|n| n > sum)
+    {
+        return TokenUsage {
+            total_tokens,
+            ..Default::default()
+        };
+    }
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: Some(sum),
+    }
 }
 
 fn extract_response_text(provider: LlmProvider, value: &Value) -> Option<String> {

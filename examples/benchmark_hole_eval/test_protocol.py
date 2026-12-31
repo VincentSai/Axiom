@@ -87,6 +87,12 @@ class Protocol(unittest.TestCase):
         report, _ = self.invoke("summarize_runs.py", *paths)
         self.assertEqual(report["feedback"]["paired"], 0)
         self.assertEqual(report["feedback"]["unpaired"]["incomplete"], 5)
+        # Ordinary summaries and ablation contrasts must not revive a claim
+        # which contradicts the per-hole history in the same input file.
+        full, = [g for g in report["groups"] if g["feedback_mode"] == "full"]
+        self.assertEqual((full["final"], full["hidden"], full["interrupted"]), ([0, 0], [0, 0], 5))
+        self.assertEqual(full["calls"], 10)
+        self.assertEqual(report["ablation"]["excluded"]["incomplete_evidence"], 5)
 
     def test_feedback_pairs_reject_mismatches_and_show_unpaired_observations(self):
         paths = [self.feedback_report("full", "solo")]

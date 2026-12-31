@@ -360,9 +360,15 @@ A repeated rejected AST costs a call and tokens but skips submission and
 stops the repair. Each syntax site gets at most one change of strategy on
 the next actual request. A third occurrence stops repair, or a second if
 enhanced feedback is disabled. A spent call or token budget takes priority.
-Tool failures and incomplete responses
-stop without caching a rejection. Check `stop_reason`, `duplicate_candidates`,
+Contradictory preconditions stop the run with `vacuous_contract`. Tool failures
+and incomplete responses stop without caching a rejection. Check `stop_reason`, `duplicate_candidates`,
 `strict_submissions`, `strategy_switches`, `model_calls` and `token_source`.
+
+The arm summary separates `completed_tasks` from `interrupted_tasks`. Rates use
+the completed count and remain unknown when that count is zero. Calls and
+reported usage include interrupted attempts, even when an HTTP error carries
+the provider's token counts. An empty, truncated or skipped Rust test run
+cannot establish host acceptance. Both T06 variants require all 22 cases.
 
 T03 feedback retains up to four exact assignments keyed by function,
 obligation, kind and typed values. Earlier omissions are counted. T07 uses

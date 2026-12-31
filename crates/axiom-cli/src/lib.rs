@@ -2701,8 +2701,8 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     .total_tokens
                     .map_or_else(|| "unknown".into(), |n| n.to_string());
                 println!("  Total tokens: {tokens}");
-                if let Some(sol) = &outcome.final_solution {
-                    println!("  Solution:    {}", sol);
+                if let Some(step) = outcome.history.last().filter(|step| step.proved) {
+                    println!("  Solution:    {}", step.candidate_solution);
                 }
                 println!("  Healing Trajectory:");
                 for step in &outcome.history {

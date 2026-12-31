@@ -61,6 +61,10 @@ example. `--max-rounds` limits proposals per task (1–16, default 4).
 The command returns success only when every selected case passes its
 independent host check. A rejected proposal can be repaired until the limit.
 A missing proof, invalid reply or changed toolchain cannot authorize export.
+If a check times out or its reply fails validation, the private trace keeps
+the submitted expression and source digest in `pending_candidate`. The summary
+counts the call. Only validated replies enter `rounds` and supply verdicts
+and failed obligations.
 If startup fails, each selected case records an infrastructure error with
 zero calls and no verified pins. The summary excludes these cases from
 success-rate denominators.

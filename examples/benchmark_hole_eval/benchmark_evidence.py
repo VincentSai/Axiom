@@ -35,6 +35,15 @@ def budget_method(mode, maximum):
             "soft-between-steps": "between_steps"}.get(mode, "unknown")
 
 
+def interrupted(row, result=None):
+    """Preserve the failure class and billed usage when no verdict was available."""
+    return (bool(row.get("interrupted")) or row.get("completed") is False
+            or row.get("stop_reason") == "infrastructure_error"
+            or (result or row.get("failure_category")) in (
+                "interrupted", "cancelled", "infrastructure_error", "cli_timeout",
+                "cli_error", "toolchain_drift", "context_changed"))
+
+
 def token_source(row, mock):
     history = row.get("history")
     total = row.get("total_tokens")
@@ -42,7 +51,11 @@ def token_source(row, mock):
     if (type(total) is not int or total < 0 or any(type(n) is not int or n < 0 for n in parts)
             or sum(parts) > total):
         return "unknown"
-    if row.get("failure_category") in ("api_error", "usage_unavailable"):
+    if row.get("failure_category") == "usage_unavailable":
+        return "unknown"
+    if row.get("failure_category") == "api_error" and (
+            not isinstance(history, list) or not history or not isinstance(history[-1], dict)
+            or history[-1].get("usage_reported") is not True or history[-1].get("failure_kind") != "api_error"):
         return "unknown"
     if type(row.get("steps")) is int and row["steps"] == 0:
         return "no_request" if total == 0 and not history else "unknown"
@@ -86,7 +99,7 @@ FAILURES = {
     "axiom_rejected", "axiom_unknown", "axiom_skipped", "axiom_parse_type_or_effect_error",
     "candidate_contains_hole", "unresolved_hole", "insufficient_evidence", "other",
     "cli_timeout", "cli_error", "stalled", "infrastructure_error", "toolchain_drift", "cancelled",
-    "replay_exhausted", "incomplete_response", "context_changed",
+    "replay_exhausted", "incomplete_response", "context_changed", "host_check_incomplete",
 }
 
 

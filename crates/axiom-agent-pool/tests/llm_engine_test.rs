@@ -246,6 +246,49 @@ fn type_repair_keeps_prior_models_distinct_from_the_current_diagnostic() {
 }
 
 #[test]
+fn http_failures_preserve_known_usage_and_redact_the_error_report() {
+    let reply = json!({
+        "error": "failed while processing sk-private-credential-1234567890",
+        "usage": {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
+    });
+    let (url, requests) = spawn_mock_server(vec![MockResponse::json(500, "Error", &reply)]);
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        ..Default::default()
+    };
+    let out =
+        axiom_agent_pool::llm::solve_and_heal_report(&mut pool, "abs_impl", &config, true).unwrap();
+    assert_eq!(requests.join().unwrap().len(), 1);
+    assert_eq!((out.model_calls, out.strict_submissions), (1, 0));
+    assert!(out.history.is_empty() && pool.commits().is_empty());
+    assert_eq!(out.usage.total_tokens, Some(9));
+    assert_eq!(out.usage.prompt_tokens, Some(7));
+    assert_eq!(out.usage.completion_tokens, Some(2));
+    let error = out.infrastructure_error.unwrap();
+    assert!(error.contains("HTTP 500") && !error.contains("sk-private-credential"));
+}
+
+#[test]
+fn contradictory_usage_does_not_report_an_understated_total() {
+    let mut reply = openai_chat_reply("true");
+    reply["usage"] = json!({"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 3});
+    let (url, requests) = spawn_mock_server(vec![MockResponse::json(200, "OK", &reply)]);
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 1,
+        ..Default::default()
+    };
+    let out =
+        axiom_agent_pool::llm::solve_and_heal_report(&mut pool, "abs_impl", &config, true).unwrap();
+    assert_eq!(requests.join().unwrap().len(), 1);
+    assert_eq!(out.usage, Default::default());
+}
+
+#[test]
 fn provider_interruptions_preserve_the_bill_without_submitting_a_partial_answer() {
     for reason in ["length", "cancelled", "content_filter"] {
         let mut reply = openai_chat_reply("0");
@@ -945,9 +988,12 @@ fn both_prompt_modes_redact_credentials_before_measuring_or_sending() {
     let _guard = EnvVarGuard::set(key, "local-private-value");
     for mode in [FeedbackMode::Full, FeedbackMode::Compact] {
         let (url, requests) = spawn_mock_server(
-            ["1 /* sk-private-credential-1234567890 */", "0"]
-                .map(|s| MockResponse::json(200, "OK", &openai_chat_reply(s)))
-                .into(),
+            [
+                "1 /* sk-private-credential-1234567890 */",
+                "0 /* sk-private-credential-0987654321 */",
+            ]
+            .map(|s| MockResponse::json(200, "OK", &openai_chat_reply(s)))
+            .into(),
         );
         let mut pool = AgentTaskPool::from_source(
             "/// local-private-value must not be sent to the worker.
@@ -964,6 +1010,10 @@ fn both_prompt_modes_redact_credentials_before_measuring_or_sending() {
         let outcome =
             solve_and_heal_report_with_feedback(&mut pool, "body", &config, true, mode).unwrap();
         assert!(outcome.success);
+        assert_eq!(
+            outcome.final_solution.as_deref(),
+            Some("0 /* sk-private-credential-0987654321 */")
+        );
         let calls = requests.join().unwrap();
         for (step, call) in calls.iter().enumerate() {
             assert!(!call.body.contains("local-private-value"));

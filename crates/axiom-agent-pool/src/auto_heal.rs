@@ -110,36 +110,97 @@ impl TokenUsage {
 
 /// Aggregated outcome of an auto-heal workflow execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredOutcome")]
 pub struct AutoHealOutcome {
-    #[serde(default)]
     pub feedback_mode: FeedbackMode,
     /// UTF-8 bytes of the system and user text for each attempted prompt.
     /// Custom strategies that receive only a diagnostic do not send prompts.
-    #[serde(default)]
     pub prompt_bytes: Vec<usize>,
     pub hole_id: String,
     pub success: bool,
+    /// The exact verified source for application. Only report output is redacted.
+    #[serde(serialize_with = "serialize_solution")]
     pub final_solution: Option<String>,
     pub total_steps: usize,
-    #[serde(default)]
     pub stop_reason: StopReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infrastructure_error: Option<String>,
     #[serde(flatten)]
     pub usage: TokenUsage,
-    #[serde(default)]
     pub model_calls: usize,
-    #[serde(default)]
     pub strict_submissions: usize,
-    #[serde(default)]
     pub duplicate_candidates: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healing_kind: Option<HealingKind>,
     pub history: Vec<HealStepRecord>,
-    #[serde(default)]
     pub repeated_errors: usize,
-    #[serde(default)]
     pub strategy_switches: usize,
+}
+
+// Legacy reports recorded success and total_steps before stop reasons and
+// model call counts existed. Derive only absent fields from that evidence.
+#[derive(Deserialize)]
+struct StoredOutcome {
+    #[serde(default)]
+    feedback_mode: FeedbackMode,
+    #[serde(default)]
+    prompt_bytes: Vec<usize>,
+    hole_id: String,
+    success: bool,
+    final_solution: Option<String>,
+    total_steps: usize,
+    stop_reason: Option<StopReason>,
+    infrastructure_error: Option<String>,
+    #[serde(flatten)]
+    usage: TokenUsage,
+    model_calls: Option<usize>,
+    #[serde(default)]
+    strict_submissions: usize,
+    #[serde(default)]
+    duplicate_candidates: usize,
+    healing_kind: Option<HealingKind>,
+    history: Vec<HealStepRecord>,
+    #[serde(default)]
+    repeated_errors: usize,
+    #[serde(default)]
+    strategy_switches: usize,
+}
+
+impl From<StoredOutcome> for AutoHealOutcome {
+    fn from(report: StoredOutcome) -> Self {
+        Self {
+            feedback_mode: report.feedback_mode,
+            prompt_bytes: report.prompt_bytes,
+            hole_id: report.hole_id,
+            success: report.success,
+            final_solution: report.final_solution,
+            total_steps: report.total_steps,
+            stop_reason: report.stop_reason.unwrap_or(if report.success {
+                StopReason::Success
+            } else {
+                StopReason::CallBudgetExhausted
+            }),
+            infrastructure_error: report.infrastructure_error,
+            usage: report.usage,
+            model_calls: report.model_calls.unwrap_or(report.total_steps),
+            strict_submissions: report.strict_submissions,
+            duplicate_candidates: report.duplicate_candidates,
+            healing_kind: report.healing_kind,
+            history: report.history,
+            repeated_errors: report.repeated_errors,
+            strategy_switches: report.strategy_switches,
+        }
+    }
+}
+
+fn serialize_solution<S: serde::Serializer>(
+    solution: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    solution
+        .as_deref()
+        .map(RepairOptions::redact_tokens)
+        .serialize(serializer)
 }
 
 pub(crate) fn classify_pool_error_kind(err: &PoolError) -> HealFailureKind {
@@ -429,6 +490,10 @@ impl RepairOptions {
         for secret in &self.secrets {
             text = text.replace(secret, "[REDACTED]");
         }
+        Self::redact_tokens(&text)
+    }
+
+    fn redact_tokens(text: &str) -> String {
         let delimiter = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.');
         let mut result = String::with_capacity(text.len());
         let mut credential_follows = false;
@@ -473,13 +538,24 @@ pub(crate) fn run_prompt_repair(
         |_, feedback, usage| {
             let prompt = options.redact(feedback.prompt(options.mode));
             sizes.push(system.len() + prompt.len());
-            generate(feedback.message.is_some(), &prompt, usage)
+            let candidate = generate(feedback.message.is_some(), &prompt, usage)?;
+            if options
+                .secrets
+                .iter()
+                .any(|secret| candidate.contains(secret))
+            {
+                return Err(PoolError::CasFailure(
+                    "Provider response contained a configured credential and was discarded.".into(),
+                ));
+            }
+            Ok(candidate)
         },
     )?;
     for step in &mut outcome.history {
         step.candidate_solution = options.redact(std::mem::take(&mut step.candidate_solution));
         step.reason = step.reason.take().map(|reason| options.redact(reason));
     }
+    outcome.infrastructure_error = outcome.infrastructure_error.map(|err| options.redact(err));
     outcome.feedback_mode = options.mode;
     outcome.prompt_bytes = sizes;
     Ok(outcome)
@@ -497,6 +573,44 @@ fn solver_fingerprint() -> Result<(PathBuf, String), String> {
     Ok((path, digest))
 }
 
+struct RepairContext {
+    tracker: RepairTracker,
+    feedback: RepairFeedback,
+    witnesses: WitnessMemory,
+    rejected: HashMap<axiom_db::NodeHash, usize>,
+}
+
+impl RepairContext {
+    fn new(pool: &AgentTaskPool, hole_id: &str) -> Result<Self, PoolError> {
+        let task = pool
+            .task_for_hole(hole_id)
+            .cloned()
+            .ok_or_else(|| PoolError::UnknownHole(hole_id.into()))?;
+        Ok(Self {
+            tracker: RepairTracker::default(),
+            feedback: RepairFeedback {
+                task,
+                message: None,
+                candidate: None,
+                obligations: Vec::new(),
+            },
+            witnesses: WitnessMemory::default(),
+            rejected: HashMap::new(),
+        })
+    }
+
+    fn refresh(&mut self, pool: &mut AgentTaskPool) -> Result<(), PoolError> {
+        if pool.refresh_for_heal()? {
+            // Only run-wide counters survive a change of proof context.
+            let mut fresh = Self::new(pool, &self.feedback.task.hole_id)?;
+            fresh.tracker.repeated = self.tracker.repeated;
+            fresh.tracker.switches = self.tracker.switches;
+            *self = fresh;
+        }
+        Ok(())
+    }
+}
+
 /// One solve owns its entire rejection history. A fresh solve always starts empty,
 /// even if the same hole was previously attempted on this pool.
 pub(crate) fn run_repair(
@@ -511,20 +625,8 @@ pub(crate) fn run_repair(
         Some(HoleStatus::Verified) => return Err(PoolError::AlreadyResolved(hole_id.into())),
         _ => {}
     }
-    let task = pool
-        .task_for_hole(hole_id)
-        .cloned()
-        .ok_or_else(|| PoolError::UnknownHole(hole_id.into()))?;
-    let mut tracker = RepairTracker::default();
+    let mut context = RepairContext::new(pool, hole_id)?;
     let mut history: Vec<HealStepRecord> = Vec::new();
-    let mut feedback = RepairFeedback {
-        task,
-        message: None,
-        candidate: None,
-        obligations: Vec::new(),
-    };
-    let mut witnesses = WitnessMemory::default();
-    let mut rejected = HashMap::<axiom_db::NodeHash, usize>::new();
     let mut strict_submissions = 0;
     let mut duplicate_candidates = 0;
     let mut final_solution = None;
@@ -538,38 +640,8 @@ pub(crate) fn run_repair(
     let mut model_calls = 0;
     let solver = solver_fingerprint();
 
-    let refresh = |pool: &mut AgentTaskPool,
-                   tracker: &mut RepairTracker,
-                   feedback: &mut RepairFeedback,
-                   witnesses: &mut WitnessMemory,
-                   rejected: &mut HashMap<axiom_db::NodeHash, usize>|
-     -> Result<(), PoolError> {
-        if pool.refresh_for_heal()? {
-            tracker.sites.clear();
-            rejected.clear();
-            *witnesses = WitnessMemory::default();
-            let task = pool
-                .task_for_hole(hole_id)
-                .cloned()
-                .ok_or_else(|| PoolError::UnknownHole(hole_id.into()))?;
-            *feedback = RepairFeedback {
-                task,
-                message: None,
-                candidate: None,
-                obligations: Vec::new(),
-            };
-        }
-        Ok(())
-    };
-
     for step in 0..max_steps {
-        if let Err(err) = refresh(
-            pool,
-            &mut tracker,
-            &mut feedback,
-            &mut witnesses,
-            &mut rejected,
-        ) {
+        if let Err(err) = context.refresh(pool) {
             infrastructure_error = Some(err.to_string());
             break;
         }
@@ -579,7 +651,7 @@ pub(crate) fn run_repair(
         }
         let mut call = TokenUsage::default();
         model_calls += 1;
-        let response = generate(step, &feedback, &mut call);
+        let response = generate(step, &context.feedback, &mut call);
         usage.add(call);
         let candidate = match response {
             Ok(text) if !text.trim().is_empty() => text,
@@ -592,13 +664,7 @@ pub(crate) fn run_repair(
                 break;
             }
         };
-        if let Err(err) = refresh(
-            pool,
-            &mut tracker,
-            &mut feedback,
-            &mut witnesses,
-            &mut rejected,
-        ) {
+        if let Err(err) = context.refresh(pool) {
             infrastructure_error = Some(err.to_string());
             break;
         }
@@ -607,6 +673,12 @@ pub(crate) fn run_repair(
                 Some("Verification solver executable changed during repair".into());
             break;
         }
+        let RepairContext {
+            tracker,
+            feedback,
+            witnesses,
+            rejected,
+        } = &mut context;
         let parsed = axiom_parser::parse_strict_expr(&candidate);
         let key = parsed.as_ref().ok().map(axiom_db::compute_expr_hash);
         if let Some(&original) = key.as_ref().and_then(|key| rejected.get(key)) {
@@ -749,8 +821,8 @@ pub(crate) fn run_repair(
         strict_submissions,
         duplicate_candidates,
         healing_kind: classify_healing_kind(&history, success),
-        repeated_errors: tracker.repeated,
-        strategy_switches: tracker.switches,
+        repeated_errors: context.tracker.repeated,
+        strategy_switches: context.tracker.switches,
         history,
     })
 }

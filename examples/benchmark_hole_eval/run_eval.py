@@ -78,6 +78,11 @@ if hasattr(sys.stdout, "reconfigure"):
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+try:
+    from pool_evidence import complete_counterexample, strict_acceptance, unique_object
+finally:
+    sys.path.pop(0)
 DEFAULT_TASKS_JSON = SCRIPT_DIR / "tasks.json"
 
 REAL_ENGINES = ("ollama", "openai", "anthropic", "gemini", "openai-compat")
@@ -546,8 +551,8 @@ def parse_json_stdout(stdout: str) -> Optional[Any]:
     if not text:
         return None
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return json.loads(text, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
         return None
 
 
@@ -616,11 +621,15 @@ def redact_obj(obj: Any, secrets: Sequence[str]) -> Any:
 
 
 def parse_rustc_test_counts(output: str) -> Tuple[int, int]:
-    """Parse `test result: ok. N passed; M failed;` from rustc --test runner stdout."""
-    m = re.search(r"test result:\s+\w+\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;", output)
-    if not m:
+    """Require one complete libtest summary without ignored or filtered cases."""
+    matches = re.findall(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
+                         r"0 ignored; 0 measured; 0 filtered out;", output, re.MULTILINE)
+    if len(matches) != 1:
         return 0, 0
-    return int(m.group(1)), int(m.group(2))
+    verdict, passed, failed = matches[0]
+    if (verdict == "ok") != (int(failed) == 0):
+        return 0, 0
+    return int(passed), int(failed)
 
 
 def combine_rust_impl_and_tests(impl_src: str, test_src: str) -> str:
@@ -680,7 +689,7 @@ def compile_and_run_rust_tests(
         n_pass, n_fail = parse_rustc_test_counts(combined_run)
         return {
             "compiled": True,
-            "passed": rc_r == 0 and n_fail == 0,
+            "passed": rc_r == 0 and n_pass > 0 and n_fail == 0,
             "tests_passed": n_pass,
             "tests_failed": n_fail,
             "compile_ms": round(c_ms, 2),
@@ -1906,10 +1915,13 @@ def http_post_json(
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
         with opener.open(req, timeout=timeout_secs) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            return json.loads(resp.read().decode("utf-8"), object_pairs_hook=unique_object)
     except urllib.error.HTTPError as exc:
-        exc.close()
-        raise RuntimeError(f"HTTP {exc.code}") from None
+        # A failed request can still carry usage. Discard candidate text,
+        # provider diagnostics and headers before the response leaves this layer.
+        with exc:
+            data = json.loads(exc.read(), object_pairs_hook=unique_object)
+        return {"error": True, "usage": data.get("usage"), "usageMetadata": data.get("usageMetadata")}
     except urllib.error.URLError as exc:
         raise RuntimeError(redact_text(f"network error: {exc.reason}", secrets)) from None
 
@@ -1967,13 +1979,13 @@ def call_llm_api(
             payload["max_tokens"] = min(16384, max_completion_tokens)
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         choices = data.get("choices") or []
-        content = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            content = str(msg.get("content") or "")
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
-        refused = bool((first.get("message") or {}).get("refusal")) or first.get("finish_reason") == "content_filter"
-        incomplete = first.get("finish_reason") == "length"
+        msg = first.get("message") or {}
+        content = msg.get("content") or ""
+        refused = msg.get("refusal") is not None or first.get("finish_reason") == "content_filter"
+        # Like the Rust caller, allow compatible servers to omit the marker.
+        # An explicit cancellation, unfinished tool call or partial reply is never an expression.
+        incomplete = first.get("finish_reason", "stop") != "stop" or not isinstance(content, str)
         output_limit = payload.get("max_tokens")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         p_tok = usage.get("prompt_tokens")
@@ -1995,10 +2007,12 @@ def call_llm_api(
         }
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         blocks = data.get("content") or []
-        content = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        texts = [b.get("text") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+        content = "\n".join(t for t in texts if isinstance(t, str))
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         refused = data.get("stop_reason") == "refusal"
-        incomplete = data.get("stop_reason") == "max_tokens"
+        incomplete = (data.get("stop_reason", "end_turn") not in ("end_turn", "stop_sequence")
+                      or any(not isinstance(t, str) for t in texts))
         output_limit = anthropic_max_tokens
         p_tok = usage.get("input_tokens")
         c_tok = usage.get("output_tokens")
@@ -2017,15 +2031,17 @@ def call_llm_api(
         }
         data = http_post_json(opener, url, headers, payload, timeout_secs, secrets)
         candidates = data.get("candidates") or []
-        content = ""
+        texts = []
         if candidates and isinstance(candidates[0], dict):
             parts = (candidates[0].get("content") or {}).get("parts") or []
-            content = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
+            texts = [p.get("text") for p in parts if isinstance(p, dict)]
+        content = "".join(t for t in texts if isinstance(t, str))
         usage = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
         first = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
         refused = bool((data.get("promptFeedback") or {}).get("blockReason")) or first.get("finishReason") in (
             "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION")
-        incomplete = first.get("finishReason") == "MAX_TOKENS"
+        incomplete = (first.get("finishReason", "STOP") != "STOP"
+                      or any(not isinstance(t, str) for t in texts))
         output_limit = gen_cfg.get("maxOutputTokens")
         p_tok = usage.get("promptTokenCount")
         c_tok = usage.get("candidatesTokenCount")
@@ -2034,8 +2050,10 @@ def call_llm_api(
     else:
         raise RuntimeError(f"unsupported LLM engine `{engine}`")
 
-    if any(s and s in content for s in [api_key, *secrets]):
-        raise RuntimeError("Provider response contained a configured credential and was discarded.")
+    provider_error = data.get("error") is not None
+    incomplete = incomplete or provider_error
+    if not incomplete and any(s and s in content for s in [api_key, *secrets]):
+        incomplete = True
     # Keep a conservative lower bound for diagnostics, never rely on contradictory usage.
     def valid(value):
         return type(value) is int and value >= 0
@@ -2048,8 +2066,9 @@ def call_llm_api(
                            or (t_tok is None and valid(p_tok) and valid(c_tok))))
     latency_ms = (time.perf_counter() - t0) * 1000.0
     return {
-        "text": "" if refused else content,
+        "text": "" if refused or incomplete else content,
         "provider_refusal": refused,
+        "provider_error": provider_error,
         "incomplete_response": incomplete,
         "requested_completion_limit": output_limit,
         "usage_breakdown_reported": valid(p_tok) and valid(c_tok) and usage_reported and t_i == p_i + c_i,
@@ -2249,7 +2268,9 @@ class TaskBudget:
                 self.used += response["total_tokens"]
             text = response["text"]
             failure = None
-            if response.get("provider_refusal"):
+            if response.get("provider_error"):
+                failure = "api_error"
+            elif response.get("provider_refusal"):
                 failure = "provider_refusal"
             elif response.get("incomplete_response"):
                 failure = "incomplete_response"
@@ -2337,6 +2358,10 @@ def run_rust_arm_task(
             error_category = None
             break
 
+        if loc_res["compiled"] and not (loc_res["tests_passed"] or loc_res["tests_failed"]):
+            error_category = "host_check_incomplete"
+            break
+
         error_category = "rust_compile_error" if not loc_res["compiled"] else "local_test_failed"
         last_feedback = loc_res["diagnostics"]
 
@@ -2353,7 +2378,10 @@ def run_rust_arm_task(
         hid_res = {"passed": False, "tests_passed": 0, "tests_failed": 0}
         oos_violations = []
     hidden_passed = bool(hid_res["passed"])
-    false_positive = local_pass_final and not hidden_passed
+    if hid_res.get("compiled") and not (hid_res["tests_passed"] or hid_res["tests_failed"]):
+        error_category = "host_check_incomplete"
+    incomplete = error_category == "host_check_incomplete"
+    false_positive = local_pass_final and not hidden_passed and not incomplete
 
     if hidden_passed and error_category is None:
         final_category = None
@@ -2366,6 +2394,7 @@ def run_rust_arm_task(
         "id": task["id"],
         "suite": task.get("suite"),
         "arm": arm,
+        "interrupted": incomplete,
         "used_monolith_context": used_monolith,
         "local_pass_at_1": local_pass_at_1,
         "local_pass_final": local_pass_final,
@@ -2457,14 +2486,7 @@ class RepairSession:
                 or dto.get("conflict_report") is not None):
             return "cli_error"
         if status == "ACCEPTED":
-            # A strict proof requires at least one postcondition or return invariant.
-            count = dto.get("obligations_checked")
-            contradicts_proof = ("reason", "error_kind", "syntax", "repair_hint",
-                                 "counter_example", "counter_example_exact")
-            if (rc or dto.get("proved") is not True or not entry.get("submitted")
-                    or any(not isinstance(dto.get(k), str) or not dto[k].strip() for k in ("solver", "solver_version"))
-                    or type(count) is not int or count < 1 or failed
-                    or any(dto.get(k) is not None for k in contradicts_proof)):
+            if not entry.get("submitted") or not strict_acceptance(rc, dto):
                 return "cli_error"
             return None
         if rc != 1 or dto.get("proved") is not False:
@@ -2486,18 +2508,13 @@ class RepairSession:
                     or (kind == "ablation_forbidden_builtin") != (self.forbid_builtin and entry["uses_mul_div_floor"])
                     or failed or dto.get("counter_example") is not None or dto.get("counter_example_exact") is not None):
                 return "cli_error"
-        elif not isinstance(dto.get("counter_example"), str) and not reason.startswith("vacuous contract:"):
-            return "cli_error"
         if kind != "parse_error" and dto.get("syntax") is not None:
             return "cli_error"
-        for ob in failed:
-            if not isinstance(ob, dict) or not ob.get("id") or not ob.get("kind"):
-                return "cli_error"
-            outcome = ob.get("outcome")
-            if not isinstance(outcome, dict) or set(outcome) != {"Failed"} or not isinstance(outcome["Failed"], dict):
-                return "cli_error"
-            model = outcome["Failed"].get("counter_example_exact", {})
-            if not isinstance(model, dict) or not all(isinstance(v, dict) for v in model.values()):
+        if kind is None:
+            if reason.startswith("vacuous contract:"):
+                # No candidate can repair an unsatisfiable precondition.
+                return "vacuous_contract"
+            if not complete_counterexample(dto):
                 return "cli_error"
         if entry["ast_digest"] and "duplicate_of" not in entry:
             self.rejected[entry["ast_digest"]] = (entry["step"], dto)
@@ -2734,9 +2751,14 @@ def run_axiom_hole_arm_task(
                     hidden_passed = bool(hid_res["passed"])
                     hidden_tests_passed = hid_res["tests_passed"]
                     hidden_tests_failed = hid_res["tests_failed"]
-                    failure_category = None if hidden_passed else (
-                        "false_positive_weak_contract_or_spec_gap" if hid_res["compiled"] else "rust_compile_failed"
-                    )
+                    executed = hidden_tests_passed + hidden_tests_failed
+                    if not hid_res["compiled"]:
+                        failure_category = "rust_compile_failed"
+                    elif not executed or (paired and executed != 22):
+                        hidden_passed = False
+                        failure_category = "host_check_incomplete"
+                    else:
+                        failure_category = None if hidden_passed else "false_positive_weak_contract_or_spec_gap"
                 else:
                     failure_category = "emit_rust_failed"
             else:
@@ -2753,13 +2775,14 @@ def run_axiom_hole_arm_task(
         "cli_error", "cli_timeout", "solver_unknown", "solver_skipped", "insufficient_evidence",
         "toolchain_drift", "context_changed", "cancelled", "extract_holes_missing", "api_error", "empty_response",
         "usage_unavailable", "assemble_failed", "emit_rust_failed", "replay_exhausted", "incomplete_response",
+        "host_check_incomplete",
     }
     return {
         "id": task["id"],
         "suite": task.get("suite"),
         "arm": "axiom-hole",
         "hole_ids": [hole["hole_id"] for hole in holes],
-        "interrupted": bool(budget.interruption),
+        "interrupted": infrastructure,
         "model_calls": budget.steps,
         "feedback_mode": feedback_mode,
         "first_failure": first_failure,
@@ -2800,10 +2823,12 @@ def summarize_arm(
     n = len(rows)
     if n == 0:
         return {"total_tasks": 0}
-    loc_p1 = sum(1 for r in rows if r["local_pass_at_1"])
-    loc_fin = sum(1 for r in rows if r["local_pass_final"])
-    hid_ok = sum(1 for r in rows if r["hidden_oracle_passed"])
-    fp_cnt = sum(1 for r in rows if r["false_positive"])
+    scored = [r for r in rows if not evidence.interrupted(r)]
+    completed = len(scored)
+    loc_p1 = sum(1 for r in scored if r["local_pass_at_1"])
+    loc_fin = sum(1 for r in scored if r["local_pass_final"])
+    hid_ok = sum(1 for r in scored if r["hidden_oracle_passed"])
+    fp_cnt = sum(1 for r in scored if r["false_positive"])
     oos_cnt = sum(1 for r in rows if r["out_of_scope_violations"])
     bud_cnt = sum(1 for r in rows if r["budget_exhausted"])
     p_tok = sum_known(rows, "prompt_tokens")
@@ -2826,15 +2851,17 @@ def summarize_arm(
                     step_failure_kinds[fk] += 1
     return {
         "total_tasks": n,
+        "interrupted_tasks": n - completed,
+        "completed_tasks": completed,
         "local_pass_at_1_count": loc_p1,
-        "local_pass_at_1_rate": round(loc_p1 / n, 4),
+        "local_pass_at_1_rate": round(loc_p1 / completed, 4) if completed else None,
         "local_pass_final_count": loc_fin,
-        "local_pass_final_rate": round(loc_fin / n, 4),
+        "local_pass_final_rate": round(loc_fin / completed, 4) if completed else None,
         "hidden_oracle_pass_count": hid_ok,
-        "hidden_oracle_pass_rate": round(hid_ok / n, 4),
+        "hidden_oracle_pass_rate": round(hid_ok / completed, 4) if completed else None,
         "false_positive_count": fp_cnt,
-        "false_positive_rate_overall": round(fp_cnt / n, 4),
-        "false_positive_rate_among_local_pass": round(fp_cnt / loc_fin, 4) if loc_fin else 0.0,
+        "false_positive_rate_overall": round(fp_cnt / completed, 4) if completed else None,
+        "false_positive_rate_among_local_pass": round(fp_cnt / loc_fin, 4) if loc_fin else None,
         "out_of_scope_violation_count": oos_cnt,
         "out_of_scope_violation_rate": round(oos_cnt / n, 4),
         "budget_exhausted_count": bud_cnt,
@@ -2858,6 +2885,12 @@ def summarize_arm(
         "failure_breakdown": dict(sorted(failures.items())),
         "failure_kind_counts": dict(sorted(step_failure_kinds.items())),
     }
+
+
+def outcome_rate(summary, metric):
+    count = summary[metric + "_count"]
+    completed = summary["completed_tasks"]
+    return f"{count}/{completed} ({100 * count / completed:.1f}%)" if completed else "unknown"
 
 
 def render_ab_markdown(report: Dict[str, Any]) -> str:
@@ -2915,10 +2948,10 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
         cost_str = f"${s['estimated_cost_usd']:.4f}" if s["estimated_cost_usd"] is not None else "N/A"
         lines.append(
             f"| `{arm}` | "
-            f"{s['local_pass_at_1_count']}/{n} ({s['local_pass_at_1_rate']*100:.1f}%) | "
-            f"{s['local_pass_final_count']}/{n} ({s['local_pass_final_rate']*100:.1f}%) | "
-            f"**{s['hidden_oracle_pass_count']}/{n} ({s['hidden_oracle_pass_rate']*100:.1f}%)** | "
-            f"**{s['false_positive_count']}/{n} ({s['false_positive_rate_overall']*100:.1f}%)** | "
+            f"{outcome_rate(s, 'local_pass_at_1')} | "
+            f"{outcome_rate(s, 'local_pass_final')} | "
+            f"**{outcome_rate(s, 'hidden_oracle_pass')}** | "
+            f"**{outcome_rate(s, 'false_positive')}** | "
             f"{s['out_of_scope_violation_count']}/{n} | "
             f"{total} | {average} | {cost_str} | "
             f"{s['avg_steps']:.2f} | {s['avg_latency_ms']:.0f} ms |"
@@ -2927,6 +2960,8 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
 
     for arm in report["arms"]:
         summary = report["arm_summaries"][arm]
+        lines.append(f"Scored {summary['completed_tasks']} tasks for {arm}. "
+                     f"Interrupted {summary['interrupted_tasks']}. Usage includes all attempted calls.")
         lines.append(f"- {arm} used {summary['total_calls']} calls, {summary['repeated_errors']} repeated errors, "
                      f"{summary['strategy_switches']} strategy switches in {summary['elapsed_ms']} ms. "
                      f"Results {summary['result_counts']}. Budgets {summary['budget_counts']}. "
@@ -3143,9 +3178,9 @@ def run_ab_mode(
         s = redacted_report["arm_summaries"][arm]
         n = s["total_tasks"]
         print(
-            f"Arm {arm:<14} | local={s['local_pass_final_count']}/{n} | "
-            f"hidden={s['hidden_oracle_pass_count']}/{n} ({s['hidden_oracle_pass_rate']*100:.1f}%) | "
-            f"FP={s['false_positive_count']}/{n} | OOS={s['out_of_scope_violation_count']}/{n} | "
+            f"Arm {arm:<14} | local={outcome_rate(s, 'local_pass_final')} | "
+            f"hidden={outcome_rate(s, 'hidden_oracle_pass')} | interrupted={s['interrupted_tasks']} | "
+            f"FP={outcome_rate(s, 'false_positive')} | OOS={s['out_of_scope_violation_count']}/{n} | "
             f"tokens={s['total_tokens']}"
         )
     print("=" * 92)
@@ -3306,6 +3341,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("specify --validate-suite or --mode")
     if args.max_steps is None:
         args.max_steps = 8 if args.mode == "t06" else 3
+    for price in (args.price_input_per_1m, args.price_output_per_1m):
+        if price is not None and (not math.isfinite(price) or price < 0):
+            parser.error("token prices must be finite and nonnegative")
     if args.t06_replay != "reference" and (args.engine != "mock" or args.mode != "t06"):
         parser.error("fixtures require --mode t06 --engine mock --dry-run-mock")
     if args.replay_candidates:

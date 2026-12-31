@@ -59,23 +59,65 @@ def configuration(doc, source):
                 schema=count(doc.get("schema_version", 1)) or None, protocol=label(doc.get("protocol")))
 
 
-def sample(row, source, round_id, config, arm, maximum):
+def complete_hole_history(row, mode):
+    """Validate schema 5 once for ordinary, ablation and feedback summaries."""
+    history = row.get("history")
+    if (mode not in ("full", "compact") or row.get("feedback_mode") != mode
+            or not isinstance(history, list) or not all(isinstance(h, dict) for h in history)
+            or len(history) != count(row.get("model_calls")) or len(history) != count(row.get("steps"))):
+        return False
+    holes = row.get("hole_ids")
+    if (not isinstance(holes, list) or not holes or not all(isinstance(h, str) and h for h in holes)
+            or len(set(holes)) != len(holes)):
+        return False
+    # An initial attempt has no feedback. A new hole can start only after
+    # a strict acceptance of the current hole, including on split tasks.
+    solved = 0
+    attempt = 1
+    repairs = []
+    for h in history:
+        size = count(h.get("prompt_bytes"))
+        feedback = count(h.get("feedback_bytes"))
+        if (solved >= len(holes) or h.get("hole_id") != holes[solved] or count(h.get("step")) != attempt
+                or not size or feedback is None or feedback > size or bool(feedback) != (attempt > 1)
+                or h.get("feedback_mode") != (mode if attempt > 1 else None)):
+            return False
+        if attempt > 1:
+            repairs.append(h)
+        if h.get("proved") is True:
+            if h.get("status") != "ACCEPTED" or h.get("submitted") is not True:
+                return False
+            solved += 1
+            attempt = 1
+        else:
+            attempt += 1
+    if (type(row.get("local_pass_final")) is not bool or type(row.get("hidden_oracle_passed")) is not bool
+            or row["local_pass_final"] and solved != len(holes)
+            or row["hidden_oracle_passed"] and (
+                not row["local_pass_final"] or not count(row.get("hidden_tests_passed"))
+                or count(row.get("hidden_tests_failed")) != 0 or row.get("failure_category") is not None
+                or row.get("interrupted"))):
+        return False
+    if (len(repairs) != count(row.get("repair_calls"))
+            or sum(h["prompt_bytes"] for h in history) != count(row.get("prompt_bytes"))
+            or sum(h["prompt_bytes"] for h in repairs) != count(row.get("repair_prompt_bytes"))
+            or sum(h["feedback_bytes"] for h in repairs) != count(row.get("feedback_bytes"))):
+        return False
+    return True
+
+
+def sample(row, source, round_id, config, arm, maximum, complete):
     def flag(key):
-        return row[key] if type(row.get(key)) is bool else None
+        return row[key] if complete and type(row.get(key)) is bool else None
 
     # Reject partial positive rows. An interrupted observation has no measured outcome.
     hidden = flag("hidden_oracle_passed")
-    if (row.get("interrupted") or row.get("completed") is False
-            or row.get("failure_category") in ("interrupted", "cancelled")
-            or (hidden and evidence.execution_mode(arm) != "whole_module" and not flag("local_pass_final"))):
+    if (hidden and evidence.execution_mode(arm) != "whole_module" and not flag("local_pass_final")):
         hidden = None
     mock = {"mock": True, "real": False}.get(config["mode"])
     legacy_mode = config["budget_mode"] if config["schema"] in (1, 2) else None
     sample_evidence = evidence.observation(row, arm, maximum, mock, hidden, legacy_budget_mode=legacy_mode)
-    # Preserve the failure class and bill, but exclude unavailable verdicts
-    # from both ordinary and paired rates. Older runs can lack a stop reason.
-    if (row.get("stop_reason") == "infrastructure_error" or sample_evidence["result_class"] in
-            ("infrastructure_error", "cli_timeout", "cli_error", "toolchain_drift", "context_changed")):
+    if evidence.interrupted(row, sample_evidence["result_class"]):
         hidden = None
     history = row.get("history")
     repeats = count(row.get("repeated_errors"))
@@ -258,7 +300,7 @@ class FeedbackPairs:
                                    token_source=row["token_source"], tokens=row["tokens"]))
 
     @staticmethod
-    def invalid(doc, row, mode, config):
+    def invalid(doc, row, config, complete):
         def sha(value):
             return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value)
 
@@ -266,8 +308,8 @@ class FeedbackPairs:
         pins = doc.get("toolchain_pins")
         required = ("protocol", "schema_version", "suite_name", "model", "engine", "repair_policy",
                     "round_id", "max_steps", "timeout_secs")
-        if (not all(doc.get(key) for key in required) or mode not in ("full", "compact")
-                or row.get("feedback_mode") != mode or not row.get("pair_id")
+        if (not complete or not all(doc.get(key) for key in required)
+                or not row.get("pair_id")
                 or not sha(row.get("task_digest")) or not sha(doc.get("host_toolchain"))
                 or not isinstance(pins, dict) or not all(sha(pins.get(k)) for k in ("axiom", "solver"))
                 or not isinstance(controls, dict) or not all(type(controls.get(k)) is bool for k in (
@@ -289,10 +331,8 @@ class FeedbackPairs:
                 or first.get("source") not in ("strict_parse", "pool_submit", "builtin_gate")
                 or not sha(first.get("candidate_digest")) or not sha(first.get("diagnostic_digest"))):
             return "incomplete"
-        history = row.get("history")
-        if (not isinstance(history, list) or not all(isinstance(h, dict) for h in history)
-                or len(history) != count(row.get("model_calls")) or len(history) != count(row.get("steps"))
-                or first["call"] > len(history) or row.get("local_pass_at_1") is not False):
+        history = row["history"]
+        if first["call"] > len(history) or row.get("local_pass_at_1") is not False:
             return "incomplete"
         start = history[first["call"]-1]
         if (start.get("status") != "REJECTED" or start.get("proved") is not False
@@ -300,51 +340,14 @@ class FeedbackPairs:
                 or start.get("hole_id") != first["hole_id"]
                 or any(h.get("proved") is not True for h in history[:first["call"]-1])):
             return "incomplete"
-        holes = row.get("hole_ids")
-        if (not isinstance(holes, list) or not holes or not all(isinstance(h, str) and h for h in holes)
-                or len(set(holes)) != len(holes)):
-            return "incomplete"
-        # An initial attempt has no feedback. A new hole can start only after
-        # a strict acceptance of the current hole, including on split tasks.
-        solved = 0
-        attempt = 1
-        repairs = []
-        for h in history:
-            size = count(h.get("prompt_bytes"))
-            feedback = count(h.get("feedback_bytes"))
-            if (solved >= len(holes) or h.get("hole_id") != holes[solved] or count(h.get("step")) != attempt
-                    or not size or feedback is None or feedback > size or bool(feedback) != (attempt > 1)
-                    or h.get("feedback_mode") != (mode if attempt > 1 else None)):
-                return "incomplete"
-            if attempt > 1:
-                repairs.append(h)
-            if h.get("proved") is True:
-                if h.get("status") != "ACCEPTED" or h.get("submitted") is not True:
-                    return "incomplete"
-                solved += 1
-                attempt = 1
-            else:
-                attempt += 1
-        if (type(row.get("local_pass_final")) is not bool or type(row.get("hidden_oracle_passed")) is not bool
-                or row["local_pass_final"] and solved != len(holes)
-                or row["hidden_oracle_passed"] and (
-                    not row["local_pass_final"] or not count(row.get("hidden_tests_passed"))
-                    or count(row.get("hidden_tests_failed")) != 0 or row.get("failure_category") is not None
-                    or row.get("interrupted"))):
-            return "incomplete"
-        if (len(repairs) != count(row.get("repair_calls"))
-                or sum(h["prompt_bytes"] for h in history) != count(row.get("prompt_bytes"))
-                or sum(h["prompt_bytes"] for h in repairs) != count(row.get("repair_prompt_bytes"))
-                or sum(h["feedback_bytes"] for h in repairs) != count(row.get("feedback_bytes"))):
-            return "incomplete"
         return None
 
-    def add(self, doc, row, config, arm, result):
+    def add(self, doc, row, config, arm, result, complete):
         mode = doc.get("feedback_mode")
         if arm not in ("axiom-hole", "t06-single", "t06-split") or "feedback_mode" not in doc:
             return
         reading = dict(result, task=label(row["id"]), arm=arm, feedback=label(mode))
-        problem = self.invalid(doc, row, mode, config)
+        problem = self.invalid(doc, row, config, complete)
         if problem:
             self.exclude(reading, problem)
             return
@@ -460,10 +463,15 @@ def aggregate(paths):
                 keys[group] = dict(**config, arm=label(arm), task=label(row["id"]),
                                    mul_div_floor=evidence.ablation(controls, arm),
                                    budget_method=evidence.budget_method(config["budget_mode"], maximum))
-                result = sample(row, source, round_id, config, arm, maximum)
+                current_holes = config["schema"] == 5 and evidence.execution_mode(arm) == "sequential_holes"
+                complete = not current_holes or complete_hole_history(row, doc.get("feedback_mode"))
+                result = sample(row, source, round_id, config, arm, maximum, complete)
                 groups[group].append(result)
-                pairs.add(doc, row, config, arm, controls, result)
-                feedback.add(doc, row, config, arm, result)
+                if complete:
+                    pairs.add(doc, row, config, arm, controls, result)
+                elif arm in evidence.MATRIX or arm == "axiom-hole":
+                    pairs.excluded["incomplete_evidence"] += 1
+                feedback.add(doc, row, config, arm, result, complete and current_holes)
     return dict(duplicates=duplicates, unreadable_or_incomplete=unreadable, ablation=pairs.report(),
                 feedback=feedback.report(),
                 groups=[summarize(keys[g], groups[g]) for g in sorted(groups)])

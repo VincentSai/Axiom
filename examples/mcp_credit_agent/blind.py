@@ -56,6 +56,10 @@ async def checked(client, chain, name, arguments):
     data = reply.structuredContent
     if reply.isError or not isinstance(data, dict):
         raise Refused("invalid_mcp_reply")
+    # Infrastructure failures can arrive without pins. Keep only known reason codes.
+    if (data.get("category") == "infrastructure"
+            and data.get("status") in ("timeout", "axiom_pin_mismatch", "solver_pin_mismatch")):
+        raise Refused(data["status"])
     for key, pin in chain.pins.items():
         identity = data.get(key) or {}
         if identity.get("pinned") is not True or identity.get("sha256") != pin:
@@ -93,6 +97,17 @@ async def attempt(chain, trace, program, public):
             if not isinstance(expr, str) or not 0 < len(expr.strip()) <= (2048 if trace["case"] == "credit" else 32768):
                 raise Refused("invalid_expression")
             expr = expr.strip()
+            # Keep the submission even if the MCP call or reply validation fails.
+            with tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                source = template.replace("?" + case.hole, expr)
+                if trace["case"] == "credit":
+                    write_source(root / "capped_credit.ax", source)
+                    write_source(root / "demo.ax", CALLER.read_text("utf8"))
+                else:
+                    write_source(root / "candidate.ax", source)
+                candidate = dict(expression=expr, source_sha256=case.fingerprint(root))
+            trace["pending_candidate"] = candidate
             reply = await checked(client, chain, "check_candidate",
                                   dict(path=task_path.name, hole=task["hole_id"], expr=expr))
             if (digest(task_path) != trace["task_sha256"] or reply.get("scope") != "candidate"
@@ -109,18 +124,10 @@ async def attempt(chain, trace, program, public):
                     or not isinstance(reply["failed_obligations"], list)
                     or (proved and reply["failed_obligations"])):
                 raise Refused("inconsistent_result")
-            with tempfile.TemporaryDirectory() as work:
-                root = Path(work)
-                source = template.replace("?" + case.hole, expr)
-                if trace["case"] == "credit":
-                    write_source(root / "capped_credit.ax", source)
-                    write_source(root / "demo.ax", CALLER.read_text("utf8"))
-                else:
-                    write_source(root / "candidate.ax", source)
-                trace["rounds"].append(dict(expression=expr, status=status, category=reply["category"],
-                                            repair_hint=reply.get("repair_hint"), syntax=reply.get("syntax"),
-                                            failed_obligations=reply["failed_obligations"],
-                                            source_sha256=case.fingerprint(root)))
+            trace["rounds"].append(dict(candidate, status=status, category=reply["category"],
+                                        repair_hint=reply.get("repair_hint"), syntax=reply.get("syntax"),
+                                        failed_obligations=reply["failed_obligations"]))
+            del trace["pending_candidate"]
             if proved:
                 return "proved"
             if reply["category"] == "unproved":

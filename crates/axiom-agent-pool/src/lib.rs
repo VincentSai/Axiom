@@ -1501,9 +1501,17 @@ fn load_module_and_tasks_from_path(
         Err(LoadError::Parse { error, .. }) => return Err(PoolError::Parse(error)),
         Err(other) => return Err(PoolError::Load(other.to_string())),
     };
+    let (tasks, workspace) = read_workspace_inputs(source_path, &module, &loaded_paths)?;
+    Ok((module, tasks, workspace))
+}
 
-    let canonical_entry =
-        std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+fn read_workspace_inputs(
+    source_path: &Path,
+    module: &Module,
+    loaded_paths: &[PathBuf],
+) -> Result<(Vec<HoleTask>, FileWorkspace), PoolError> {
+    let canonical_entry = std::fs::canonicalize(source_path)
+        .map_err(|err| PoolError::Load(format!("{}: {err}", source_path.display())))?;
     let root_dir = canonical_entry
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -1512,10 +1520,9 @@ fn load_module_and_tasks_from_path(
     let mut owned_sources: Vec<(String, Option<String>)> = Vec::new();
     let mut entry_source: Option<String> = None;
 
-    for path in &loaded_paths {
-        let Ok(src) = std::fs::read_to_string(path) else {
-            continue;
-        };
+    for path in loaded_paths {
+        let src = std::fs::read_to_string(path)
+            .map_err(|err| PoolError::Load(format!("{}: {err}", path.display())))?;
         if path == &canonical_entry {
             entry_source = Some(src);
         } else {
@@ -1524,27 +1531,24 @@ fn load_module_and_tasks_from_path(
             owned_sources.push((src, Some(stem)));
         }
     }
-    if entry_source.is_none() {
-        if let Ok(src) = std::fs::read_to_string(source_path) {
-            entry_source = Some(src);
-        }
-    }
     // Entry file is placed last with `None` prefix so it overrides any unprefixed collision.
-    if let Some(src) = entry_source {
-        owned_sources.push((src, None));
-    }
+    let entry = entry_source
+        .ok_or_else(|| PoolError::Load("workspace entry changed while loading".into()))?;
+    owned_sources.push((entry, None));
 
     let source_refs: Vec<(&str, Option<&str>)> = owned_sources
         .iter()
         .map(|(src, prefix)| (src.as_str(), prefix.as_deref()))
         .collect();
-    let tasks = extract_holes_with_sources(&module, &source_refs);
+    let tasks = extract_holes_with_sources(module, &source_refs);
     let workspace = FileWorkspace {
         entry: canonical_entry,
         database: None,
-        sources: axiom_db::compute_hash("sources", &owned_sources),
+        // Parsing and doc-comment extraction read files separately. An edit
+        // between those reads must not make a stale AST look current.
+        sources: axiom_db::compute_hash("sources", &(module, &owned_sources)),
     };
-    Ok((module, tasks, workspace))
+    Ok((tasks, workspace))
 }
 
 fn has_standalone_return_keyword(source: &str) -> bool {
@@ -1978,8 +1982,8 @@ impl From<axiom_db::CasError> for PoolError {
     }
 }
 
-/// Lexically locate the unique `?hole_id` token in `source` and replace it verbatim
-/// with `replacement_expr`, preserving all comments and surrounding formatting.
+/// Replace a unique hole, preserving comments and grouping the expression
+/// when necessary to reproduce the same AST as structural substitution.
 ///
 /// Fails closed if `hole_id` is invalid, matches zero or multiple `?hole_id` tokens,
 /// or if the replacement expression or resulting module fails to parse.
@@ -2073,14 +2077,31 @@ pub fn patch_hole_in_source(
     match matches.as_slice() {
         [] => Err(PoolError::UnknownHole(hole_id.to_string())),
         [(start, end)] => {
-            parse_strict_expr(replacement_expr)?;
-            let mut patched =
-                String::with_capacity(source.len() - (end - start) + replacement_expr.len());
-            patched.push_str(&source[..*start]);
-            patched.push_str(replacement_expr);
-            patched.push_str(&source[*end..]);
-            parse_module(&patched)?;
-            Ok(patched)
+            let solution = parse_strict_expr(replacement_expr)?;
+            let mut expected = parse_module(source)?;
+            if !expected
+                .functions
+                .iter_mut()
+                .any(|f| replace_hole(&mut f.body, hole_id, &solution))
+            {
+                return Err(PoolError::UnknownHole(hole_id.to_string()));
+            }
+            // Re-parsing alone cannot detect precedence changes such as
+            // `2 * ?term` becoming `2 * x + 1` after proving `2 * (x + 1)`.
+            let patch = |text: &str| {
+                let patched = format!("{}{}{}", &source[..*start], text, &source[*end..]);
+                parse_module(&patched)
+                    .is_ok_and(|actual| actual == expected)
+                    .then_some(patched)
+            };
+            patch(replacement_expr)
+                .or_else(|| patch(&format!("({replacement_expr})")))
+                .or_else(|| patch(&format!("({replacement_expr}\n)")))
+                .ok_or_else(|| {
+                    PoolError::CasFailure(format!(
+                        "patching `?{hole_id}` would change the verified expression"
+                    ))
+                })
         }
         _ => Err(PoolError::CasFailure(format!(
             "hole `?{hole_id}` appears {} times in source; expected exactly 1 occurrence",
@@ -2405,6 +2426,28 @@ impl VerifiedWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_between_parsing_and_reading_sources_invalidates_the_workspace() {
+        let path = std::env::temp_dir().join(format!("axiom-heal-edit-{}.ax", std::process::id()));
+        let source = "fn f(x: Int) -> Int ensures { result == x } { ?h }";
+        std::fs::write(&path, source).unwrap();
+        let (module, paths) = load_module_with_imports(&path).unwrap();
+        std::fs::write(&path, source.replace("result == x", "result == 0")).unwrap();
+        let (tasks, workspace) = read_workspace_inputs(&path, &module, &paths).unwrap();
+        let mut pool = AgentTaskPool::new_with_tasks(module, tasks);
+        pool.workspace = Some(workspace);
+
+        assert!(pool.ensure_current_sources().is_err());
+        assert!(pool.refresh_for_heal().unwrap());
+        assert_eq!(
+            pool.task_for_hole("h").unwrap().contracts.ensures,
+            ["result == 0"]
+        );
+        pool.ensure_current_sources().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_workspace_inputs(&path, &pool.verified_module, &paths).is_err());
+    }
 
     #[test]
     fn envelope_dependency_hashes_track_nested_invariants_and_transitive_ghost_helpers() {

@@ -131,14 +131,12 @@ all `test_*.py` files in `examples/mcp_credit_agent` and
 an empty suite, skipped tests or a missing required success fail the job.
 No model service, API key or publishing permission is needed.
 
-To regression-test the job itself, replay its Python steps in a disposable
-checkout after setup. Start each case from the same clean build and lock.
-Each of the following nine runs must exit nonzero.
+The Agent step also runs [offline tests of the shared CI checks](../../examples/mcp_credit_agent/test_ci.py).
+They create a temporary lock and test suite, then check that a clean run passes
+and that missing or changed locks fail before discovery. They also check for
+lock changes during a run, incomplete discovery and private paths in the logs.
+To run just these tests with Python 3.11 or later, use the repository root.
 
-| Change in the disposable copy | Steps to replay separately | Expected failure |
-| --- | --- | --- |
-| Remove `mcp.lock.json` from runner temp | stdio, Agent, evaluation | Missing build lock |
-| Append a space to the lock, keeping its original digest | stdio, Agent, evaluation | Lock digest mismatch |
-| Leave the evaluation test directory empty | evaluation | Zero cases |
-| Keep only `test_blind_summary.py` among Agent tests | Agent | Required host checks missing even when every remaining test passes |
-| Keep only `test_feedback.py` among evaluation tests and unset `AXIOM_BIN` inside the locked block before discovery | evaluation | Skipped cases |
+```sh
+python -m unittest discover -s examples/mcp_credit_agent -p test_ci.py
+```

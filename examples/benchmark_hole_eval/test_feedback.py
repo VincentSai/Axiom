@@ -111,6 +111,36 @@ class Feedback(unittest.TestCase):
             self.assertEqual((b["kind"], d["kind"]), ("Int", "Int"))
             self.assertGreater(int(b["value"]) + int(d["value"]), 9223372036854775807)
 
+    def test_empty_oracle_cannot_be_scored_as_a_proof_failure_or_host_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "constant.ax").write_text(
+                "fn constant() -> Int ensures { result == 0 } { ?body }", encoding="utf8")
+            (root / "oracle.rs").write_text("", encoding="utf8")
+            manifest = root / "tasks.json"
+            manifest.write_text(json.dumps({"tasks": [dict(id="empty", target_function="constant",
+                file="constant.ax", hole_id="body", hidden_oracle="oracle.rs", reference_expr="0")]}), encoding="utf8")
+            doc, row, _ = self.replay(["0"], "--tasks-json", manifest, task_id="empty")
+            self.assertTrue(row["local_pass_final"])
+            self.assertFalse(row["hidden_oracle_passed"] or row["false_positive"])
+            self.assertEqual(row["stop_reason"], "infrastructure_error")
+            self.assertIsNone(doc["arm_summaries"]["axiom-hole"]["hidden_oracle_pass_rate"])
+
+    def test_vacuous_contract_stops_after_one_real_submission(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "void.ax").write_text("fn impossible(x: Int) -> Int "
+                "requires { x < 0, x > 0 } ensures { result == x } { ?body }", encoding="utf8")
+            (root / "oracle.rs").write_text("", encoding="utf8")
+            manifest = root / "tasks.json"
+            manifest.write_text(json.dumps({"tasks": [dict(id="void", target_function="impossible",
+                file="void.ax", hole_id="body", hidden_oracle="oracle.rs", reference_expr="x")]}), encoding="utf8")
+            _, row, _ = self.replay(["x", "x", "0"], "--tasks-json", manifest, task_id="void")
+            self.assertEqual(row["stop_reason"], "vacuous_contract")
+            self.assertEqual((row["model_calls"], row["strict_submissions"], row["duplicate_candidates"]), (1, 1, 0))
+            self.assertIsNone(row["first_failure"])
+            self.assertFalse(row["local_pass_final"])
+
     def test_compact_marks_obligation_without_a_model_and_preserves_constraints(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

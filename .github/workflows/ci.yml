@@ -301,6 +301,8 @@ jobs:
           from tools.mcp_verify.ci import locked_tools, run_tests
           with locked_tools():
               run_tests("examples/mcp_credit_agent", {
+                  "test_ci.JobGuards.test_build_lock_checked_before_and_after_suite",
+                  "test_ci.JobGuards.test_discovery_requires_complete_success",
                   "test_workflow.CreditLoop.test_real_mcp_rejection_repair_and_host",
                   "test_workflow.CreditLoop.test_external_agent_replay",
                   "test_workflow.CreditLoop.test_pins_are_mandatory",

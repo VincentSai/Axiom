@@ -69,7 +69,9 @@ class BlindSummary(unittest.TestCase):
     def test_partial_runs_keep_spend_and_do_not_turn_into_failed_repairs(self):
         pending = case("t06", [], "not_run", total_tokens=0, cost_usd=0)
         del pending["task_sha256"]
-        batch = trace(case("credit", [False], "interrupted", calls=2, cost_usd=0.03),
+        submission = dict(expression="SECRET", source_sha256="5" * 64)
+        batch = trace(case("credit", [False], "interrupted", calls=2, cost_usd=0.03,
+                           pending_candidate=submission),
                       case("t02", [], "infrastructure_error", calls=1, task_sha256=None,
                            total_tokens=None, cost_usd=None), pending)
         report, md = self.summarize(batch)
@@ -84,6 +86,7 @@ class BlindSummary(unittest.TestCase):
         self.assertIn("—", md)
         self.assertIn("0.03", md)
         self.assertIn("infrastructure_error", md)
+        self.assertNotIn("SECRET", json.dumps(report) + md)
 
     def test_import_once_and_keep_evidence_settings_and_task_versions_separate(self):
         recorded = json.loads((HERE / "observed.json").read_text("utf8"))
@@ -136,6 +139,7 @@ class BlindSummary(unittest.TestCase):
         for change in (dict(case="/SECRET/path"), dict(calls=True), dict(total_tokens=-1),
                        dict(cost_usd=-1), dict(max_rounds=0), dict(agent_sha256="SECRET"),
                        dict(stop_reason="SECRET"), dict(task_sha256=None),
+                       dict(pending_candidate=dict(expression="SECRET", source_sha256="5" * 64)),
                        dict(stop_reason="interrupted"), dict(rounds=[]),
                        dict(rounds=[dict(proof, category="candidate")]),
                        dict(rounds=[dict(proof, failed_obligations=[{"id": "SECRET"}])]),

@@ -33,9 +33,9 @@ from mcp.server.stdio import stdio_server
 server = Server("legacy")
 @server.list_tools()
 async def tools():
-    return [types.Tool(name=name.strip("!"),
+    return [types.Tool(name=name.strip("!?"),
         inputSchema={"type": "object", "properties": {"path": {"type": "string"}},
-                     "required": ["path"], "additionalProperties": False},
+                     "required": ["path"], "additionalProperties": "?" in name},
         annotations=types.ToolAnnotations(readOnlyHint="!" not in name, destructiveHint=False))
         for name in sys.argv[1:]]
 @server.call_tool()
@@ -46,7 +46,7 @@ async def run():
         await server.run(*streams, server.create_initialization_options())
 anyio.run(run)
 """
-    for names in (["verify"], ["other"], ["verify", "verify"], ["verify!"]):
+    for names in (["verify"], ["other"], ["verify", "verify"], ["verify!"], ["verify?"]):
         params = StdioServerParameters(command=sys.executable, args=["-I", "-c", fixture, *names])
         async with stdio_client(params) as streams, ClientSession(*streams) as client:
             await client.initialize()

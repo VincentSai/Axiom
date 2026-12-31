@@ -52,7 +52,7 @@ def validate(row, legacy):
                 and (is_digest(row["agent_sha256"]) or startup_error and row["agent_sha256"] is None))
         require(type(row["max_rounds"]) is int and 1 <= row["max_rounds"] <= 16
                 and calls <= row["max_rounds"])
-    if checks and not legacy:
+    if (checks or "pending_candidate" in row) and not legacy:
         require(is_digest(row["task_sha256"]))
     elif row.get("task_sha256") is not None:
         require(is_digest(row["task_sha256"]))
@@ -68,6 +68,13 @@ def validate(row, legacy):
         if category == "success":
             require(not attempt["failed_obligations"])
     last = checks[-1]["category"] if checks else None
+    if "pending_candidate" in row:
+        pending = row["pending_candidate"]
+        require(not legacy and stop in INCOMPLETE and calls == len(checks) + 1
+                and last in (None, "candidate"))
+        require(isinstance(pending, dict) and set(pending) == {"expression", "source_sha256"}
+                and isinstance(pending["expression"], str) and pending["expression"].strip()
+                and is_digest(pending["source_sha256"]))
     if stop in {"accepted", "host_rejected"}:
         require(last == "success")
     elif stop == "call_budget_exhausted":

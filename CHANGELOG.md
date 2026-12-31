@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Planned for 1.4.2
+- Fixed source updates in `pool solve --apply` and `pool assemble --solutions` to preserve expression precedence. For example, filling `2 * ?term` with `x + 1` now produces `2 * (x + 1)`.
+- Tightened checks for changed source files, incomplete verification results and interrupted provider replies. Reports retain confirmed usage on failed requests and redact credentials.
 - Added opt-in compact repair prompts to `pool solve` and the hole evaluator. Paired reports compare message sizes, usage, strict repairs and host acceptance while keeping incomplete measurements visible.
 - Added Windows and Linux CI jobs for the real MCP stdio workflow, pinned toolchain checks, independent Rust host acceptance and offline evaluation regressions.
 - Extended the [read-only MCP server](tools/mcp_verify/README.md) with toolchain identity, HoleTask extraction, isolated strict candidate checks and per-obligation failure explanations.
