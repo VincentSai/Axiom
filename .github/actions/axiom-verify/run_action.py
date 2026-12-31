@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 SAFE_TAG_RE = re.compile(r"^v?[0-9A-Za-z][0-9A-Za-z._-]*$")
 DEFAULT_REPO = "VincentSai/Axiom"
-DEFAULT_VERSION = "v1.3.2"
+DEFAULT_VERSION = "v1.4.0"
 LATEST_DRIFT_WARNING = (
     "Using `version: 'latest'` floats on the newest Axiom CLI release. "
     "Verification results may drift across CLI releases; pin an explicit release tag "

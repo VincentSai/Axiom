@@ -1,4 +1,4 @@
-# Axiom VS Code Extension (`v1.3.2`)
+# Axiom VS Code Extension (`v1.4.0`)
 
 Built-in LSP client (diagnostics including live `AX003`, hover contracts, Go-to-Definition, Completion, Document Symbols, multi-file `import` support, and comment-preserving formatting), syntax highlighting, editing configuration, and code snippets for **Axiom** (`.ax`) source files, plus editor setup guides for Neovim, Helix, and Zed.
 
@@ -44,13 +44,13 @@ Built-in LSP client (diagnostics including live `AX003`, hover contracts, Go-to-
 **macOS / Linux:**
 
 ```bash
-cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.3.2
+cp -r editors/vscode-axiom ~/.vscode/extensions/axiom-lang-1.4.0
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.3.2"
+Copy-Item -Recurse editors\vscode-axiom "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.4.0"
 ```
 
 Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
@@ -60,13 +60,13 @@ Reload VS Code (`Developer: Reload Window`) and open any `.ax` file.
 **macOS / Linux:**
 
 ```bash
-ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.3.2
+ln -s "$(pwd)/editors/vscode-axiom" ~/.vscode/extensions/axiom-lang-1.4.0
 ```
 
 **Windows (PowerShell, Administrator or Developer Mode):**
 
 ```powershell
-New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.3.2" -Target "$PWD\editors\vscode-axiom"
+New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom-lang-1.4.0" -Target "$PWD\editors\vscode-axiom"
 ```
 
 ### Option 3: Package as a `.vsix` with `vsce`
@@ -74,12 +74,12 @@ New-Item -ItemType SymbolicLink -Path "$env:USERPROFILE\.vscode\extensions\axiom
 ```bash
 cd editors/vscode-axiom
 npx @vscode/vsce package --no-dependencies
-code --install-extension axiom-lang-1.3.2.vsix
+code --install-extension axiom-lang-1.4.0.vsix
 ```
 
 ## Built-in Language Server (`axiom lsp`)
 
-Axiom `v1.3.2` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
+Axiom `v1.4.0` ships a zero-dependency JSON-RPC 2.0 language server over stdio:
 
 - **Fast static diagnostics** on `didOpen` / `didChange` (parse, unresolved holes, duplicate declarations, type errors, and live `AX003` effect violations)
 - **Full Z3 verification** on `didSave` (effect checks, contract violations, vacuity, arithmetic safety, and type invariants)

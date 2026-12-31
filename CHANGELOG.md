@@ -2,9 +2,28 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.3.2` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.4.0` (MSRV Rust `1.82`, Z3 `5.x`).
 
 ## [Unreleased]
+
+## [1.4.0] - 2026-12-31
+
+### Added
+- **Hard-Preflight Token Budgeting & Single-Factor Ablation Suite (`examples/benchmark_hole_eval/`)**: Added `--budget-mode hard-preflight` (default, enforcing prompt preflight checks and provider `max_tokens`/`maxOutputTokens` caps, e.g. `t01_ns_settlement` `rust-monolith` `27,615 <= 30,000` vs. legacy soft-budget `41,655`), single-factor ablation controls (`--disable-v3-context`, `--disable-mul-div-floor-hint`, `--forbid-mul-div-floor`, `--disable-repair-hint`), verbatim `failure_kind`/`reason`/`repair_hint` tracing, `summarize_runs.py`, `t06_split.ax`, `test_protocol.py`, and live redacted `gpt-4o-mini` ablation reports.
+- **Runnable Pure-Function Wasm → TypeScript Demo (`examples/wasm_ts_demo/`)**: Added end-to-end `escrow_ledger.ax` → `axiom emit-rust` + `axiom export-wit --guest-rust` → `wasm32-wasip2` → `jco transpile` → `tsc --noEmit` → `node --test` pipeline, exercised in a dedicated CI job (`examples-and-benchmarks`).
+- **Verification Tooling, Differential Checks & Standard Library Examples**: Added `tools/ordered_differential.py` (`test_ordered_differential.py`), `tools/mcp_verify/` verification MCP server and smoke test, `examples/stdlib/`, `docs/DECIMAL_TYPED_PILOT.md`, `docs/VERIFICATION_MEASUREMENTS.md`, offline `HoleTask` v2 vs. v3 prompt comparator (`examples/benchmark_ab_v13/compare_v2_v3_offline.py`), and atomic 12-asset release + fresh-runner Action verification workflow.
+- **Incremental Editor Diagnostics & Proof Coverage Reporting**: Added `crates/axiom-diagnostics/src/editor.rs` with incremental `axiom lsp` diagnostics refreshes, shared batch analysis, and expanded proof coverage reporting.
+- **Structured Repair Feedback & Healing-Kind Distinction**: Separated syntax/type repair from SMT counterexample repair (`HealFailureKind`, `HealingKind`), improved targeted repair hints, and rejected leaked credentials and incomplete proofs in `axiom-agent-pool`.
+
+### Changed
+- Bumped workspace crate version, VS Code extension version, and pinned GitHub Action default CLI tag to `1.4.0`.
+- Bumped `CURRENT_VERIFICATION_PROFILE` to `axiom-smt-v17-ordered-match-and-wrapped-invariants` (invalidating `v16` and earlier receipts by design).
+
+### Fixed
+- **Ordered `match` Guards, Wrapped-Input Vacuity & Exact Typed Counterexamples**: Emitted ordered `match` branch guards with independent witness paths, enforced vacuity checks on wrapped invariant-bearing inputs (`Option`/`Result`/`Enum`), preserved exact typed counterexamples (`CounterExample::with_types`) bound to their failing obligation, enforced downstream invariants, and eliminated Rust binding-capture hazards in `axiom-transpiler`.
+- **Ubuntu Z3 `4.13.3` `requires_wf` & Seq Lemma Compatibility**: Extended `emit_seq_indexing_lemma_with_guard` for `if/else` (`Bool` `Match`), empty blocks, and bare `Ok`/`Err`/`Some`, added structured `generate_structured_requires_well_formedness_smtlib2` with per-obligation splitting and sound quantifier-free-premise fallback (`weaken_query_to_qf_premises`), and unified `verify_function_in_module` to delegate directly to `verify_function_with_obligations`.
+- **Linux `rustup` Symlink & `wit-bindgen` v0.41 Fixes**: Preserved symlink basenames via `os.path.abspath` in `examples/benchmark_hole_eval/run_eval.py` (`find_rustc_bin`/`find_axiom_bin`), capped provider `max_completion_tokens` (`16384` OpenAI/compat, `8192` Gemini), and resolved `wit-bindgen` v0.41 `E0255` type-import collisions in `crates/axiom-wit`.
+- **Credential-Leak Rejection & Evaluation Outcome Preservation**: Rejected leaked credentials and incomplete proofs across `axiom-agent-pool`, `axiom-parser`, and `tools/mcp_verify/`, and preserved accurate evaluation outcomes across `examples/benchmark_hole_eval/`.
 
 ## [1.3.2] - 2026-12-30
 

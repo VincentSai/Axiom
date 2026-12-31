@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **状态**: `v1.3.2` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **许可**: [MIT](LICENSE)
+> **状态**: `v1.4.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **许可**: [MIT](LICENSE)
 
 ---
 
@@ -49,17 +49,17 @@ fn withdraw(acc: Account, amount: Decimal) -> Account
 | **Agent `?hole` 与自愈** | 一等 `?hole`、隔离 `HoleTask` JSON、通用 `axiom pool solve`（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）、逐条义务反馈 | 非内置 | 非内置 | 手动重试循环 |
 | **显式副作用** | 模块级 `effect` + `with [...]`，禁止 `std::`/`core::`/`alloc::` | 完整 Rust（默认允许 IO/unsafe） | 视方言而定 | 无约束 |
 | **代码生成目标** | Rust、TypeScript `.d.ts`、C `.h`、Rust C-ABI、WIT、Unity C# 双缓冲桥接 | 原生 Rust | C#/Go/JS/Python/Rust/C | 仅宿主语言 |
-| **成熟度与边界** | `v1.3.2` 正式发布；纯无递归子集，Fail-Closed 跳过 `Float` / `List<Float>` / `List<String>` | 活跃且偏生产级 | 成熟、经过广泛检验 | 通用基线 |
+| **成熟度与边界** | `v1.4.0` 正式发布；纯无递归子集，Fail-Closed 跳过 `Float` / `List<Float>` / `List<String>` | 活跃且偏生产级 | 成熟、经过广泛检验 | 通用基线 |
 
 > **坦诚定位**：Axiom 与 Dafny、F*、Kani 等成熟验证框架并立，探索轻量化、面向 LLM 的验证闭环。形式化证明只能保证代码满足**已写明的契约**，无法自动保证契约等同于人类真实业务意图。
 
 ---
 
-## 稳定性与范围 (Stability & Scope 1.3.2)
+## 稳定性与范围 (Stability & Scope 1.4.0)
 
-Axiom `v1.3.2` 提供多文件 `import "path.ax";` 与带别名模块命名空间（`import "path.ax" as Alias;`，两阶段规范化降级）、递归/嵌套/调用点/局部 Record 不变式、带类型前缀的 `Type { ...base, field: val }` 记录更新、`Enum(Record)` 载荷、结构相等 `Record == Record`、原生单态化 `Option<T>` / `Result<T, E>`（含 `Option<List<T>>` / `Result<List<T>, E>`）、基于 Z3 `Seq` 的有界 `List<T>` 与有界 `forall`/`exists` 量词及 `IndexOutOfBounds` 安全检查、双向 `let` 类型传播（`let xs = []; xs`、`let x = Option.None; x`）、独立 SMT-vs-Rust 差分可靠性测试（17 个测试）、持久并行 Z3 批处理验证（~14x 加速，批后执行 SHA-256 完整性校验）、`HoleTask` v3（含 `doc_comment` 提取、可达辅助函数剪枝、`mul_div_floor`）与 `parse_strict_expr` / 保留注释的 `pool solve --apply`、15 题 5 模型真实 LLM 自愈基准套件（[结果](examples/benchmark_llm/README.md)）、等预算 8 题 A/B 对照评测（`Rust + tests` vs. `Axiom + SMT`，[报告](examples/benchmark_ab_v13/REPORT.md)）、`if`-条件边界翻转变异检验（`--max-mutants`）、零 shim 独立 C-ABI 适配器（`--lang rust-adapter`，0 导出模块 Fail-Closed 拒绝）与 `--ts-bigint` TypeScript 绑定、无损注释保留格式化（`axiom fmt` 与 `axiom lsp`，`--check` 归一化 CRLF）、别名感知异步 LSP（`definition`、`completion`、`documentSymbol`、实时 `AX003`）、官方跨平台 GitHub Action（[`action.yml`](action.yml)，默认锁定 `v1.3.2`）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
+Axiom `v1.4.0` 提供多文件 `import "path.ax";` 与带别名模块命名空间（`import "path.ax" as Alias;`，两阶段规范化降级）、递归/嵌套/调用点/局部 Record 不变式、带类型前缀的 `Type { ...base, field: val }` 记录更新、`Enum(Record)` 载荷、结构相等 `Record == Record`、原生单态化 `Option<T>` / `Result<T, E>`（含 `Option<List<T>>` / `Result<List<T>, E>`）、基于 Z3 `Seq` 的有界 `List<T>` 与有界 `forall`/`exists` 量词及 `IndexOutOfBounds` 安全检查、双向 `let` 类型传播（`let xs = []; xs`、`let x = Option.None; x`）、独立 SMT-vs-Rust 差分可靠性测试（17 个测试）、持久并行 Z3 批处理验证（~14x 加速，批后执行 SHA-256 完整性校验）、`HoleTask` v3（含 `doc_comment` 提取、可达辅助函数剪枝、`mul_div_floor`）与 `parse_strict_expr` / 保留注释的 `pool solve --apply`、15 题 5 模型真实 LLM 自愈基准套件（[结果](examples/benchmark_llm/README.md)）、等预算 8 题 A/B 对照评测（`Rust + tests` vs. `Axiom + SMT`，[报告](examples/benchmark_ab_v13/REPORT.md)）、`if`-条件边界翻转变异检验（`--max-mutants`）、零 shim 独立 C-ABI 适配器（`--lang rust-adapter`，0 导出模块 Fail-Closed 拒绝）与 `--ts-bigint` TypeScript 绑定、无损注释保留格式化（`axiom fmt` 与 `axiom lsp`，`--check` 归一化 CRLF）、别名感知异步 LSP（`definition`、`completion`、`documentSymbol`、实时 `AX003`）、官方跨平台 GitHub Action（[`action.yml`](action.yml)，默认锁定 `v1.4.0`）、可离线审计的 `ProofCertificate` 规范（`1.0.0`）、SARIF 2.1.0 CI 输出（规则 `AX001`–`AX009`）、求解器 SHA-256 摘要锁定（`--pin-solver-sha256`），以及明确的 Rust MSRV `1.82` 与 Z3 `5.x` 依赖。验证收据严格绑定至 `CURRENT_VERIFICATION_PROFILE`（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）——未来若修改 SMT 编码语义，将按设计递增 Profile 并使旧收据失效。
 
-`1.3.2` 有意聚焦于**纯函数、无递归、无 `Float` 的确定性核心**：IEEE-754 `Float`、`List<Float>`、`List<String>` 与递归/暂不支持载荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，未附契约的 `effect` 外壳与宿主 `effect` 实现位于 SMT 证明边界之外。
+`1.4.0` 有意聚焦于**纯函数、无递归、无 `Float` 的确定性核心**：IEEE-754 `Float`、`List<Float>`、`List<String>` 与递归/暂不支持载荷的 `Enum` 一律 Fail-Closed 返回 `Skipped`，未附契约的 `effect` 外壳与宿主 `effect` 实现位于 SMT 证明边界之外。
 
 ---
 
@@ -120,11 +120,11 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 将官方复合 Action（[`action.yml`](action.yml)，[文档](docs/GITHUB_ACTION.md)）接入任意工作流，即可获得 Fail-Closed Z3 验证、变异检验、`ProofCertificate` 审计与 SARIF 2.1.0 Code Scanning 上传：
 
 ```yaml
-- uses: VincentSai/Axiom@v1.3.2
+- uses: VincentSai/Axiom@v1.4.0
   with:
     paths: |
       src/core/ledger.ax
-    version: 'v1.3.2'
+    version: 'v1.4.0'
     strict: 'true'
     check-contract-strength: 'true'
     fail-on-weak: 'true'
@@ -133,7 +133,7 @@ cargo run -p axiom-cli -- fmt path/to/my_module.ax
 
 ### 接入任意 LLM (`axiom pool solve`)
 
-Axiom `v1.3.2` 以**零新增 Rust 依赖**直接接入云端或本地大模型（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）。所有 LLM 生成的表达式均被视为**完全不可信输入**，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）：
+Axiom `v1.4.0` 以**零新增 Rust 依赖**直接接入云端或本地大模型（`openai`、`anthropic`、`gemini`、`ollama`、`openai-compat`、`codex`、`mock`）。所有 LLM 生成的表达式均被视为**完全不可信输入**，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）：
 
 ```bash
 # OpenAI（默认 gpt-4o-mini，读取 OPENAI_API_KEY 或 AXIOM_LLM_API_KEY）
@@ -205,7 +205,7 @@ Agent 闭环: Architect (?hole 骨架) -> Worker (表达式填洞) -> Verify -> 
 ## IDE 扩展与 Agent 技能
 
 - **内置语言服务器 (`axiom lsp`)**：基于 stdio 的零依赖 JSON-RPC 2.0 服务，支持打开/编辑时快速静态诊断、保存时完整 Z3 验证与实时 `AX003` 效应诊断、含契约/不变式/效应的悬停提示、无损保留注释的文档格式化、跳转定义（go-to-definition）、代码补全（completion）、文档符号（document symbols）以及多文件 `import` 支持。Neovim、Helix、Zed 与 VS Code 的即用配置见 [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md)。
-- **VS Code 扩展**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安装或打包为 `.vsix`（`v1.3.2`，`vsce package --no-dependencies`），内置**零依赖 LSP 客户端**（`extension.js` + `lsp_client.js`，自动拉起 `axiom lsp` 提供诊断、悬停契约、保留注释的格式化、跳转定义、代码补全、文档符号及多文件 `import` 支持），并提供 `.ax` TextMate 语法高亮、括号/注释配置以及 **8 个代码片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
+- **VS Code 扩展**（[`editors/vscode-axiom/`](editors/vscode-axiom/README.md)）：已可本地安装或打包为 `.vsix`（`v1.4.0`，`vsce package --no-dependencies`），内置**零依赖 LSP 客户端**（`extension.js` + `lsp_client.js`，自动拉起 `axiom lsp` 提供诊断、悬停契约、保留注释的格式化、跳转定义、代码补全、文档符号及多文件 `import` 支持），并提供 `.ax` TextMate 语法高亮、括号/注释配置以及 **8 个代码片段**（`fn-contract`、`type-inv`、`ghost-fn`、`enum-match`、`effect-fn`、`hole`、`effect-def`、`enum-def`）。
 - **Agent 技能包**（[`skills/README.md`](skills/README.md)）：面向编码 Agent 的开箱即用工作流：
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — 端到端 Architect → Worker → Verify → Healer 流水线
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — 两阶段人机协同契约评审与填洞
@@ -217,7 +217,7 @@ Agent 闭环: Architect (?hole 骨架) -> Worker (表达式填洞) -> Verify -> 
 
 ## 坦诚边界与可信计算基 (TCB)
 
-Axiom `v1.3.2` 明确披露其可信边界。在依赖证明结果前请清楚以下范围（完整说明见 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
+Axiom `v1.4.0` 明确披露其可信边界。在依赖证明结果前请清楚以下范围（完整说明见 [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)）：
 
 - **Fail-Closed 跳过 `Float`**：IEEE-754 浮点不能由 Z3 的 `Real` 理论健全建模。凡带契约且传递受 `Float` 污染的函数返回 `Skipped`（在 `axiom verify` 中失败）。请对精确计算使用定点 `Decimal`（`0.0d`，`i64` 微元）；混用 `Decimal` 与 `Float` 会报 `TypeError`。
 - **仅支持非递归 `Enum` 与受支持 `List<T>` 载荷**：包含递归环、`Float`、`String` 或其他暂不支持载荷类型的 `Enum`，以及 `List<Float>` 与 `List<String>`，均会以 Fail-Closed 方式跳过，绝不发出不健全的 SMT 编码。
@@ -233,5 +233,5 @@ Axiom `v1.3.2` 明确披露其可信边界。在依赖证明结果前请清楚�
 
 - **贡献指南**：本地环境搭建、CI 门禁与契约锁定规则见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - **Agent 操作规范**：仓库命令、工程硬规则与 Crate 地图见 [AGENTS.md](AGENTS.md)。
-- **变更日志**：版本发布记录（`v1.3.2`，验证 Profile `v16`）见 [CHANGELOG.md](CHANGELOG.md)。
+- **变更日志**：版本发布记录（`v1.4.0`，验证 Profile `v17`）见 [CHANGELOG.md](CHANGELOG.md)。
 - **开源许可**：采用 [MIT License](LICENSE)。
