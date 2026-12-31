@@ -1286,6 +1286,11 @@ fn seq_indexing_lemma_emitted_for_if_and_bare_ok_push() {
         res.is_proved(),
         "expected register_account Proved, got {res:?}, obs={obs:?}"
     );
+    let mod_res = verify_function_in_module(func, &module);
+    assert!(
+        mod_res.is_proved(),
+        "expected verify_function_in_module(register_account) Proved, got {mod_res:?}"
+    );
 }
 
 #[test]

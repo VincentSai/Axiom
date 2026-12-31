@@ -196,83 +196,10 @@ pub fn function_has_unsound_float_contract(func: &FunctionDecl, module: Option<&
 }
 
 /// Verifies a function using full module context for record flattening and pure function calls.
+/// Delegates directly to [`verify_function_with_obligations`] so all callers (including `axiom-db`
+/// CAS commit verification) share identical per-obligation isolation and QF-premise fallbacks.
 pub fn verify_function_in_module(func: &FunctionDecl, module: &Module) -> SmtResult {
-    if smtlib2::is_uncontracted_ghost_helper(func, module) {
-        return SmtResult::Skipped("ghost helper function has no standalone contract".into());
-    }
-    if let Some(skip_reason) = obligations::check_verification_preconditions(func, module) {
-        return SmtResult::Skipped(skip_reason);
-    }
-
-    if let Some(z3_path) = find_z3_executable() {
-        // [Round 20 P1 Spec 3]: 构造只读内容寻址密封沙箱副本，彻底消除 TOCTOU
-        let sealed_solver = match SealedSolverBinary::seal_from_path(&z3_path) {
-            Ok(sealed) => sealed,
-            Err(e) => return SmtResult::Unknown(format!("failed to seal solver binary: {e}")),
-        };
-
-        let structured = match generate_structured_smtlib2_with_module(func, Some(module)) {
-            Ok(res) => res,
-            Err(err) => {
-                return SmtResult::Skipped(format!("SMT encoding unsupported: {err}"));
-            }
-        };
-
-        // P0: Precondition Well-Formedness Check (Well-defined specification before assumption)
-        match obligations::check_requires_well_formedness_with_runner(
-            func,
-            Some(module),
-            &mut |q| run_z3_query(&sealed_solver.sealed_path, q),
-        ) {
-            Ok(Some(Z3Result::Sat(ce))) => {
-                return SmtResult::CounterExample(ce.with_types(func, Some(module)))
-            }
-            Ok(Some(Z3Result::Unknown(reason))) => return SmtResult::Unknown(reason),
-            Ok(Some(Z3Result::Unsat)) | Ok(None) => {}
-            Err(e) => {
-                return SmtResult::Unknown(format!("well-formedness check solver error: {e}"))
-            }
-        }
-
-        // P0: Precondition Satisfiability Check (Vacuity Prevention)
-        // 绑定密封沙箱副本执行
-        if let Err(vacuity_err) =
-            check_precondition_vacuity_fail_closed(&sealed_solver.sealed_path, func, Some(module))
-        {
-            return vacuity_err;
-        }
-
-        let num_obligations = structured.obligations.len();
-        return match obligations::query_with_match_witnesses(&structured, &mut |q| {
-            run_z3_query(&sealed_solver.sealed_path, q)
-        })
-        .0
-        {
-            Ok(Z3Result::Unsat) => {
-                // 复核密封沙箱副本完整性
-                if !sealed_solver.verify_post_integrity() {
-                    SmtResult::Unknown(
-                        "TOCTOU integrity check failed: sealed solver binary modified during verification"
-                            .into(),
-                    )
-                } else {
-                    SmtResult::Proved {
-                        solver: "Microsoft Z3 (SMT-LIB2)".into(),
-                        solver_path: Some(sealed_solver.source_path.to_string_lossy().to_string()),
-                        solver_sha256: Some(sealed_solver.sha256),
-                        version: sealed_solver.version,
-                        obligations_checked: num_obligations,
-                    }
-                }
-            }
-            Ok(Z3Result::Sat(ce)) => SmtResult::CounterExample(ce.with_types(func, Some(module))),
-            Ok(Z3Result::Unknown(reason)) => SmtResult::Unknown(reason),
-            Err(err) => SmtResult::Unknown(format!("Z3 solver error: {err}")),
-        };
-    }
-
-    let ctx = internal_solver::SolverContext::from_module(module);
-    internal_solver::verify_with_internal_solver_context(func, Some(&ctx))
+    verify_function_with_obligations(func, module).0
 }
 
 /// Verifies a function explicitly using the Z3 solver via SMT-LIB2 pipe.
