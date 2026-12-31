@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **Status**: `v1.4.0` · **MSRV**: Rust `1.82` · **Z3**: `5.x` · **Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **License**: [MIT](LICENSE)
+> **Status**: `v1.4.2` (unreleased source tree) · **Rust stable** · **Z3**: `5.x` · **Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **License**: [MIT](LICENSE)
 
 ---
 
@@ -49,17 +49,21 @@ In 17 lines, Axiom enforces immutable records, exact fixed-point `Decimal` (`0.0
 | **Agent `?hole` synthesis & self-healing** | First-class `?hole`, isolated `HoleTask` JSON, universal `axiom pool solve` (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`), per-obligation feedback | Not built in | Not built in | Manual retry loop |
 | **Explicit side effects** | Module `effect` declarations + `with [...]`; forbids `std::`/`core::`/`alloc::` | Full Rust (unsafe/IO allowed unless restricted) | Pure / effectful depending on dialect | Unconstrained |
 | **Codegen targets** | Rust, TypeScript `.d.ts`, C `.h`, Rust C-ABI, WIT, Unity C# double-buffer bridge | Native Rust binary/crate | C#/Go/JS/Python/Rust/C extraction | Host language only |
-| **Maturity & caveats** | `v1.4.0` release; pure non-recursive subset, fail-closed `Float` / `List<Float>` / `List<String>` skip | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
+| **Maturity & caveats** | Pure, non-recursive subset with fail-closed checks for `Float`, `List<Float>` and `List<String>` | Active, production-leaning verifier for Rust | Mature, battle-tested research/industry systems | Universal baseline |
 
 > **Honest framing**: Axiom explores a lightweight, LLM-friendly verification loop alongside mature verifiers like Dafny, F*, and Kani. Formal proof only guarantees compliance with the **written** contract — not that the contract matches human intent.
 
 ---
 
-## Stability & Scope (1.4.0)
+## Stability & Scope (1.4.2)
 
-Axiom `v1.4.0` ships a stable CLI workflow, multi-file `import "path.ax";` and aliased module namespaces (`import "path.ax" as Alias;` with 2-pass canonical lowering), recursive/nested/call-site/local Record invariants, type-prefixed `Type { ...base, field: val }` record updates, `Enum(Record)` payloads, structural `Record == Record` equality, native monomorphized `Option<T>` / `Result<T, E>` (including `Option<List<T>>` / `Result<List<T>, E>`), bounded `List<T>` via Z3 `Seq` with bounded `forall`/`exists` quantifiers and `IndexOutOfBounds` safety checks, bidirectional `let` type propagation (`let xs = []; xs`, `let x = Option.None; x`), independent SMT-vs-Rust differential soundness testing (17 tests), persistent parallel Z3 batch verification (~14x speedup with post-batch SHA-256 integrity checks), `HoleTask` v3 with `doc_comment` extraction, reachable-helper pruning, `mul_div_floor`, `parse_strict_expr`, and comment-preserving `pool solve --apply`, a real 15-task 5-model LLM self-healing benchmark suite ([results](examples/benchmark_llm/README.md)), a budget-matched 8-task A/B evaluation (`Rust + tests` vs. `Axiom + SMT`, [report](examples/benchmark_ab_v13/REPORT.md)), `if`-condition falsification (`--max-mutants`), standalone zero-shim C-ABI adapters (`--lang rust-adapter`, failing closed on 0-export modules) and `--ts-bigint` TypeScript bindings, lossless comment-preserving formatting (`axiom fmt` & `axiom lsp`, CRLF-normalized `--check`), async alias-aware LSP (`definition`, `completion`, `documentSymbol`, live `AX003`), the official cross-platform GitHub Action ([`action.yml`](action.yml), pinned to `v1.4.0`), offline-auditable `ProofCertificate` schema (`1.0.0`), SARIF 2.1.0 CI output (`AX001`–`AX009`), solver SHA-256 pinning (`--pin-solver-sha256`), and explicit Rust MSRV `1.82` with Z3 `5.x`. Verification receipts remain strictly bound to `CURRENT_VERIFICATION_PROFILE` (`axiom-smt-v17-ordered-match-and-wrapped-invariants`) — future SMT encoding changes will bump the profile and invalidate stale receipts by design.
+- **Modules** support multi-file `import "path.ax";` or `import "path.ax" as Alias;` with two-pass name resolution. Record invariants apply to nested records, local bindings, call arguments and results. Axiom supports `Type { ...base, field: val }` updates, `Enum(Record)` payloads and structural `Record == Record` equality.
+- **Monomorphized types** such as `Option<T>` and `Result<T, E>` can wrap bounded lists. Z3 `Seq` models `List<T>` with bounded `forall`/`exists` and `IndexOutOfBounds` checks. Bidirectional inference handles `let xs = []; xs` and `let x = Option.None; x`. The [changelog](CHANGELOG.md) records the 17 SMT-vs-Rust differential tests and the historical ~14× speedup from persistent parallel Z3 batches with post-batch SHA-256 checks.
+- **`HoleTask` v3** includes `doc_comment` and reachable helpers. Axiom supports `mul_div_floor` and checks candidate syntax with `parse_strict_expr`. Both `pool solve --apply` and `pool assemble --solutions` preserve expression precedence when patching source. Filling `2 * ?term` with `x + 1` produces `2 * (x + 1)`.
+- **`axiom fmt` and `axiom lsp`** preserve comments. The formatter normalizes CRLF for `--check`. The async LSP understands import aliases and supports definition, completion, document symbols and live `AX003` diagnostics. Generate TypeScript bindings with `--ts-bigint` or standalone C-ABI adapters with `--lang rust-adapter`, which rejects modules with no exports.
+- The **[GitHub Action](action.yml)** supports mutation checks including `if` condition flips (`--max-mutants`), offline `ProofCertificate` audits (schema `1.0.0`), SARIF 2.1.0 (`AX001`–`AX009`) and Z3 pinning (`--pin-solver-sha256`). The verification profile stays at `v17`. Changes to SMT encoding semantics require a new `CURRENT_VERIFICATION_PROFILE` and invalidate older receipts.
 
-By design, `1.4.0` intentionally targets a **pure, non-recursive, `Float`-free core**: IEEE-754 `Float`, `List<Float>`, `List<String>`, and recursive/unsupported `Enum` payloads fail closed as `Skipped`, and uncontracted `effect` shells / host `effect` implementations stay outside the SMT proof boundary unless contracts are attached.
+The verifier targets a **pure, non-recursive core**. IEEE-754 `Float`, `List<Float>`, `List<String>` and unsupported or recursive `Enum` payloads fail closed as `Skipped`, which fails verification for contracted functions. Uncontracted effect wrappers and host implementations are outside the proof boundary.
 
 ---
 
@@ -77,7 +81,7 @@ Axiom verifies its own fail-closed verification, emit, and certificate-audit gat
 
 ## 60-Second Quickstart
 
-**Prerequisites**: Rust (stable, MSRV `1.82`) and Z3 `5.x` on `PATH` (see [CONTRIBUTING.md](CONTRIBUTING.md#installing-z3) for install commands).
+Run these commands from the root of a **source checkout**. The binary archives omit `examples/` and `tools/mcp_verify/`. Build with the current stable Rust toolchain and put [Z3 `5.x`](CONTRIBUTING.md#installing-z3) on `PATH`. The workspace declares Rust `1.82`, but resolving `clap 4.6.10` for the CLI requires Rust `1.85` or newer.
 
 ```bash
 # 1. Check toolchain health & sealed Z3 SHA-256 provenance (optionally add --pin-solver-sha256 <hex>)
@@ -100,9 +104,9 @@ cargo run -p axiom-cli -- audit-cert release_gate.cert.json --require-strong
 # (Optional) Emit SARIF 2.1.0 (rules AX001–AX009) for GitHub Code Scanning / CI
 cargo run -p axiom-cli -- verify examples/escrow_ledger.ax --strict --format sarif
 
-# 3. Extract a ?hole task (HoleTask v3) and run the built-in self-healing loop (use --apply to patch in place)
+# 3. Extract a HoleTask v3 and try a strict repair offline. Add --apply to edit the source.
 cargo run -p axiom-cli -- extract-holes examples/hole_quickstart.ax
-cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --apply
+cargo run -p axiom-cli -- pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --strict --feedback-mode compact --json
 
 # 4. Emit verified Rust, TypeScript FFI declarations (--ts-bigint), standalone C-ABI adapter, and WIT
 cargo run -p axiom-cli -- emit-rust examples/escrow_ledger.ax -o escrow_ledger.rs
@@ -113,12 +117,26 @@ cargo run -p axiom-cli -- export-wit examples/escrow_ledger.ax
 # 5. Format .ax files while preserving 100% of // and /* ... */ comments, blank lines,
 #    declaration order, and idiomatic if/else (pass --canonical-ast for comment-free AST projection)
 cargo run -p axiom-cli -- fmt examples/escrow_ledger.ax --check
-cargo run -p axiom-cli -- fmt path/to/my_module.ax
+# cargo run -p axiom-cli -- fmt path/to/my_module.ax
 ```
+
+### Repair a hole offline
+
+In step 3, the mock agent tries `x` first. Z3 finds a negative input, and the mock agent submits a corrected expression. The default `--feedback-mode full` and opt-in `compact` use the same first prompt and proof rules. Only the follow-up prompts change. `--max-steps` limits model calls. Repeated rejected expressions in the same context count as calls even when Axiom skips resubmission. Inspect `stop_reason`, `model_calls`, `strict_submissions` and `prompt_bytes` in the JSON report.
+
+To try an external agent, follow the [toolchain setup](examples/mcp_credit_agent/README.md#set-up-once) to pin Axiom and Z3. With Python 3.12, the MCP SDK and Node.js 24 installed, run this from the repository root with a fresh output path.
+
+```sh
+python examples/mcp_credit_agent/blind.py --lock target/credit.lock.json --case credit --out target/credit-blind.json
+```
+
+The [read-only MCP server](tools/mcp_verify/README.md) exposes `solver_info`, `extract_holes`, `check_candidate`, `explain_failure` and `verify`. A candidate proof covers one hole. The host reassembles the module, verifies it with its imports and runs independent Rust tests. Use `--case all` for [all five blind tasks](examples/mcp_credit_agent/README.md#blind-generation). The bundled agent uses local rules and needs no model key.
+
+The [feedback comparison](examples/benchmark_hole_eval/README.md#compare-repair-feedback) separates offline replay estimates from provider usage, strict proofs and host acceptance. The evaluator's default `hard-preflight` estimates prompt tokens and limits requested output. Actual usage and costs can exceed the target. Offline replay tests the workflow and provides no measure of model accuracy.
 
 ### GitHub Action (CI Gate)
 
-Drop the official composite action ([`action.yml`](action.yml), [guide](docs/GITHUB_ACTION.md)) into any workflow for fail-closed Z3 verification, mutation falsification, `ProofCertificate` auditing, and SARIF 2.1.0 Code Scanning uploads:
+The example pins the Action and CLI to the last tagged release, `v1.4.0`. To test this checkout of Axiom at the workflow root, use `uses: ./` with `version: source` after checkout. See the [Action guide](docs/GITHUB_ACTION.md) for verification, mutation testing, certificate audits and SARIF uploads.
 
 ```yaml
 - uses: VincentSai/Axiom@v1.4.0
@@ -132,9 +150,9 @@ Drop the official composite action ([`action.yml`](action.yml), [guide](docs/GIT
     upload-sarif: 'true'
 ```
 
-### Plug In Any LLM (`axiom pool solve`)
+### Optional model providers (`axiom pool solve`)
 
-Axiom `v1.4.0` connects directly to cloud or local LLMs with **zero new Rust dependencies** (`openai`, `anthropic`, `gemini`, `ollama`, `openai-compat`, `codex`, `mock`). Every model-generated expression is treated as **completely untrusted** and must pass the same Z3 formal proof + fail-closed CAS gate (`--strict`):
+The examples below use an `axiom` binary on `PATH`. Cloud requests may incur charges. Axiom connects to these providers without adding Rust dependencies. Use `--strict` to require a Z3 proof before accepting a generated expression.
 
 ```bash
 # OpenAI (default: gpt-4o-mini, uses OPENAI_API_KEY or AXIOM_LLM_API_KEY)
@@ -158,6 +176,8 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 ---
 
 ## Showcase Examples
+
+The benchmark rows below report historical runs. Their linked reports describe the models, tasks and budgets used.
 
 | Example | Domain | Highlights |
 | :--- | :--- | :--- |
@@ -207,7 +227,7 @@ Additional documentation:
 ## IDE & Agent Skills
 
 - **Built-in Language Server (`axiom lsp`)**: Zero-dependency JSON-RPC 2.0 server over stdio with fast static diagnostics on open/change, full Z3 verification and live `AX003` effect diagnostics on save, hover with contracts/invariants/effects, lossless comment-preserving formatting, go-to-definition, completion, document symbols, and multi-file `import` support. Ready-to-copy configs for Neovim, Helix, Zed, and VS Code are in [`editors/vscode-axiom/README.md`](editors/vscode-axiom/README.md).
-- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.4.0`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, comment-preserving formatting, go-to-definition, completion, document symbols, and multi-file `import` support), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
+- **VS Code extension** ([`editors/vscode-axiom/`](editors/vscode-axiom/README.md)): Ready to install locally or package as a `.vsix` (`v1.4.2`, `vsce package --no-dependencies`) with a **zero-dependency built-in LSP client** (`extension.js` + `lsp_client.js` launching `axiom lsp` for diagnostics, hover contracts, comment-preserving formatting, go-to-definition, completion, document symbols, and multi-file `import` support), TextMate syntax highlighting for `.ax` files, bracket/comment configuration, and **8 snippets** (`fn-contract`, `type-inv`, `ghost-fn`, `enum-match`, `effect-fn`, `hole`, `effect-def`, `enum-def`).
 - **Agent skills** ([`skills/README.md`](skills/README.md)): Drop-in workflows for coding agents:
   - [`skills/axiom-pipeline/SKILL.md`](skills/axiom-pipeline/SKILL.md) — end-to-end Architect → Worker → Verify → Healer pipeline
   - [`skills/axiom-interactive/SKILL.md`](skills/axiom-interactive/SKILL.md) — two-stage human-in-the-loop contract review and hole filling
@@ -219,7 +239,7 @@ Additional documentation:
 
 ## Honest Boundaries & TCB
 
-Axiom `v1.4.0` is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
+Axiom is explicit about its trust boundaries. Know them before relying on a proof (full details in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
 
 - **Fail-closed `Float` skip**: IEEE-754 `Float` is not soundly modeled by Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `Skipped` (and fail `axiom verify`). Use fixed-point `Decimal` (`0.0d`, `i64` micros) for exact contracted math; mixing `Decimal` and `Float` is a `TypeError`.
 - **Non-recursive `Enum` & bounded `List<T>` payloads only**: `Enum` definitions with recursive cycles, `Float`, `String`, or other unsupported payload sorts — as well as `List<Float>` and `List<String>` — are skipped fail-closed rather than emitting unsound SMT encodings.
@@ -235,5 +255,5 @@ Axiom `v1.4.0` is explicit about its trust boundaries. Know them before relying 
 
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI gates, and contract-lock rules.
 - **Agent operating rules**: See [AGENTS.md](AGENTS.md) for repository commands, hard engineering rules, and the workspace crate map.
-- **Changelog**: See [CHANGELOG.md](CHANGELOG.md) for release history (`v1.4.0`, verification profile `v17`).
+- See the [changelog](CHANGELOG.md) for changes since `v1.4.0`, including those originally planned for `v1.4.1` and now included in `v1.4.2`.
 - **License**: Released under the [MIT License](LICENSE).

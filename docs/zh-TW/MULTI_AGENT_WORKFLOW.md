@@ -34,13 +34,15 @@ graph TD
 ```
 
 ### 核心特性：
-1. **無重名衝突**：函數在底層的唯一識別碼是其 AST 的 Hash（如 `#fn_992a`）。使用者看到的名稱只是一個 Alias（標籤）。如果兩個 Agent 同時寫了一個叫 `calculate_fee` 的函數，它們會被儲存為不同的 Hash，互不覆蓋。
-2. **結構化合併與減少衝突**：代碼提交是向 AST 圖譜中追加新的不可變節點。合併時只需要合併圖譜的根引用（Root Ref），不存在文字行的交錯衝突。
-3. **確定性函數級快取**：以不可變 AST 的 SHA-256 Hash 作為鍵值，實現精確的語意級編譯與驗證快取。
+1. **區分版本**。兩個名為 `calculate_fee` 的函式可以因 AST 不同而有不同的雜湊值。單一模組內仍禁止函式重名。
+2. **三方合併**。Axiom 可以合併互不影響的變更。對同一定義所做的互斥修改可能觸發衝突報告。
+3. **重用證明**。僅憑 AST 雜湊值無法確認證明仍然有效。任務池還會依目前的驗證設定檢查收據。
 
 ---
 
 ## 3. 多 Agent 並發協作標準作業程序 (SOP)
+
+下圖展示一種可行的排程方式。T08 離線測試分批平行提交預先準備的候選，線上評測則逐一為各個洞產生候選。兩者都沒有測量六個 Agent 並行帶來的加速效果。
 
 ```mermaid
 sequenceDiagram
@@ -67,32 +69,34 @@ sequenceDiagram
     ASTDB->>Engine: 3. 自動組裝完整 AST 圖譜
     Engine->>Engine: 4. 執行 SMT 契約求解與型別檢查
     alt 驗證發現反例 (Bug)
-        Engine-->>W1: 發送反例輸入: amount=0.00001 (浮點精度下溢)
+        Engine-->>W1: 回傳反例輸入 balance=100, amount=101
         W1->>W1: 依據反例自修正
         W1->>ASTDB: 重新提交修復節點 (Hash: #fn_w1_90)
     else 驗證完全通過
-        Engine->>ASTDB: 標記為 Verified Release
+        Engine->>ASTDB: 記錄模組驗證結果
     end
 ```
 
 ---
 
-## 4. 自動反例自癒協定 (Auto-Healing with Counter-Examples)
+## 4. 有限次數的自動修復
 
-當 Worker Agent 填入的代碼違反了 `requires` 或 `ensures` 契約時，Axiom 編譯器不會僅拋出一串文字錯誤，而是回傳 **SMT 求解出的精確反例**：
+### 4.1 在本機執行 `pool solve`
 
-```json
-{
-  "status": "ContractViolation",
-  "hole_id": "transfer_implementation",
-  "violated_clause": "ensures: result.balance >= 0.0",
-  "counter_example": {
-    "from_user": { "balance": "100.00" },
-    "amount": "100.01"
-  },
-  "diagnosis": "When amount > balance, execution path reaches deduction without throwing InsufficientBalance error.",
-  "suggested_action": "Add an explicit branch checking `amount <= from_user.balance` before updating state."
-}
+從儲存庫根目錄執行以下命令。內建的 `mock` 引擎提供固定的候選式，由本機 Z3 驗證，無需連接模型服務。
+
+```sh
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --feedback-mode compact --strict --json
 ```
 
-Agent 收到此 JSON 後，可在單次迭代內直接定位邊界條件漏洞並精準修復。
+在[絕對值範例](../../examples/hole_quickstart.ax)中，第一次提出的 `x` 在負數輸入下違反後置條件。第二次提出的 `match x < 0 { true => -x, false => x }` 在指定輸入範圍內通過證明。其他任務可能用盡呼叫次數或提前停止。
+
+- `--max-steps` 包含首次呼叫。預設回饋為 `full`，`compact` 只縮短後續提示。每次最多傳回四個反例。請按證明義務分別讀取 `history[].failed_obligations[].outcome.Failed.counter_example_exact`，保留整數與定點微元的十進位字串。
+- 在同一次求解、同一驗證環境下，重複的已拒絕 AST 不會再次提交。用 `model_calls`、`strict_submissions` 和 `duplicate_candidates` 區分呼叫、提交與重複候選式。`stop_reason` 為 `success`、`call_budget_exhausted`、`stalled`、`vacuous_contract` 或 `infrastructure_error`。
+- 加上 `--apply` 即可在驗證成功後將表達式寫回原始檔。上述命令省略了這個選項，範例檔案會維持原樣。
+
+### 4.2 外部 Agent 與驗收
+
+[唯讀 MCP 服務](../../tools/mcp_verify/README.md)透過 `solver_info` 回報工具身分，透過 `extract_holes` 擷取任務。`check_candidate` 與 `explain_failure` 各自重新驗證單一候選式，後者另按證明義務提供診斷。候選式通過後，由[獨立主機程式](../../examples/mcp_credit_agent/README.md)依原始契約重新組裝，嚴格驗證入口模組與匯入的模組，再測試產生的 Rust。
+
+[配對評測](../../examples/benchmark_hole_eval/README.md#compare-repair-feedback)比較 `full` 與 `compact` 時，依相同任務、首次拒絕、工具鏈、預算與輪次配對。嚴格驗證通過的修復與主機驗收分別計數。`prompt_bytes` 統計 UTF-8 位元組，服務提供者未回報用量時，對應的 Token 欄位為 `null`。[四組離線重播](../../examples/benchmark_hole_eval/README.md#paired-mul_div_floor-ablation)分別控制是否提示及允許呼叫 `mul_div_floor`。重播只能檢驗流程，無法推論模型表現或實際費用。

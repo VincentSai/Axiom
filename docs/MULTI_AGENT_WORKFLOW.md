@@ -34,13 +34,15 @@ graph TD
 ```
 
 ### 核心特性：
-1. **无重名冲突**：函数在底层的唯一标识符是其 AST 的 Hash（如 `#fn_992a`）。用户看到的名称只是一个 Alias（标签）。如果两个 Agent 同时写了一个叫 `calculate_fee` 的函数，它们会被存储为不同的 Hash，互不覆盖。
-2. **结构化合并与减少冲突**：代码提交是向 AST 图谱中追加新的不可变节点。合并时只需要合并图谱的根引用（Root Ref），不存在文本行的交错冲突。
-3. **确定性函数级缓存**：以不可变 AST 的 SHA-256 Hash 作为键值，实现精确的语义级编译与验证缓存。
+1. **区分版本**。两个名为 `calculate_fee` 的函数可以因 AST 不同而有不同的哈希值。一个模块内仍然禁止函数重名。
+2. **三路合并**。Axiom 可以合并互不影响的修改。对同一定义的互斥修改可能触发冲突报告。
+3. **复用证明**。仅凭 AST 哈希值无法确认已有证明有效。任务池还要按当前验证配置检查收据。
 
 ---
 
 ## 3. 多 Agent 并发协作标准作业流程 (SOP)
+
+下图展示一种可行的调度方式。T08 离线测试分批并行提交预先准备的候选，在线评测则逐个洞生成候选。两者都没有测量六个 Agent 并发带来的加速。
 
 ```mermaid
 sequenceDiagram
@@ -67,35 +69,37 @@ sequenceDiagram
     ASTDB->>Engine: 3. 自动组装完整 AST 图谱
     Engine->>Engine: 4. 执行 SMT 契约求解与类型检查
     alt 验证发现反例 (Bug)
-        Engine-->>W1: 发送反例输入: amount=0.00001 (浮点精度下溢)
+        Engine-->>W1: 发送反例输入 balance=100, amount=101
         W1->>W1: 根据反例自修正
         W1->>ASTDB: 重新提交修复节点 (Hash: #fn_w1_90)
     else 验证完全通过
-        Engine->>ASTDB: 标记为 Verified Release
+        Engine->>ASTDB: 记录模块验证结果
     end
 ```
 
 ---
 
-## 4. 自动反例自愈协议 (Auto-Healing with Counter-Examples)
+## 4. 有限次数的自动修复
 
-当 Worker Agent 填充的代码违反了 `requires` 或 `ensures` 契约时，Axiom 编译器不会仅仅抛出一串文字错误，而是返回 **SMT 求解出的精确反例**：
+### 4.1 在本地运行 `pool solve`
 
-```json
-{
-  "status": "ContractViolation",
-  "hole_id": "transfer_implementation",
-  "violated_clause": "ensures: result.balance >= 0.0",
-  "counter_example": {
-    "from_user": { "balance": "100.00" },
-    "amount": "100.01"
-  },
-  "diagnosis": "When amount > balance, execution path reaches deduction without throwing InsufficientBalance error.",
-  "suggested_action": "Add an explicit branch checking `amount <= from_user.balance` before updating state."
-}
+从仓库根目录运行以下命令。内置 `mock` 引擎给出固定候选，Z3 在本地验证，无需模型服务。
+
+```sh
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --feedback-mode compact --strict --json
 ```
 
-Agent 收到此 JSON 后，可以在单次迭代内直接定位边界条件漏洞并精准修复。
+在[绝对值示例](../examples/hole_quickstart.ax)中，首次候选 `x` 在负数输入下违反后置条件。第二次候选 `match x < 0 { true => -x, false => x }` 在给定输入范围内通过证明。其他任务可能用尽调用次数或提前停止。
+
+- `--max-steps` 包含首次调用。默认反馈为 `full`，`compact` 只压缩后续提示。每次最多回传四个反例。请按证明义务分别读取 `history[].failed_obligations[].outcome.Failed.counter_example_exact`，保留整数与定点微元的十进制字符串。
+- 在同一次求解、同一验证上下文中，重复的已拒绝 AST 不会再次提交。用 `model_calls`、`strict_submissions` 和 `duplicate_candidates` 区分调用、提交与重复候选。`stop_reason` 为 `success`、`call_budget_exhausted`、`stalled`、`vacuous_contract` 或 `infrastructure_error`。
+- 成功后可通过 `--apply` 将已验证的表达式写回原文件。上面命令省略了该选项，示例文件保持不变。
+
+### 4.2 外部 Agent 与验收
+
+[只读 MCP 服务](../tools/mcp_verify/README.md)通过 `solver_info` 报告工具身份，通过 `extract_holes` 提取任务。`check_candidate` 和 `explain_failure` 各自重新验证单个候选。后者还按证明义务给出诊断。候选通过后，由[独立宿主](../examples/mcp_credit_agent/README.md)按原契约重新组装，严格验证入口模块及其导入，再测试生成的 Rust。
+
+[配对评测](../examples/benchmark_hole_eval/README.md#compare-repair-feedback)比较 `full` 和 `compact` 时，按相同任务、首次拒绝、工具链、预算与轮次配对。严格修复成功与宿主验收分别计数。`prompt_bytes` 统计 UTF-8 字节，提供方用量缺失时对应的 Token 字段为 `null`。[四组离线回放](../examples/benchmark_hole_eval/README.md#paired-mul_div_floor-ablation)分别控制是否提示和允许调用 `mul_div_floor`。回放只能检验流程，不能推断模型表现或实际费用。
 
 ---
 
@@ -111,12 +115,3 @@ Axiom 彻底废弃了行级文本合并机制，实现了基于语法树的三�
 - 提取受影响符号的传递闭包 $\mathcal{C}(F)$；
 - 级联触发闭包内全部函数的 SMT 定理重验；
 - 若任何上游契约违约，合并立即拒绝，杜绝隐式语义破坏。
-
-### 5.3 CLI 原生单步自愈引擎 (`axiom pool solve`)
-```bash
-# 自动调度 Worker 生成纯代数解并基于 SMT 反例单步自愈
-axiom pool solve examples/math.ax --hole abs_hole --engine codex --max-steps 3
-```
-- **第 0 步**: Worker 给出初始尝试（如幼稚解 `x`）；
-- **SMT 反例注入**: 求解器捕获边界违约（如 `x = -1.0` 或溢出点 `x = i64::MAX`）；
-- **第 1 步**: 提示词携带具体反例，Worker 靶向生成保护分支（如 `match x < 0 { true => -x, false => x }`），单步收敛并通过证明，自动签入 CAS 数据库！

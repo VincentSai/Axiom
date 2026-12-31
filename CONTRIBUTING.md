@@ -6,8 +6,10 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the full reposito
 
 ## Prerequisites
 
-- **Rust (stable, MSRV `1.82`)** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
+- **Rust stable** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
 - **Z3 SMT solver (`5.x`)** available on `PATH` (required for full verification tests)
+
+The workspace declares Rust `1.82`. This repository does not track `Cargo.lock`, so clean builds can select newer dependencies. For example, `clap 4.6.10` requires Rust `1.85`. CI uses stable Rust. A passing `axiom doctor` confirms solver availability and any requested pin, and does not check the minimum Rust version.
 
 ### Installing Z3
 
@@ -62,6 +64,12 @@ if ($LASTEXITCODE -eq 0) { cargo run -p axiom-cli -- audit-cert release_gate.cer
 
 *(Append `--pin-solver-sha256 <hex>` to `doctor`, `verify`, and `audit-cert` when verifying against a pinned Z3 build.)*
 
+### Checking a release candidate locally
+
+The commands above cover the self-hosted policy. For a release candidate, use the full module list in [`verify-before-release`](.github/workflows/release.yml). Verify with `--strict --check-contract-strength --fail-on-weak --emit-cert` and audit the resulting certificate with `--require-strong`. Check the CLI version, [Action default](action.yml), [Action driver](.github/actions/axiom-verify/run_action.py), [extension manifest](editors/vscode-axiom/package.json) and [changelog](CHANGELOG.md) against the workspace version.
+
+Use [Action source mode](docs/GITHUB_ACTION.md#quickstart) to exercise the current checkout before building release assets. Run the [MCP protocol checks](tools/mcp_verify/README.md#offline-protocol-tests) and [offline Agent example](examples/mcp_credit_agent/README.md#set-up-once) with the candidate CLI and a pinned solver. The hosted workflow separately checks the four platform archives, standalone skills archive, proof certificate and six SHA-256 files. It tests installation from published assets on Windows and Linux after publication.
+
 ## Key Engineering Rules
 
 These rules are mandatory for every contribution (full details in [AGENTS.md](AGENTS.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)):
@@ -77,7 +85,7 @@ These rules are mandatory for every contribution (full details in [AGENTS.md](AG
 4. **Explicit Effects Only**
    Side effects must be declared with module-level `effect` declarations and listed in `with [EffectName]` on every caller. Direct calls to `std::`, `core::`, or `alloc::` are rejected as `EffectError::DisallowedExternalCall`.
 5. **Verification Profile Updates**
-   Whenever SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` (currently `axiom-smt-v11-functional-records-and-enum-datatypes`) so stale cached receipts are invalidated and re-verified. Never bypass `SealedSolverBinary` SHA-256 sealing or `VerificationReceipt::is_currently_valid_proved`.
+   Whenever SMT encoding semantics change, update `CURRENT_VERIFICATION_PROFILE` in `crates/axiom-db/src/lib.rs` (currently `axiom-smt-v17-ordered-match-and-wrapped-invariants`) so stale cached receipts are invalidated and re-verified. Never bypass `SealedSolverBinary` SHA-256 sealing or `VerificationReceipt::is_currently_valid_proved`.
 6. **Keep PRs Scoped**
    Modify only the files needed for your task. Do **not** commit untracked temporary files or unrelated `graphify-out/` churn. Use explicit `git add <files>` rather than `git add -A`.
 

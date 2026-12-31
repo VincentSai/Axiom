@@ -1350,10 +1350,11 @@ fn increment(s: State) -> State
 "#
     );
 
+    let version = env!("CARGO_PKG_VERSION");
     let config = format!(
         r#"{{
   "name": "{name}",
-  "version": "1.4.0",
+  "version": "{version}",
   "target": "{target}",
   "main": "src/main.ax"
 }}

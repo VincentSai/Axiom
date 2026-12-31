@@ -2,24 +2,34 @@
 
 All notable changes to Axiom are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions and milestones reflect repository history on `master`; workspace crate version is `1.4.0` (MSRV Rust `1.82`, Z3 `5.x`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Dates for unpublished versions record preparation on `master`.
 
 ## [Unreleased]
 
-### Planned for 1.4.2
-- Fixed source updates in `pool solve --apply` and `pool assemble --solutions` to preserve expression precedence. For example, filling `2 * ?term` with `x + 1` now produces `2 * (x + 1)`.
-- Tightened checks for changed source files, incomplete verification results and interrupted provider replies. Reports retain confirmed usage on failed requests and redact credentials.
-- Added opt-in compact repair prompts to `pool solve` and the hole evaluator. Paired reports compare message sizes, usage, strict repairs and host acceptance while keeping incomplete measurements visible.
-- Added Windows and Linux CI jobs for the real MCP stdio workflow, pinned toolchain checks, independent Rust host acceptance and offline evaluation regressions.
-- Extended the [read-only MCP server](tools/mcp_verify/README.md) with toolchain identity, HoleTask extraction, isolated strict candidate checks and per-obligation failure explanations.
-- Added [five blind tasks](examples/mcp_credit_agent/README.md) with a separate offline Agent, independent Rust acceptance and reports separating first proofs, repairs and host outcomes by evidence source.
-- Bounded self-healing with context-scoped AST deduplication, counterexample history, targeted syntax and effect feedback, and explicit stop reasons and usage counts.
-- Added an [offline four-arm replay](examples/benchmark_hole_eval/README.md) and paired comparisons for the independent `mul_div_floor` hint and call controls. Replays validate the workflow without measuring model performance.
+## [1.4.2] - 2027-01-01
 
-### Planned for 1.4.1
-- Added an [external Agent walkthrough](examples/mcp_credit_agent/README.md) using real MCP counterexamples, a separate offline search mode and a Rust acceptance host.
-- Added a shared Axiom and Z3 binary lock, provenance checks, and process tests for the verifier, repair loop and evaluation runner.
-- Separated estimated token preflight from provider usage, refusals, budget outcomes and proof failures. The historical `no_muldiv` run changed two controls. T08 live grading executes holes sequentially. The offline submission fixture measures no multi-Agent speedup.
+Prepared locally for release. This entry covers changes since `v1.4.0`, including the work originally planned for `1.4.1`, which had no separate tag.
+
+### Added
+- The [read-only MCP server](tools/mcp_verify/README.md) now exposes `solver_info`, `extract_holes`, `check_candidate` and `explain_failure` alongside `verify`. Agents can inspect a counterexample and retry without granting the server write access. A candidate proof covers the named hole only.
+- The [external Agent example](examples/mcp_credit_agent/README.md) demonstrates a rejected credit implementation, a repair and independent Rust acceptance across 500 cases. Five blind tasks report first proofs, repairs and host outcomes separately. The recorded walkthrough, offline search and blind runs remain distinct evidence sources.
+- A shared lock pins Axiom and Z3 binaries by SHA-256. Windows and Linux CI exercise the MCP stdio client, toolchain checks, Rust host and offline evaluation regressions.
+- `axiom pool inspect-candidate` exposes candidate AST inspection without submitting a proof. `pool solve` and the [hole evaluator](examples/benchmark_hole_eval/README.md) support compact feedback, with full feedback still the default.
+- Paired comparisons cover feedback size, token usage, strict repairs and host acceptance. The four-arm replay varies the `mul_div_floor` hint and permission to call it independently. The historical `no_muldiv` run changed both controls together.
+
+### Changed
+- Bounded repair tracks rejected ASTs in context, counterexamples, repeated errors and stop reasons. Duplicate attempts consume the call budget and skip redundant submissions.
+- Evaluation reports (schema `5`) distinguish provider usage, estimated input costs, refusals, budget stops and proof failures. The input estimate can differ from billed usage. Offline replays test the workflow only. Live T08 grades holes sequentially, so it cannot measure concurrent speedup.
+- Rust callers constructing `HealStepRecord` or `AutoHealOutcome` with struct literals must supply the new fields. Existing serialized outcomes can still be read.
+- Aligned workspace packages, the GitHub Action default and the VS Code extension at `1.4.2`. The verification profile remains `axiom-smt-v17-ordered-match-and-wrapped-invariants` and the proof certificate schema remains `1.0.0`.
+
+### Build compatibility
+- Use stable Rust to build from source. The workspace still declares Rust `1.82`, but a clean build can resolve dependencies that require `1.85`, including `clap 4.6.10`. See [build prerequisites](CONTRIBUTING.md#prerequisites).
+
+### Fixed
+- `pool solve --apply` and `pool assemble --solutions` preserve the verified expression's precedence. Filling `2 * ?term` with `x + 1` produces `2 * (x + 1)`.
+- Reject changed inputs, incomplete verification evidence and interrupted provider replies. Retain confirmed usage on failed requests and redact credentials in reports.
+- Generated `axiom.json` files now take the version from the CLI package.
 
 ## [1.4.0] - 2026-12-31
 

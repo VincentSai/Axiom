@@ -63,7 +63,7 @@ graph TD
   1. 架构师 Agent 定义顶层数据结构、Effect 与函数骨架，在待实现逻辑处标注 `?hole_name`；
   2. 编译器提取每个 `?hole` 的输入类型、输出类型、允许的 Effects 以及前置/后置条件，生成结构化 JSON 任务；
   3. Worker Agents 并发认领任务，针对单一函数进行确定性数学填空；
-  4. 编译器结合轻量 SMT 求解器，若发现契约违背，直接生成导致出错的具体输入反例（Counter-Example），驱动 Worker Agent 自动单步自愈。
+  4. Worker 根据静态诊断和各证明义务的反例[在调用次数上限内修复](MULTI_AGENT_WORKFLOW.md)。每个新候选都要重新验证。
 
 ### 决策 6：跨语言互操作 —— 【双轨驱动 (WIT + 声明式 FFI)】
 - **W3C WIT 标准**：无缝导入与导出 WebAssembly Component Model 模块；

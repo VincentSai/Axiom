@@ -34,13 +34,15 @@ graph TD
 ```
 
 ### Core Capabilities:
-1. **Zero Naming Collisions**: Functions are identified internally by their AST hash (e.g., `#fn_992a`). User-facing names are aliases. If two agents define `calculate_fee` independently, both exist simultaneously under distinct hashes without collision.
-2. **Zero Merge Conflicts**: Committing code appends new immutable nodes to the AST graph. Merging simply updates root references without textual line interleaving.
-3. **Global Function-Level Build Cache**: Once a function is verified, its binary artifact is cached permanently by hash, yielding instant cache hits for local and clustered agents alike.
+1. **Distinct revisions.** Different ASTs can have different hashes even when both functions are named `calculate_fee`. A single module still rejects duplicate function names.
+2. **Three-way merge.** Axiom can combine independent changes. Incompatible edits to the same definition can produce a conflict report.
+3. **Proof reuse.** A stored AST hash alone cannot establish proof. The pool checks the verification receipt against the current profile.
 
 ---
 
 ## 3. Standard Operating Procedure (SOP) for Multi-Agent Workflows
+
+The diagram illustrates a possible schedule. The T08 offline fixture submits prepared candidates in parallel waves. Live T08 generates candidates one hole at a time. Neither run measures a speedup from six concurrent agents.
 
 ```mermaid
 sequenceDiagram
@@ -67,32 +69,34 @@ sequenceDiagram
     ASTDB->>Engine: 3. Assemble complete AST graph
     Engine->>Engine: 4. Execute SMT verification and type checking
     alt Counterexample Detected (Bug)
-        Engine-->>W1: Emit Counterexample: amount=0.00001 (precision underflow)
+        Engine-->>W1: Counterexample balance=100, amount=101
         W1->>W1: Self-heal based on concrete values
         W1->>ASTDB: Re-commit healed node (#fn_w1_90)
     else Verification Succeeded
-        Engine->>ASTDB: Mark as Verified Release
+        Engine->>ASTDB: Record module verification result
     end
 ```
 
 ---
 
-## 4. Automated Healing via SMT Counterexamples
+## 4. Bounded automatic repair
 
-When worker agent code violates a `requires` or `ensures` clause, the Axiom compiler does not merely report a textual error; it returns a **concrete SMT-derived counterexample**:
+### 4.1 Run `pool solve` locally
 
-```json
-{
-  "status": "ContractViolation",
-  "hole_id": "transfer_implementation",
-  "violated_clause": "ensures: result.balance >= 0.0",
-  "counter_example": {
-    "from_user": { "balance": "100.00" },
-    "amount": "100.01"
-  },
-  "diagnosis": "When amount > balance, execution path reaches deduction without throwing InsufficientBalance error.",
-  "suggested_action": "Add an explicit branch checking `amount <= from_user.balance` before updating state."
-}
+From the repository root, use the built-in `mock` engine with a local Z3 installation. It supplies fixed candidates without contacting a model service.
+
+```sh
+axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine mock --max-steps 3 --feedback-mode compact --strict --json
 ```
 
-Equipped with this structured diagnostic payload, agents repair boundary bugs in a single iteration without conversational trial and error.
+In the [absolute value example](../../examples/hole_quickstart.ax), the first candidate `x` violates the postcondition for negative inputs. Z3 proves the second candidate `match x < 0 { true => -x, false => x }` over the specified input range. Other tasks may stop early or exhaust their call budget.
+
+- `--max-steps` includes the first call. The default feedback mode is `full`. Mode `compact` shortens only follow-up prompts. Each prompt carries up to four counterexamples. Read `history[].failed_obligations[].outcome.Failed.counter_example_exact` separately for each obligation. Preserve integer and decimal micro-unit values as strings.
+- Within one solve and verification context, the loop skips resubmission of previously rejected ASTs. Compare `model_calls`, `strict_submissions` and `duplicate_candidates`. The `stop_reason` field reports `success`, `call_budget_exhausted`, `stalled`, `vacuous_contract` or `infrastructure_error`.
+- Add `--apply` to write the verified expression back on success. The command above leaves the example unchanged.
+
+### 4.2 External agents and acceptance
+
+The [read-only MCP server](../../tools/mcp_verify/README.md) exposes tool identities via `solver_info` and tasks via `extract_holes`. Both `check_candidate` and `explain_failure` perform a fresh check of one candidate. The latter also explains each failed obligation. After candidate proof, the [independent host](../../examples/mcp_credit_agent/README.md) reassembles against its own contract, strictly verifies the entry module and imports, then tests the generated Rust.
+
+[Paired evaluations](../../examples/benchmark_hole_eval/README.md#compare-repair-feedback) compare `full` and `compact` with the same task, initial rejection, toolchain, budget and round ID. Report strict repair and host acceptance separately. The `prompt_bytes` field counts UTF-8 bytes. Unknown provider token counts remain `null`. The [four-way offline replay](../../examples/benchmark_hole_eval/README.md#paired-mul_div_floor-ablation) varies the `mul_div_floor` hint and permission to call the function independently. Replay checks the workflow and cannot establish model performance or actual cost.

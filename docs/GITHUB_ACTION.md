@@ -6,6 +6,8 @@ The official composite GitHub Action ([`action.yml`](../action.yml)) runs fail-c
 
 ## Quickstart
 
+The examples below target the `v1.4.2` tag once its release assets are available. Until then, use `v1.4.0` for both the Action ref and the CLI version to run a tagged build. To test this checkout in the Axiom repository, use `uses: ./` after `actions/checkout` and set `version: source` to build the CLI from the same source.
+
 ```yaml
 name: Verify Axiom Core
 on: [push, pull_request]
@@ -17,12 +19,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Verify Axiom modules
-        uses: VincentSai/Axiom@v1.4.0
+        uses: VincentSai/Axiom@v1.4.2
         with:
           paths: |
             examples/option_result_demo.ax
             examples/list_quantifier_demo.ax
-          version: 'v1.4.0'
+          version: 'v1.4.2'
           strict: 'true'
           check-contract-strength: 'true'
           fail-on-weak: 'true'
@@ -51,12 +53,12 @@ jobs:
 
       - name: Run Axiom Formal Verification
         id: axiom
-        uses: VincentSai/Axiom@v1.4.0
+        uses: VincentSai/Axiom@v1.4.2
         with:
           paths: |
             src/core/ledger.ax
             src/core/policy.ax
-          version: 'v1.4.0'
+          version: 'v1.4.2'
           strict: 'true'
           check-contract-strength: 'true'
           fail-on-weak: 'true'
@@ -85,7 +87,7 @@ jobs:
 | Input | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `paths` | yes | — | One or more `.ax` files or directories (whitespace- or newline-separated; `#` comment lines ignored). |
-| `version` | no | `'v1.4.0'` | Pinned release tag (recommended, e.g., `v1.4.0`). Also accepts `'latest'` (explicit opt-in; emits a drift warning in logs and Job Summary), `'source'` (build from action repo), or `'path'` (use pre-installed `axiom` on `PATH`). |
+| `version` | no | `'v1.4.2'` | Pinned release tag (recommended, e.g., `v1.4.2`). Also accepts `'latest'` (explicit opt-in; emits a drift warning in logs and Job Summary), `'source'` (build from action repo), or `'path'` (use pre-installed `axiom` on `PATH`). |
 | `axiom-bin` | no | `''` | Explicit path to a prebuilt `axiom` binary (overrides `version`). |
 | `repository` | no | `'VincentSai/Axiom'` | GitHub repository slug hosting Axiom release archives. |
 | `github-token` | no | `${{ github.token }}` | Optional token for GitHub Releases API requests. |

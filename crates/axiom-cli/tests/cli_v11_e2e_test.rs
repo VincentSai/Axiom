@@ -380,7 +380,7 @@ fn classify(x: Int) -> Int
 }
 
 #[test]
-fn lsp_formatting_preserves_comments_over_stdio_and_reports_v1_1_0() {
+fn lsp_formatting_preserves_comments_over_stdio_and_reports_package_version() {
     let mut child = Command::new(axiom_bin())
         .arg("lsp")
         .stdin(Stdio::piped())
@@ -404,7 +404,10 @@ fn lsp_formatting_preserves_comments_over_stdio_and_reports_v1_1_0() {
     let init_resp = lsp_recv(&mut stdout);
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["serverInfo"]["name"], "axiom-lsp");
-    assert_eq!(init_resp["result"]["serverInfo"]["version"], "1.4.0");
+    assert_eq!(
+        init_resp["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
 
     lsp_send(
         &mut stdin,

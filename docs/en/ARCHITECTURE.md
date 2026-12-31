@@ -63,7 +63,7 @@ graph TD
   1. An Architect Agent designs top-level data models, Effects, and function skeletons with `?hole_name`.
   2. The compiler extracts each hole's input types, return type, permitted effects, and contracts into structured JSON tasks.
   3. Worker Agents concurrently claim micro-tasks and implement pure expressions.
-  4. The compiler's SMT solver detects contract violations and outputs concrete machine-readable counterexamples, allowing Worker Agents to self-heal in a single iteration.
+  4. Workers use static diagnostics and counterexamples for individual obligations to [retry within a call budget](MULTI_AGENT_WORKFLOW.md). Each new candidate requires fresh verification.
 
 ### Decision 6: Cross-Language Interoperability — [Dual-Track (WIT + Declarative FFI)]
 - **W3C WIT Standard**: Seamless import and export of WebAssembly Component Model modules.

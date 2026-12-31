@@ -4,6 +4,8 @@
 
 # Axiom 语言语法与语义规范草案 (Language Specification v0.1)
 
+> 本页保留 v0.1 草案。当前 CLI 行为请参阅[最新规范](../SPECIFICATION.md)与[多 Agent 工作流](MULTI_AGENT_WORKFLOW.md)。
+
 ---
 
 ## 1. 基础语法与词法规则

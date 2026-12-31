@@ -4,6 +4,8 @@
 
 # Axiom Language Syntax & Semantics Specification (Draft v0.1)
 
+> This translation covers the v0.1 draft. See the [current specification](../SPECIFICATION.md) and the [English repair workflow](MULTI_AGENT_WORKFLOW.md) for current CLI behavior.
+
 ---
 
 ## 1. Lexical Conventions & Syntax Basics

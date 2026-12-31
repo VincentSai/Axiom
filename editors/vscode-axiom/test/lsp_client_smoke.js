@@ -31,7 +31,7 @@ async function main() {
     capabilities: {},
   });
   assert.strictEqual(init.serverInfo.name, "axiom-lsp");
-  assert.strictEqual(init.serverInfo.version, "1.4.0");
+  assert.strictEqual(init.serverInfo.version, require("../package.json").version);
   assert.strictEqual(init.capabilities.hoverProvider, true);
   assert.strictEqual(init.capabilities.documentFormattingProvider, true);
   assert.strictEqual(init.capabilities.definitionProvider, true);

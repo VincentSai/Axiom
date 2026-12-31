@@ -2,7 +2,7 @@
 
 ---
 
-# Axiom 语言语法与语义规范 (Language Specification v1.4.0)
+# Axiom 语言语法与语义规范 (Language Specification v1.4.2)
 
 ---
 
@@ -342,11 +342,13 @@ if acc.balance >= amount {
 
 以下为当前 `axiom-cli` 提供的核心开发与门禁命令（均支持 `cargo run -p axiom-cli -- <cmd>`）：
 
-- `axiom doctor [--json] [--pin-solver-sha256 <hex>]`：检查 `axiom` 版本（`1.4.0`）、MSRV（Rust `1.82`）、当前验证 Profile（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）、Z3 `5.x` 求解器可用性与 SHA-256（可选 `--pin-solver-sha256` 校验）、`rustc` 及 `cargo` 状态；Z3 不可用或摘要不匹配时以非零状态退出。
+- `axiom doctor [--json] [--pin-solver-sha256 <hex>]` 报告 `axiom` 版本（`1.4.2`）、当前验证 Profile（`axiom-smt-v17-ordered-match-and-wrapped-invariants`）、Z3 可用性与 SHA-256、`rustc` 及 `cargo` 版本。Z3 不可用或摘要与指定值不匹配时以非零状态退出。
 - `axiom fmt <paths>... [--check] [--canonical-ast]`：递归发现目标文件或目录下的 `.ax` 文件。默认调用无损格式化器（`axiom_vfs::format_source`），100% 保留 `//` 与 `/* ... */` 注释、`import` 声明、声明顺序、空行及惯用的 `if / else if / else` 语法，并在解析错误时 Fail-Closed；传入 `--canonical-ast` 可显式切换为无注释的规范化 AST 投影（`axiom_vfs::export_module_to_source`）；`--check` 仅校验不改写，若存在需重排文件或解析错误则非零退出。
 - `axiom verify <paths>... [--json] [--format <text|json|sarif>] [--strict] [--check-contract-strength] [--fail-on-weak] [--max-mutants <n>] [--emit-cert <path>] [--pin-solver-sha256 <hex>]`：支持多文件（含 `import` 依赖解析）或目录递归发现 `.ax` 文件。`--format sarif` 输出 SARIF 2.1.0（规则 `AX001`–`AX009`）；`--fail-on-weak` 隐式开启变异式契约强度检验（`--check-contract-strength`），检测到任意 `FalsificationStatus::WeakContract` 即非零退出；`--max-mutants <n>` 控制每个函数的最大变异测试数（默认 `10`）；`--emit-cert <path>` 生成可离线审计的 `ProofCertificate`（schema `1.0.0`）；`--pin-solver-sha256 <hex>` 锁定预期 Z3 摘要。
 - `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]`：无需启动 Z3，离线审计 `ProofCertificate` 的自完整性 SHA-256、验证 Profile、求解器摘要、源文件哈希与证明/变异状态，由自举的 `cert_audit_allows` 内核（`crates/axiom-diagnostics/ax/gate_policy.ax`）裁决。
 - `axiom export-ffi <file> --lang <ts|c|rust|rust-adapter> [-o <output>] [--guard <name>] [--self-contained] [--ts-bigint]`：生成 TypeScript `.d.ts`（`--ts-bigint` 输出 `bigint` 微元类型与 `AXIOM_DECIMAL_SCALE = 1_000_000n`）、C `.h`、Rust C-ABI 胶水或零 shim 独立 C-ABI 适配器（`--lang rust-adapter` / `--self-contained`，若模块导出函数数量为 0 则 Fail-Closed 拒绝）。
 - `axiom export-wit <file> [-o <output>] [--package <pkg>] [--guest-rust]`：生成 WebAssembly Component Model (`.wit`) 接口（自动生成 `type decimal = s64;` 别名）及可选 Rust guest 绑定胶水。
-- `axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--apply] [--json]`：调用内置零额外 Rust 依赖的通用 LLM 综合与自愈引擎（`crates/axiom-agent-pool/src/llm.rs`）填充 `?hole`。传入 **`--apply`** 可在验证通过后以保留注释的源码补丁直接回填 `.ax` 原文件。所有 LLM 生成候选均视为完全不可信输入，必须通过相同的 Z3 形式化证明与 Fail-Closed CAS 门禁（`--strict`）。
+- `axiom pool inspect-candidate <file> --hole <id> --expr <path> [--db <path>] [--strict] [--json]` 只读取候选表达式文件和验证上下文。JSON 返回 `context_digest`、`ast_digest`、`uses_mul_div_floor` 和 `parse_rejection`。解析失败时 `ast_digest` 为 `null`。即使指定 `--strict`，此命令也只把策略计入上下文摘要，不提交候选、不签发证明。
+- `axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps <n>] [--feedback-mode <full|compact>] [--no-repeat-hints] [--db <path>] [--strict] [--apply] [--json]` 默认使用 `mock`，最多调用 3 次（含首次）。默认反馈为 `full`，`compact` 只压缩后续修复提示。`--no-repeat-hints` 在重复语法错误时保留常规诊断。成功要求严格证明及有效收据，详见[多 Agent 工作流](MULTI_AGENT_WORKFLOW.md)。
+  - `--apply` 写回前重新核对入口和导入文件。它与 `pool assemble --solutions` 的源码补丁都会保留注释，必要时加括号并重新解析以核对 AST。例如用 `x + 1` 替换 `2 * ?term` 中的洞，结果为 `2 * (x + 1)`。
 - `axiom lsp`：内置零依赖异步 JSON-RPC 2.0 stdio 语言服务器，提供打开/编辑时快速静态诊断、**实时 `AX003` 效应违例诊断**、保存时完整 Z3 验证、含契约/不变式/效应的悬停提示（hover）、**跳转到定义（`textDocument/definition`）**、**自动补全（`textDocument/completion`）**、**文档符号大纲（`textDocument/documentSymbol`）**以及保留注释的文档格式化（`textDocument/formatting`）。

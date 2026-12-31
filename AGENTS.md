@@ -53,9 +53,10 @@ axiom bridge <source> --target unity --out <dir> [--library-name <name>] [--unsa
 axiom db put <file> [--db .axiom/astdb.json]
 axiom db export <hash> [--db .axiom/astdb.json] [--out <file>]
 axiom pool status <file> [--db <path>] [--strict] [--json]
+axiom pool inspect-candidate <file> --hole <id> --expr <path> [--db <path>] [--strict] [--json]
 axiom pool submit <file> --hole <id> --expr <expr_or_path> [--db <path>] [--strict] [--json]
 axiom pool assemble <file> [--solutions <json>] [--db <path>] [-o <file>] [--strict]
-axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--db <path>] [--strict] [--apply] [--json]
+axiom pool solve <file> --hole <id> [--engine <mock|codex|openai|anthropic|gemini|ollama|openai-compat>] [--model <id>] [--base-url <url>] [--api-key-env <var>] [--temperature <f32>] [--timeout-secs <u64>] [--max-steps 3] [--feedback-mode <full|compact>] [--no-repeat-hints] [--db <path>] [--strict] [--apply] [--json]
 axiom solver-info [--json]
 ```
 
@@ -70,6 +71,7 @@ axiom solver-info [--json]
    - Use `axiom audit-cert <cert.json> [--base-dir <dir>] [--require-strong] [--pin-solver-sha256 <hex>] [--json]` to audit certificates offline via the self-hosted `cert_audit_allows` kernel (fails closed on unrecorded/tampered `imported_files` or truncated `mutants_total_generated` coverage under `--require-strong`).
    - Multi-file projects use `import "path.ax";` or aliased `import "path.ax" as Alias;` (resolved via `axiom_parser::load_module_with_imports` with 2-pass canonical lowering, cycle checks, and root-dir `LoadError::PathTraversal` checks rejecting absolute and escaping relative imports).
    - Never pass `--unsafe-unverified` to `emit-rust`, `run`, `export-ffi`, `export-wit`, or `bridge` in production workflows (all five share the fail-closed effect, typecheck, hole, and SMT verification gate).
+   - `pool inspect-candidate` only inspects the candidate AST. Check `parse_rejection` and `ast_digest` in the JSON response and require a separate strict submission for proof.
    - `axiom pool` enforces effect and typecheck gates on `submit`, `assemble`, and auto-heal candidates and supports multi-file `import`s via `AgentTaskPool::from_file` (comment-preserving `pool assemble --solutions` when entry-file patching applies).
 3. **Fail-Closed Floats & Decimal Discipline**:
    - IEEE-754 `Float` is **not** verified soundly under Z3's `Real` theory. Contracted functions transitively tainted by `Float` return `SmtResult::Skipped` (fail-closed) rather than emitting a false proof.
