@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axiom_ast::{Expr, Module};
 use axiom_db::{
@@ -352,9 +352,17 @@ pub enum PoolVerificationPolicy {
     Permissive,
 }
 
+#[derive(Debug, Clone)]
+struct FileWorkspace {
+    entry: PathBuf,
+    database: Option<PathBuf>,
+    sources: NodeHash,
+}
+
 /// A pool of hole tasks backed by a module whose accepted solutions are SMT-verified and committed via CAS.
 #[derive(Debug, Clone)]
 pub struct AgentTaskPool {
+    workspace: Option<FileWorkspace>,
     verified_module: Module,
     provisional_module: Module,
     provisional_drafts: HashMap<String, Expr>,
@@ -529,6 +537,7 @@ impl AgentTaskPool {
         }
 
         let mut pool = Self {
+            workspace: None,
             verified_module: authoritative_module.clone(),
             provisional_module: authoritative_module,
             provisional_drafts,
@@ -546,15 +555,102 @@ impl AgentTaskPool {
 
     /// Open or initialize a task pool backed by a persistent file database and skeleton source file.
     pub fn open_persisted(skeleton_path: &Path, db_path: &Path) -> Result<Self, PoolError> {
-        let (skeleton_module, tasks) = load_module_and_tasks_from_path(skeleton_path)?;
+        let (module, tasks, mut workspace) = load_module_and_tasks_from_path(skeleton_path)?;
         let db = AstDatabase::open(db_path).map_err(|e| PoolError::CasFailure(e.to_string()))?;
-        Self::open_with_database_and_tasks(skeleton_module, db, tasks)
+        workspace.database = Some(db_path.to_owned());
+        let mut pool = Self::open_with_database_and_tasks(module, db, tasks)?;
+        pool.workspace = Some(workspace);
+        Ok(pool)
     }
 
     /// Load an Axiom skeleton module (including multi-file `import`s) and create its in-memory task pool.
     pub fn from_file(source_path: &Path) -> Result<Self, PoolError> {
-        let (module, tasks) = load_module_and_tasks_from_path(source_path)?;
-        Ok(Self::new_with_tasks(module, tasks))
+        let (module, tasks, workspace) = load_module_and_tasks_from_path(source_path)?;
+        let mut pool = Self::new_with_tasks(module, tasks);
+        pool.workspace = Some(workspace);
+        Ok(pool)
+    }
+
+    // A persisted root may legitimately be ahead of the file by proved hole
+    // solutions. Reconstruct those edits only, never copy contracts from the DB.
+    fn check_heal_source(db: &AstDatabase, mut module: Module) -> Result<(), PoolError> {
+        let root = db
+            .current_root()
+            .ok_or_else(|| PoolError::Load("missing database root during self-healing".into()))?;
+        if root == axiom_db::compute_module_hash(&module) {
+            return Ok(());
+        }
+        for commit in db.mainline_commits()? {
+            let task = db.get_envelope(commit.envelope_hash())?.ok_or_else(|| {
+                PoolError::CasFailure("missing task for persisted solution".into())
+            })?;
+            let candidate = db
+                .get_candidate(commit.candidate_hash())?
+                .ok_or_else(|| PoolError::CasFailure("missing persisted solution".into()))?;
+            let solution =
+                parse_strict_expr(&candidate.expression_source).map_err(PoolError::Parse)?;
+            for function in &mut module.functions {
+                replace_hole(&mut function.body, &task.target_hole_id, &solution);
+            }
+        }
+        if root != axiom_db::compute_module_hash(&module) {
+            return Err(PoolError::Load(
+                "workspace sources changed relative to the verified database".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // A provider call can outlive an edit to an import or a concurrent commit.
+    // Never mix old solutions into a different source tree without receipts.
+    fn refresh_for_heal(&mut self) -> Result<bool, PoolError> {
+        let Some(current) = &self.workspace else {
+            return Ok(false);
+        };
+        let (module, tasks, mut workspace) = load_module_and_tasks_from_path(&current.entry)?;
+        let changed = current.sources != workspace.sources;
+        let mut fresh = if let Some(path) = &current.database {
+            let db = AstDatabase::read_snapshot(path)
+                .map_err(|e| PoolError::CasFailure(e.to_string()))?;
+            if !changed
+                && self.db.commit_tip() == db.commit_tip()
+                && self.db.current_root() == db.current_root()
+            {
+                Self::check_heal_source(&db, module)?;
+                return Ok(false);
+            }
+            workspace.database = Some(path.clone());
+            let db = AstDatabase::open(path).map_err(|e| PoolError::CasFailure(e.to_string()))?;
+            Self::check_heal_source(&db, module.clone())?;
+            Self::open_with_database_and_tasks(module, db, tasks)?
+        } else {
+            if !changed {
+                return Ok(false);
+            }
+            if !self.commits.is_empty() || !self.provisional_drafts.is_empty() {
+                return Err(PoolError::Load(
+                    "workspace sources changed after solutions were recorded".into(),
+                ));
+            }
+            Self::new_with_tasks(module, tasks)
+        };
+        fresh.workspace = Some(workspace);
+        *self = fresh.with_policy(self.policy);
+        Ok(true)
+    }
+
+    /// Confirm that the file and imports still match the inputs last checked
+    /// by the repair loop, including edits made during the final proof.
+    pub fn ensure_current_sources(&self) -> Result<(), PoolError> {
+        if let Some(current) = &self.workspace {
+            let (_, _, loaded) = load_module_and_tasks_from_path(&current.entry)?;
+            if current.sources != loaded.sources {
+                return Err(PoolError::Load(
+                    "sources changed before applying the verified solution".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Access the underlying immutable AST database.
@@ -837,8 +933,7 @@ impl AgentTaskPool {
             return Err(PoolError::MissingHole(hole_id.to_owned()));
         }
 
-        axiom_effects::check_module_effects(&candidate_module)
-            .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+        check_candidate_effects(&candidate_module)?;
         axiom_diagnostics::typecheck::check_module_types_skip_holes(&candidate_module).map_err(
             |e| PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message)),
         )?;
@@ -886,6 +981,25 @@ impl AgentTaskPool {
         solution_source: &str,
         agent_id: &str,
     ) -> Result<SubmitOutcome, PoolError> {
+        self.submit_parsed_candidate(
+            hole_id,
+            solution_source,
+            parse_strict_expr(solution_source),
+            agent_id,
+            self.policy,
+        )
+    }
+
+    // Both the public submit API and auto-heal use strict parsing and this
+    // exact verification + CAS path. Healing must never persist a draft.
+    fn submit_parsed_candidate(
+        &mut self,
+        hole_id: &str,
+        solution_source: &str,
+        parsed: Result<Expr, ParseError>,
+        agent_id: &str,
+        policy: PoolVerificationPolicy,
+    ) -> Result<SubmitOutcome, PoolError> {
         let current_status = self
             .hole_status(hole_id)
             .ok_or_else(|| PoolError::UnknownHole(hole_id.to_owned()))?;
@@ -897,7 +1011,7 @@ impl AgentTaskPool {
 
         let was_provisional = current_status == HoleStatus::Provisional;
 
-        let solution = parse_strict_expr(solution_source)?;
+        let solution = parsed?;
         if axiom_ast::expr_contains_hole(&solution) {
             return Err(PoolError::CandidateContainsHole(hole_id.to_owned()));
         }
@@ -917,8 +1031,7 @@ impl AgentTaskPool {
             return Err(PoolError::MissingHole(hole_id.to_owned()));
         }
 
-        axiom_effects::check_module_effects(&candidate_module)
-            .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+        check_candidate_effects(&candidate_module)?;
         axiom_diagnostics::typecheck::check_module_types_skip_holes(&candidate_module).map_err(
             |e| PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message)),
         )?;
@@ -974,7 +1087,7 @@ impl AgentTaskPool {
             SmtResult::Skipped(_) => {
                 let func = &candidate_module.functions[affected_functions[0]];
                 if !has_effective_postconditions(func, &candidate_module)
-                    && self.policy == PoolVerificationPolicy::Permissive
+                    && policy == PoolVerificationPolicy::Permissive
                 {
                     self.persist_and_apply_draft(hole_id, solution, solution_source, agent_id)?;
                     return Ok(SubmitOutcome {
@@ -994,7 +1107,7 @@ impl AgentTaskPool {
                 });
             }
             SmtResult::Sampled { points_checked: _ } => {
-                if self.policy == PoolVerificationPolicy::Permissive {
+                if policy == PoolVerificationPolicy::Permissive {
                     self.persist_and_apply_draft(hole_id, solution, solution_source, agent_id)?;
                     return Ok(SubmitOutcome {
                         smt_result: precheck_result,
@@ -1102,8 +1215,7 @@ impl AgentTaskPool {
                     }
                 };
 
-                axiom_effects::check_module_effects(&rebased_module)
-                    .map_err(|e| PoolError::EffectViolation(e.to_string()))?;
+                check_candidate_effects(&rebased_module)?;
                 axiom_diagnostics::typecheck::check_module_types_skip_holes(&rebased_module)
                     .map_err(|e| {
                         PoolError::TypeError(format!("in `{}`: {}", e.function_name, e.message))
@@ -1383,7 +1495,7 @@ fn sanitize_prefix_stem(rel_str: &str) -> String {
 
 fn load_module_and_tasks_from_path(
     source_path: &Path,
-) -> Result<(Module, Vec<HoleTask>), PoolError> {
+) -> Result<(Module, Vec<HoleTask>, FileWorkspace), PoolError> {
     let (module, loaded_paths) = match load_module_with_imports(source_path) {
         Ok(loaded) => loaded,
         Err(LoadError::Parse { error, .. }) => return Err(PoolError::Parse(error)),
@@ -1427,7 +1539,12 @@ fn load_module_and_tasks_from_path(
         .map(|(src, prefix)| (src.as_str(), prefix.as_deref()))
         .collect();
     let tasks = extract_holes_with_sources(&module, &source_refs);
-    Ok((module, tasks))
+    let workspace = FileWorkspace {
+        entry: canonical_entry,
+        database: None,
+        sources: axiom_db::compute_hash("sources", &owned_sources),
+    };
+    Ok((module, tasks, workspace))
 }
 
 fn has_standalone_return_keyword(source: &str) -> bool {
@@ -1532,7 +1649,68 @@ fn has_rust_if_then(source: &str) -> bool {
     source.contains("if ") && source.contains(" then ")
 }
 
-/// Produce a crisp single-line repair hint for candidate-level `PoolError`s.
+// Keep the public PoolError::EffectViolation(String) API compatible. Define
+// each checker's stable diagnostic prefix and remediation together.
+#[derive(Clone, Copy)]
+enum EffectRule {
+    External,
+    Pure,
+    Helper,
+    Undeclared,
+    Undefined,
+}
+
+impl EffectRule {
+    fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::External => ("external host call: ", "Remove the direct external host call. Use only the available Axiom inputs and pure operations."),
+            Self::Pure => ("pure function: ", "A pure function cannot perform side effects. Remove the operation and keep the existing `with [...]` permissions unchanged."),
+            Self::Helper => ("effectful helper: ", "Remove the effectful helper call. Its effects propagate to the caller. Use only available pure helpers."),
+            Self::Undeclared => ("undeclared effect: ", "Remove the undeclared effect. Use only operations already authorized by this function's `with [...]` list."),
+            Self::Undefined => ("undefined effect: ", "The declaration references an undefined effect. Report this conflict and preserve the declaration."),
+        }
+    }
+
+    fn hint(detail: &str) -> Option<&'static str> {
+        [
+            Self::External,
+            Self::Pure,
+            Self::Helper,
+            Self::Undeclared,
+            Self::Undefined,
+        ]
+        .into_iter()
+        .map(Self::diagnostic)
+        .find_map(|(prefix, hint)| detail.starts_with(prefix).then_some(hint))
+    }
+}
+
+fn check_candidate_effects(module: &Module) -> Result<(), PoolError> {
+    use axiom_effects::EffectError;
+    axiom_effects::check_module_effects(module).map_err(|error| {
+        // Capture the checker's rule while the declaration is available. Never
+        // infer authority from a spelling in the untrusted candidate.
+        let rule = match &error {
+            EffectError::DisallowedExternalCall { .. } => EffectRule::External,
+            EffectError::UndefinedEffect { .. } => EffectRule::Undefined,
+            EffectError::UndeclaredEffect { source, .. } if !source.contains('.') => {
+                EffectRule::Helper
+            }
+            EffectError::UndeclaredEffect { function, .. }
+                if module
+                    .functions
+                    .iter()
+                    .any(|f| f.name == *function && f.effects.is_empty()) =>
+            {
+                EffectRule::Pure
+            }
+            EffectError::UndeclaredEffect { .. } => EffectRule::Undeclared,
+        };
+        PoolError::EffectViolation(format!("{}{error}", rule.diagnostic().0))
+    })
+}
+
+/// Produce a single-line repair hint for candidate-level `PoolError`s.
 pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Option<String> {
     let msg = err.to_string();
     let msg_lower = msg.to_ascii_lowercase();
@@ -1544,21 +1722,15 @@ pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Opti
                     .to_string(),
             );
         }
-        PoolError::EffectViolation(_) => {
-            if msg_lower.contains("disallowed external")
-                || candidate_source.contains("std::")
-                || candidate_source.contains("core::")
-                || candidate_source.contains("alloc::")
-            {
-                return Some(
-                    "Remove `std::`/`core::`/`alloc::` host calls; only pure Axiom expressions or declared `with [...]` effects are allowed."
-                        .to_string(),
-                );
-            }
-            return Some(
-                "Remove the effect call — the target function does not declare that effect in its `with [...]` clause (pure functions may perform no effects)."
-                    .to_string(),
-            );
+        PoolError::EffectViolation(detail) => {
+            let hint = match EffectRule::hint(detail) {
+                Some(hint) => hint,
+                // Accept unprefixed checker diagnostics from older clients.
+                _ if detail.contains("makes disallowed external host call") => "Remove external host calls such as `std::` and use pure Axiom operations.",
+                _ if detail.contains("requires effect") && detail.contains("but does not declare it") => "Remove the undeclared effect. Keep the existing `with [...]` list unchanged.",
+                _ => "The precise effect rule is unknown. Keep permissions unchanged and check the expression.",
+            };
+            return Some(hint.into());
         }
         PoolError::Parse(e) => {
             use axiom_parser::SeparatorSite;
@@ -1573,16 +1745,14 @@ pub fn diagnose_pool_error_hint(err: &PoolError, candidate_source: &str) -> Opti
                 );
             }
         }
+        PoolError::TypeError(_) if msg_lower.contains("cannot call ghost function") => {
+            return Some("A `ghost fn` is specification-only. Remove the runtime call. Use inline expressions over in-scope inputs or pure runtime helpers.".into());
+        }
+        PoolError::TypeError(_) if msg_lower.contains("declared return type") => {
+            return Some("Match the declared return type in every branch, including the payload types of constructors.".into());
+        }
         PoolError::TypeError(_) => {}
         _ => return None,
-    }
-
-    // Ghost function call in non-ghost body (t01, t02, t06, t07).
-    if msg_lower.contains("cannot call ghost function") || msg_lower.contains("ghost function") {
-        return Some(
-            "Do NOT call `ghost fn` from a runtime function body; inline the ghost function's formula directly using normal Axiom expressions."
-                .to_string(),
-        );
     }
 
     // `fn` wrapper or `return` statement.

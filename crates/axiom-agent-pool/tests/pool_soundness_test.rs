@@ -254,6 +254,41 @@ fn auto_heal_recovers_from_effect_violation_and_type_error_feedback() {
 }
 
 #[test]
+fn changing_an_import_during_repair_requires_fresh_verification_and_models() {
+    let dir = unique_temp_dir("repair-import");
+    let helper = dir.join("helper.ax");
+    let entry = dir.join("main.ax");
+    fs::write(&helper, "fn selected(x: Int) -> Bool { x == 1 }").unwrap();
+    fs::write(
+        &entry,
+        r#"import "helper.ax";
+        fn f(x: Int) -> Int requires { selected(x) } ensures { result == x } { ?h }"#,
+    )
+    .unwrap();
+    let mut pool = AgentTaskPool::from_file(&entry).unwrap();
+    let out = solve_and_heal_with_strategy(&mut pool, "h", 3, |step, feedback| match step {
+        0 => "0".into(),
+        1 => {
+            assert!(feedback.unwrap().contains("x = 1 (Int)"));
+            fs::write(&helper, "fn selected(x: Int) -> Bool { x == 2 }").unwrap();
+            "(0)".into()
+        }
+        _ => {
+            let message = feedback.unwrap();
+            assert!(
+                message.contains("x = 2 (Int)") && !message.contains("x = 1 (Int)"),
+                "{message}"
+            );
+            "x".into()
+        }
+    })
+    .unwrap();
+    assert_eq!((out.strict_submissions, out.duplicate_candidates), (3, 0));
+    assert!(out.success && pool.assemble_verified_module().is_ok());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn from_file_and_open_persisted_support_multi_file_imports() {
     let dir = unique_temp_dir("imports");
     let helpers_path = dir.join("helpers.ax");

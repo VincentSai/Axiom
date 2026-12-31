@@ -1,10 +1,14 @@
 """Shared labels for current and historical typed-hole observations."""
 
+# (disable_mul_div_floor_hint, forbid_mul_div_floor)
+MATRIX = {"baseline": (False, False), "hint_removed": (True, False),
+          "call_forbidden": (False, True), "joint_ablation": (True, True)}
+
 
 def execution_mode(arm):
     if arm in ("rust-monolith", "rust-micro"):
         return "whole_module"
-    if arm in ("axiom-hole", "t06-single", "t06-split"):
+    if arm in ("axiom-hole", "t06-single", "t06-split") or arm in MATRIX:
         return "sequential_holes"
     return "unknown"
 
@@ -19,8 +23,7 @@ def ablation(controls, arm):
     forbid = controls.get("forbid_mul_div_floor")
     if type(hint) is not bool or type(forbid) is not bool:
         return "unknown"
-    return {(False, False): "baseline", (True, False): "hint_removed",
-            (False, True): "call_forbidden", (True, True): "joint_ablation"}[hint, forbid]
+    return next(name for name, values in MATRIX.items() if values == (hint, forbid))
 
 
 def budget_method(mode, maximum):
@@ -82,7 +85,8 @@ FAILURES = {
     "smt_counterexample", "vacuous_contract", "solver_unknown", "solver_skipped", "ablation_forbidden_builtin",
     "axiom_rejected", "axiom_unknown", "axiom_skipped", "axiom_parse_type_or_effect_error",
     "candidate_contains_hole", "unresolved_hole", "insufficient_evidence", "other",
-    "cli_timeout", "cli_error",
+    "cli_timeout", "cli_error", "stalled", "infrastructure_error", "toolchain_drift", "cancelled",
+    "replay_exhausted", "incomplete_response", "context_changed",
 }
 
 

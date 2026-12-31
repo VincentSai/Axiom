@@ -294,7 +294,10 @@ oracle. Reference expressions are local fixtures. The only task context sent
 to the Axiom arm comes from hole extraction and prior repair feedback.
 
 Set `--t06-replay repeat` for two consecutive syntax errors or `wrong` for an
-invalid transition. `--disable-repeat-hints` keeps counting repeats while
+invalid transition. `--t06-replay nested` revisits one of two nested match
+sites, then proposes an invalid transition before replaying valid expressions.
+The single and split runs share the same per-arm limits and the same 22 hidden tests.
+`--disable-repeat-hints` keeps counting repeats while
 disabling the alternative example. The corresponding CLI solve switch is
 `--no-repeat-hints`. Mock token counts are estimates. Mock runs provide no
 evidence about model quality.
@@ -317,10 +320,94 @@ for the same round abort. Re-imported observations count once. Older reports
 have a separate schema and incomplete configurations are isolated.
 
 Fractions count completed task runs with known outcomes. The repeat fraction
-counts consecutive same-site repetitions divided by all parse failures, within
-each hole. A zero denominator is undefined. Interrupted rows are listed outside
+counts same-site repetitions divided by all parse failures within each hole.
+Schema 4 includes nonconsecutive recurrences. Earlier versions counted
+consecutive repeats. A zero denominator is undefined. Interrupted rows are listed outside
 success denominators. Budget failures count as failures. Cost per hidden success
 includes tokens from all attempts, including interrupted ones. Unknown usage or
 zero successes yield null. Missing metrics remain unknown. Malformed files and
 empty inputs are counted separately. Interpret variation across rounds before
 drawing conclusions.
+
+## Offline repair replay
+
+Build the current CLI first. The examples below use the repository root and
+require local Z3 and Rust. On Windows the executable has the `.exe` suffix.
+Save this JSON array as `target/credit-script.json`.
+
+```json
+["deposit", "if balance + deposit >= max_cap { max_cap } else { balance + deposit }", null]
+```
+
+```sh
+python examples/benchmark_hole_eval/run_eval.py --mode ab --arms axiom-hole --task t03_safe_capped_credit --engine mock --dry-run-mock --replay-candidates target/credit-script.json --max-steps 3 --max-tokens-budget 10000 --axiom-bin target/release/axiom --out-json target/repair.json --out-md target/repair.md
+python examples/benchmark_hole_eval/run_eval.py --mode t06 --engine mock --dry-run-mock --t06-replay nested --axiom-bin target/release/axiom --out-json target/nested.json
+```
+
+Each array entry consumes one model call. A string supplies the candidate.
+An explicit `null` supplies the local reference for the current hole. Exhausting
+the array stops the replay. Mock Axiom history includes the redacted system
+and user prompts actually passed to each replay request. Treat these reports
+as source material. The aggregator omits prompt text.
+
+The runner uses `axiom pool inspect-candidate <file> --hole <id> --expr <expression-file> --db <db> --strict --json`
+to parse before submitting. The inspection reads the expression from a file
+and reports the AST and verification-context digests, builtin use and any
+syntax diagnostic. Only a successful strict submission can supply proof.
+Each hole starts with empty rejection memory. If the verification context
+changes, replay stops before sending stale feedback to the next request.
+A repeated rejected AST costs a call and tokens but skips submission and
+stops the repair. Each syntax site gets at most one change of strategy on
+the next actual request. A third occurrence stops repair, or a second if
+enhanced feedback is disabled. A spent call or token budget takes priority.
+Tool failures and incomplete responses
+stop without caching a rejection. Check `stop_reason`, `duplicate_candidates`,
+`strict_submissions`, `strategy_switches`, `model_calls` and `token_source`.
+
+T03 feedback retains up to four exact assignments keyed by function,
+obligation, kind and typed values. Earlier omissions are counted. T07 uses
+the latest type or effect diagnosis and preserves the original permissions.
+Both run normal strict assembly and host tests after a successful repair.
+
+## Paired mul_div_floor ablation
+
+```sh
+python examples/benchmark_hole_eval/run_eval.py --mode ablation --engine mock --dry-run-mock --axiom-bin target/release/axiom --out-json target/matrix.json --out-md target/matrix.md
+python examples/benchmark_hole_eval/summarize_runs.py target/matrix.json --out-json target/comparison.json --out-md target/comparison.md
+```
+
+This offline protocol uses one fixed T04 candidate sequence in four settings.
+It makes no inference requests. The first candidate calls the builtin with
+intervening whitespace and comments. The fallback uses ordinary arithmetic,
+a similar identifier and a call inside a comment. `builtin_used` counts
+submitted candidates containing a builtin call. `builtin_blocked` counts
+rejections under the permission control. Both use strict AST inspection.
+
+| Setting | System hint | Call allowed |
+| --- | --- | --- |
+| baseline | yes | yes |
+| hint_removed | no | yes |
+| call_forbidden | yes | no |
+| joint_ablation | no | no |
+
+For individually collected `--mode ab --arms axiom-hole` reports, pass the
+same `--round-id` to each setting in a round, and a different ID in each
+new round. Use the existing `--disable-mul-div-floor-hint` and
+`--forbid-mul-div-floor` flags independently. The fixed matrix defaults to
+round `offline-t04-1`. Paired runs check the CLI and solver against a supplied
+lock or freeze their observed digests for the current evaluation. The report
+also records the host Rust version digest, task source and hidden suite digest,
+model settings, a digest of the resolved provider endpoint for live runs,
+replay digest, repair policy and budget. Live observations
+and offline estimates stay separate. Missing or conflicting settings,
+unknown controls and incomplete quartets are reported. Duplicate imports
+count once. Conflicting results in one cell abort aggregation.
+
+Hint deltas use shown minus hidden at fixed permission. Permission deltas
+use allowed minus forbidden at fixed hint. Interaction subtracts the hint
+delta under prohibition from the hint delta under permission, using complete
+quartets only. Higher pass deltas mean more observed passes. Higher call or
+token deltas mean more consumption. A missing measurement remains unknown.
+The historical `no_muldiv` condition changes both factors. Neither that
+contrast nor these offline or single-round checks establish a causal effect
+or model advantage.

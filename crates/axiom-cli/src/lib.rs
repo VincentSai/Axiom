@@ -297,6 +297,22 @@ pub enum Commands {
 
 #[derive(Debug, Subcommand)]
 pub enum PoolAction {
+    /// Inspect an expression file without submitting it or issuing a proof.
+    InspectCandidate {
+        file: PathBuf,
+        #[arg(long)]
+        hole: String,
+        /// Path to the candidate text, never interpreted as an inline expression.
+        #[arg(long)]
+        expr: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show current hole tasks, pending holes, and resolution status in an Axiom file.
     Status {
         file: PathBuf,
@@ -2237,6 +2253,95 @@ fn create_task_pool(
 
 fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
     match action {
+        PoolAction::InspectCandidate {
+            file,
+            hole,
+            expr,
+            db,
+            strict,
+            json,
+        } => {
+            let (module, paths) = load_module_for_cli(&file)?;
+            if !extract_holes(&module)
+                .iter()
+                .any(|task| task.hole_id == hole)
+            {
+                return Err(CliError::Pool(PoolError::UnknownHole(hole)));
+            }
+            let sources = paths
+                .iter()
+                .map(|path| {
+                    Ok((
+                        path.to_string_lossy(),
+                        sha256_hex(read_source(path)?.as_bytes()),
+                    ))
+                })
+                .collect::<Result<Vec<_>, CliError>>()?;
+            // Opening the pool itself would initialize a missing DB and may persist migrations.
+            let initial = compute_module_hash(&module);
+            let mut root = initial.clone();
+            if let Some(path) = &db {
+                if path.try_exists().map_err(|source| CliError::ReadSource {
+                    path: path.clone(),
+                    source,
+                })? {
+                    root = AstDatabase::read_snapshot(path)
+                        .map_err(|source| CliError::OpenDatabase {
+                            path: path.clone(),
+                            source,
+                        })?
+                        .current_root()
+                        .unwrap_or(initial);
+                }
+            }
+            let context = axiom_db::compute_hash(
+                "context",
+                &(
+                    sources,
+                    root,
+                    &hole,
+                    strict,
+                    current_verification_profile_hash(),
+                    resolve_solver_identity(),
+                ),
+            );
+            let text = read_source(&expr)?;
+            let parsed = axiom_parser::parse_strict_expr(&text);
+            let ast = parsed.as_ref().ok().map(axiom_db::compute_expr_hash);
+            if json {
+                let mut uses_mul_div_floor = false;
+                let mut rejection = None;
+                match parsed {
+                    Ok(tree) => axiom_ast::visit_expr(&tree, &mut |node| {
+                        if let axiom_ast::Expr::Call { callee, .. } = node {
+                            uses_mul_div_floor |= matches!(callee.as_ref(), axiom_ast::Expr::Ident(name) if name == "mul_div_floor");
+                        }
+                    }),
+                    Err(err) => {
+                        rejection = axiom_agent_pool::SubmitOutcomeDto::from_pool_error(
+                            &hole,
+                            &PoolError::Parse(err),
+                            &text,
+                        );
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "context_digest": context,
+                        "ast_digest": ast,
+                        "uses_mul_div_floor": uses_mul_div_floor,
+                        "parse_rejection": rejection,
+                    })
+                );
+            } else {
+                println!(
+                    "Context {context}, candidate {}",
+                    ast.map_or_else(|| "invalid".to_owned(), |id| id.to_string())
+                );
+            }
+            Ok(())
+        }
         PoolAction::Status {
             file,
             db,
@@ -2489,7 +2594,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 timeout_secs,
                 max_steps,
             };
-            let outcome = axiom_agent_pool::llm::solve_and_heal_with_options(
+            let outcome = axiom_agent_pool::llm::solve_and_heal_report(
                 &mut pool,
                 &hole,
                 &config,
@@ -2546,6 +2651,7 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     }
                 };
 
+                pool.ensure_current_sources().map_err(CliError::Pool)?;
                 write_file_atomic(&target_path, &patched)?;
                 if json {
                     eprintln!(
@@ -2575,6 +2681,19 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                     }
                 );
                 println!("  Total Steps: {}", outcome.total_steps);
+                println!("  Stop reason: {:?}", outcome.stop_reason);
+                if let Some(reason) = &outcome.infrastructure_error {
+                    println!("  Infrastructure: {reason}");
+                }
+                println!("  Model calls: {}", outcome.model_calls);
+                println!("  Strict submissions: {}", outcome.strict_submissions);
+                println!("  Duplicate candidates: {}", outcome.duplicate_candidates);
+                println!("  Strategy switches: {}", outcome.strategy_switches);
+                let tokens = outcome
+                    .usage
+                    .total_tokens
+                    .map_or_else(|| "unknown".into(), |n| n.to_string());
+                println!("  Total tokens: {tokens}");
                 if let Some(sol) = &outcome.final_solution {
                     println!("  Solution:    {}", sol);
                 }
@@ -2595,7 +2714,8 @@ fn handle_pool_action(action: PoolAction) -> Result<(), CliError> {
                 Ok(())
             } else {
                 Err(CliError::HoleVerificationRejected(format!(
-                    "failed to find verified solution within {max_steps} steps"
+                    "no verified solution after {} calls ({:?})",
+                    outcome.model_calls, outcome.stop_reason
                 )))
             }
         }

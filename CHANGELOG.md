@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Planned for 1.4.2
+- Extended the [read-only MCP server](tools/mcp_verify/README.md) with toolchain identity, HoleTask extraction, isolated strict candidate checks and per-obligation failure explanations.
+- Added [five blind tasks](examples/mcp_credit_agent/README.md) with a separate offline Agent, independent Rust acceptance and reports separating first proofs, repairs and host outcomes by evidence source.
+- Bounded self-healing with context-scoped AST deduplication, counterexample history, targeted syntax and effect feedback, and explicit stop reasons and usage counts.
+- Added an [offline four-arm replay](examples/benchmark_hole_eval/README.md) and paired comparisons for the independent `mul_div_floor` hint and call controls. Replays validate the workflow without measuring model performance.
+
 ### Planned for 1.4.1
 - Added an [external Agent walkthrough](examples/mcp_credit_agent/README.md) using real MCP counterexamples, a separate offline search mode and a Rust acceptance host.
 - Added a shared Axiom and Z3 binary lock, provenance checks, and process tests for the verifier, repair loop and evaluation runner.

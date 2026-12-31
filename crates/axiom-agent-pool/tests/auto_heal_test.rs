@@ -75,6 +75,202 @@ fn test_auto_heal_aborts_when_max_steps_exceeded() {
 }
 
 #[test]
+fn a_vacuous_specification_cannot_be_repaired_by_another_candidate() {
+    let mut pool = AgentTaskPool::from_source(
+        "fn f(x: Int) -> Int requires { x > 1, x < 0 } ensures { result == x } { ?h }",
+    )
+    .unwrap();
+    let out = solve_and_heal_with_strategy(&mut pool, "h", 2, |_, _| "x".into()).unwrap();
+    assert_eq!((out.model_calls, out.strict_submissions), (1, 1));
+    assert_eq!(
+        out.history[0].failure_kind,
+        Some(HealFailureKind::VacuousContract)
+    );
+    assert!(!out.success && pool.commits().is_empty());
+    assert_eq!(
+        serde_json::to_value(out).unwrap()["stop_reason"],
+        "vacuous_contract"
+    );
+}
+
+#[test]
+fn failed_heals_never_publish_drafts_even_in_a_permissive_pool() {
+    use axiom_agent_pool::{HoleStatus, PoolVerificationPolicy};
+    let mut pool = AgentTaskPool::from_source("fn f(x: Int) -> Int { ?h }")
+        .unwrap()
+        .with_policy(PoolVerificationPolicy::Permissive);
+    let out = solve_and_heal_with_strategy(&mut pool, "h", 1, |_, _| "x".into()).unwrap();
+    assert!(!out.success && out.final_solution.is_none());
+    assert_eq!(pool.policy(), PoolVerificationPolicy::Permissive);
+    assert_eq!(pool.hole_status("h"), Some(HoleStatus::Unresolved));
+}
+
+#[test]
+fn incomplete_verification_is_never_remembered_as_a_candidate_failure() {
+    let mut pool =
+        AgentTaskPool::from_source("fn f(x: Float) -> Float ensures { result == x } { ?h }")
+            .unwrap();
+    let out = solve_and_heal_with_strategy(&mut pool, "h", 5, |_, _| "x".into()).unwrap();
+    assert_eq!((out.model_calls, out.strict_submissions), (1, 1));
+    assert!(out.history.is_empty() && out.final_solution.is_none() && pool.commits().is_empty());
+    assert!(out
+        .infrastructure_error
+        .as_deref()
+        .unwrap()
+        .contains("skipped"));
+    assert_eq!(
+        serde_json::to_value(out).unwrap()["stop_reason"],
+        "infrastructure_error"
+    );
+}
+
+#[test]
+fn margin_repair_tracks_the_current_rule_without_granting_effects() {
+    let mut pool = AgentTaskPool::from_source(include_str!(
+        "../../../examples/benchmark_hole_eval/tasks/t07_effect_sandbox.ax"
+    ))
+    .unwrap();
+    let attempts = [
+        ("true", "return type", HealFailureKind::TypeError),
+        (
+            "total_capital(p)",
+            "specification-only",
+            HealFailureKind::TypeError,
+        ),
+        (
+            "RiskFeed.fetch_score(p.id)",
+            "pure function",
+            HealFailureKind::EffectViolation,
+        ),
+        (
+            "execute_margin_flow(p, margin)",
+            "effectful helper",
+            HealFailureKind::EffectViolation,
+        ),
+        (
+            "std.fs.read(p.id)",
+            "external host",
+            HealFailureKind::EffectViolation,
+        ),
+    ];
+    let fix = "if margin > 0.0d && risk_score < 80 && (p.locked_margin + margin) * 2 <= p.available + p.locked_margin { Some(Portfolio { ...p, available: p.available - margin, locked_margin: p.locked_margin + margin }) } else { None }";
+    let out =
+        solve_and_heal_with_strategy(&mut pool, "t07_reserve_margin_impl", 6, |i, feedback| {
+            if let Some(message) = feedback {
+                assert!(message.contains(attempts[i - 1].1), "{message}");
+                assert!(
+                    message.contains("Option<Portfolio>") && message.contains("expression only"),
+                    "{message}"
+                );
+                assert!(!message.contains("inline the ghost") && !message.contains(fix));
+                assert!(
+                    !message.contains("RiskFeed") && !message.contains("AuditLog"),
+                    "{message}"
+                );
+            }
+            attempts.get(i).map_or(fix, |attempt| attempt.0).into()
+        })
+        .unwrap();
+    assert!(
+        out.success && pool.assemble_verified_module().is_ok(),
+        "{out:?}"
+    );
+    assert_eq!((out.model_calls, out.strict_submissions), (6, 6));
+    for (record, (_, _, kind)) in out.history.iter().zip(attempts) {
+        assert_eq!(record.failure_kind, Some(kind));
+    }
+}
+
+#[test]
+fn a_used_syntax_strategy_cannot_restart_at_the_same_site() {
+    for (limit, expected) in [(3, "call_budget_exhausted"), (8, "stalled")] {
+        let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+        let out = solve_and_heal_with_strategy(&mut pool, "abs_impl", limit, |_, _| {
+            "match x { 0 => 0 _ => x }".into()
+        })
+        .unwrap();
+        assert_eq!((out.model_calls, out.strict_submissions), (3, 0));
+        assert_eq!((out.repeated_errors, out.strategy_switches), (2, 1));
+        assert!(!out.success && out.final_solution.is_none());
+        assert_eq!(serde_json::to_value(&out).unwrap()["stop_reason"], expected);
+    }
+}
+
+#[test]
+fn a_recurring_inner_match_site_gets_one_local_repair_before_reverification() {
+    let mut pool = AgentTaskPool::from_source(
+        "fn transition(active: Bool, event: Bool) -> Bool
+         ensures { result == (active && event) } { ?transition }",
+    )
+    .unwrap();
+    let first = "match active { true => match event { true => true _ => false }, _ => false }";
+    let other = "match active { false => match event { true => true _ => false }, _ => false }";
+    let out = solve_and_heal_with_strategy(&mut pool, "transition", 6, |i, feedback| {
+        if let Some(message) = feedback {
+            assert_eq!(message.contains("Minimal example"), i == 3, "{message}");
+            if i == 3 {
+                assert!(
+                    message.contains("innermost") && message.contains("match event"),
+                    "{message}"
+                );
+                assert!(message.contains("other branches"), "{message}");
+            }
+            if i == 4 {
+                assert!(message.contains("transition::ensures_0"), "{message}");
+            }
+        }
+        [first, other, first, "false", "active && event"][i].into()
+    })
+    .unwrap();
+    assert_eq!((out.repeated_errors, out.strategy_switches), (1, 1));
+    assert_eq!((out.model_calls, out.strict_submissions), (5, 2));
+    assert_eq!(
+        out.history[3].failure_kind,
+        Some(HealFailureKind::SmtCounterexample)
+    );
+    assert!(out.success && pool.assemble_verified_module().is_ok());
+}
+
+#[test]
+fn bounded_witness_memory_deduplicates_models_and_marks_omissions() {
+    let mut pool = AgentTaskPool::from_source(
+        "fn f(x: Int) -> Int requires { x == 9007199254740993 }
+         ensures { result <= 0, result <= 1, result <= 2, result <= 3, result <= 4 } { ?h }",
+    )
+    .unwrap();
+    let out = solve_and_heal_with_strategy(&mut pool, "h", 3, |i, feedback| {
+        if let Some(message) = feedback {
+            assert_eq!(
+                message.matches("x = 9007199254740993 (Int)").count(),
+                4,
+                "{message}"
+            );
+            assert!(message.contains("1 omitted"), "{message}");
+        }
+        ["5", "6", "0"][i].into()
+    })
+    .unwrap();
+    assert!(out.success && out.history[2].proved);
+    assert_eq!(out.strict_submissions, 3);
+}
+
+#[test]
+fn repeated_ast_reuses_the_rejection_but_consumes_the_call() {
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+    let outcome = solve_and_heal_with_strategy(&mut pool, "abs_impl", 3, |step, _| {
+        ["true", "false", " (( /* trivia */ true )) // duplicate"][step].into()
+    })
+    .unwrap();
+    let report = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(report["model_calls"], 3);
+    assert_eq!(report["strict_submissions"], 2);
+    assert_eq!(report["duplicate_candidates"], 1);
+    assert_eq!(report["history"][2]["duplicate_of"], 0);
+    assert_eq!(outcome.history[2].reason, outcome.history[0].reason);
+    assert!(!outcome.success && pool.commits().is_empty());
+}
+
+#[test]
 fn test_codex_cli_watchdog_timeout_kills_process_and_fails_closed() {
     use axiom_agent_pool::auto_heal::call_codex_cli_with_timeout;
     use std::path::Path;
@@ -187,6 +383,16 @@ fn auto_heal_distinguishes_syntax_repair_from_smt_counterexample_repair() {
 }
 
 #[test]
+fn provider_failure_does_not_echo_process_output() {
+    use axiom_agent_pool::auto_heal::call_codex_cli_with_timeout;
+    // libtest rejects the Codex flags and writes a diagnostic to stderr.
+    let exe = std::env::current_exe().unwrap();
+    let message = call_codex_cli_with_timeout("", &exe, 5000).unwrap_err();
+    assert!(message.starts_with("codex execution failed (status: "));
+    assert!(message.ends_with(')'), "{message}");
+}
+
+#[test]
 fn repeated_separator_failures_switch_only_the_next_allowed_prompt() {
     use axiom_agent_pool::auto_heal::solve_and_heal_with_strategy_options;
     for (limit, enabled, switched) in [(2, true, 0), (4, true, 1), (4, false, 0)] {
@@ -215,9 +421,12 @@ fn repeated_separator_failures_switch_only_the_next_allowed_prompt() {
             },
         )
         .unwrap();
-        assert_eq!(calls, limit);
-        assert_eq!(out.success, limit == 4);
+        assert_eq!(calls, if enabled { limit } else { 2 });
+        assert_eq!(out.success, enabled && limit == 4);
         let report = serde_json::to_value(out).unwrap();
+        if !enabled {
+            assert_eq!(report["stop_reason"], "stalled");
+        }
         assert_eq!(report["repeated_errors"], 1);
         assert_eq!(report["strategy_switches"], switched);
     }

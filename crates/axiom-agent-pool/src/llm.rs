@@ -18,16 +18,14 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axiom_smt::ObligationReport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::auto_heal::{
-    build_hole_prompt_with_obligations, classify_healing_kind, classify_smt_failure_kind,
-    clean_expression_output, solve_and_heal_codex, solve_and_heal_mock, AutoHealOutcome,
-    HealStepRecord, RepairTracker,
+    clean_expression_output, run_repair, solve_and_heal_codex, solve_and_heal_mock,
+    AutoHealOutcome, TokenUsage,
 };
-use crate::{AgentTaskPool, HoleStatus, PoolError};
+use crate::{AgentTaskPool, PoolError};
 
 /// All canonical engine names accepted by [`solve_and_heal_with_config`].
 pub const AVAILABLE_ENGINES: &str = "mock, codex, openai, anthropic, gemini, ollama, openai-compat";
@@ -240,6 +238,21 @@ pub fn solve_and_heal_with_options(
     config: &SolveConfig,
     enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
+    let outcome = solve_and_heal_report(pool, hole_id, config, enhance)?;
+    if let Some(reason) = outcome.infrastructure_error {
+        return Err(PoolError::CasFailure(reason));
+    }
+    Ok(outcome)
+}
+
+/// Preserve call and usage accounting even when a model or verifier stops mid-run.
+/// Configuration errors before the first request still return a pool error.
+pub fn solve_and_heal_report(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    config: &SolveConfig,
+    enhance: bool,
+) -> Result<AutoHealOutcome, PoolError> {
     let task = pool
         .task_for_hole(hole_id)
         .cloned()
@@ -248,14 +261,14 @@ pub fn solve_and_heal_with_options(
     let engine = config.engine.trim();
     match engine.to_ascii_lowercase().as_str() {
         "mock" => solve_and_heal_mock(pool, hole_id, &task, config.max_steps),
-        "codex" => solve_and_heal_codex(pool, hole_id, &task, config.max_steps, enhance),
+        "codex" => solve_and_heal_codex(pool, hole_id, config.max_steps, enhance),
         _ => {
             let provider = LlmProvider::parse(engine).ok_or_else(|| {
                 PoolError::CasFailure(format!(
                     "unsupported auto-heal engine `{engine}` (available: {AVAILABLE_ENGINES})"
                 ))
             })?;
-            solve_and_heal_llm(pool, hole_id, &task, provider, config, enhance)
+            solve_and_heal_llm(pool, hole_id, provider, config, enhance)
         }
     }
 }
@@ -263,118 +276,39 @@ pub fn solve_and_heal_with_options(
 fn solve_and_heal_llm(
     pool: &mut AgentTaskPool,
     hole_id: &str,
-    task: &axiom_hole_extractor::HoleTask,
     provider: LlmProvider,
     config: &SolveConfig,
     enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
     let resolved = resolve_provider_config(provider, config)?;
 
-    let mut tracker = RepairTracker::default();
-    let mut history = Vec::new();
-    let mut last_feedback: Option<String> = None;
-    let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
-    let mut last_cand: Option<String> = None;
-    let mut final_solution = None;
-    let mut success = false;
-    let mut total_steps = 0;
-
-    for step in 0..config.max_steps {
-        total_steps += 1;
-        let user_prompt = build_hole_prompt_with_obligations(
-            task,
-            last_cand.as_deref(),
-            last_feedback.as_deref(),
-            &last_failed_obligations,
-        );
-
-        let raw_response = call_llm_provider(&resolved, SYSTEM_PROMPT, &user_prompt)?;
-        if resolved
-            .api_key
-            .as_deref()
-            .is_some_and(|key| !key.is_empty() && raw_response.contains(key))
-        {
-            return Err(PoolError::CasFailure(
-                "Provider response contained a configured credential and was discarded.".into(),
-            ));
-        }
-        let candidate = clean_expression_output(&raw_response);
-        if candidate.is_empty() {
-            return Err(PoolError::CasFailure(format!(
-                "LLM provider `{}` returned an empty expression",
-                resolved.provider.canonical_name()
-            )));
-        }
-        last_cand = Some(candidate.clone());
-
-        match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
-            Ok(outcome) => {
-                tracker.reset();
-                let dto = outcome.to_dto(hole_id);
-                let is_verified =
-                    dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
-                let failure_kind = if is_verified {
-                    None
-                } else {
-                    Some(classify_smt_failure_kind(&outcome.smt_result))
-                };
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: dto.status,
-                    counter_example: dto.counter_example.clone(),
-                    reason: dto.reason.clone(),
-                    proved: dto.proved,
-                    failure_kind,
-                    failed_obligations: dto.failed_obligations.clone(),
-                };
-                history.push(record);
-
-                if is_verified {
-                    final_solution = Some(candidate);
-                    success = true;
-                    break;
-                }
-
-                last_feedback = dto.counter_example.or(dto.reason);
-                last_failed_obligations = dto.failed_obligations;
+    run_repair(
+        pool,
+        hole_id,
+        config.max_steps,
+        enhance,
+        |_, feedback, usage| {
+            let user_prompt = feedback.prompt();
+            let raw_response = call_llm_provider(&resolved, SYSTEM_PROMPT, &user_prompt, usage)?;
+            if resolved
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty() && raw_response.contains(key))
+            {
+                return Err(PoolError::CasFailure(
+                    "Provider response contained a configured credential and was discarded.".into(),
+                ));
             }
-            Err(
-                err @ (PoolError::Parse(_)
-                | PoolError::EffectViolation(_)
-                | PoolError::TypeError(_)
-                | PoolError::CandidateContainsHole(_)),
-            ) => {
-                if matches!(err, PoolError::Parse(_)) {
-                    last_cand = None;
-                }
-                let (feedback, record) = tracker.rejection(
-                    step,
-                    &err,
-                    candidate,
-                    enhance && step + 1 < config.max_steps,
-                );
-                last_feedback = Some(feedback);
-                last_failed_obligations.clear();
-                history.push(record);
+            let candidate = clean_expression_output(&raw_response);
+            if candidate.is_empty() {
+                return Err(PoolError::CasFailure(format!(
+                    "LLM provider `{}` returned an empty expression",
+                    resolved.provider.canonical_name()
+                )));
             }
-            Err(other_err) => {
-                return Err(other_err);
-            }
-        }
-    }
-
-    let healing_kind = classify_healing_kind(&history, success);
-    Ok(AutoHealOutcome {
-        hole_id: hole_id.to_string(),
-        success,
-        final_solution,
-        total_steps,
-        healing_kind,
-        repeated_errors: tracker.repeated,
-        strategy_switches: tracker.switches,
-        history,
-    })
+            Ok(candidate)
+        },
+    )
 }
 
 fn read_nonempty_env(name: &str) -> Option<String> {
@@ -753,6 +687,7 @@ fn call_llm_provider(
     config: &ResolvedProviderConfig,
     system_prompt: &str,
     user_prompt: &str,
+    usage: &mut TokenUsage,
 ) -> Result<String, PoolError> {
     let payload = build_request_body(config, system_prompt, user_prompt)?;
     let parsed_url = parse_url(&config.endpoint_url)?;
@@ -791,6 +726,60 @@ fn call_llm_provider(
             config.provider.canonical_name()
         ))
     })?;
+
+    let (data, input, output, total) = match config.provider {
+        LlmProvider::Gemini => (
+            &response_json["usageMetadata"],
+            "promptTokenCount",
+            "candidatesTokenCount",
+            "totalTokenCount",
+        ),
+        LlmProvider::Anthropic => (
+            &response_json["usage"],
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+        ),
+        _ => (
+            &response_json["usage"],
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+        ),
+    };
+    usage.prompt_tokens = data[input].as_u64();
+    usage.completion_tokens = data[output].as_u64();
+    usage.total_tokens = data[total]
+        .as_u64()
+        .or_else(|| usage.prompt_tokens?.checked_add(usage.completion_tokens?));
+
+    // Some compatible endpoints omit the finish marker. An explicit marker
+    // must indicate a complete response even when the text happens to parse.
+    let complete = match config.provider {
+        LlmProvider::Anthropic => response_json
+            .get("stop_reason")
+            .is_none_or(|r| matches!(r.as_str(), Some("end_turn" | "stop_sequence"))),
+        LlmProvider::Gemini => response_json
+            .pointer("/candidates/0/finishReason")
+            .is_none_or(|r| r == "STOP"),
+        _ => {
+            response_json
+                .pointer("/choices/0/finish_reason")
+                .is_none_or(|r| r == "stop")
+                && response_json
+                    .pointer("/choices/0/message/refusal")
+                    .is_none_or(Value::is_null)
+        }
+    };
+    if !complete
+        || response_json
+            .get("error")
+            .is_some_and(|error| !error.is_null())
+    {
+        return Err(PoolError::CasFailure(
+            "Provider returned an incomplete or refused response".into(),
+        ));
+    }
 
     extract_response_text(config.provider, &response_json).ok_or_else(|| {
         PoolError::CasFailure(format!(

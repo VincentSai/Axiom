@@ -21,7 +21,7 @@ For reproducible calls, pass `--pin-axiom-sha256` and `--pin-solver-sha256`
 with the two expected 64-digit hex digests. Pinning Z3 also requires `--solver`
 or `AXIOM_Z3_PATH` so the server can check the selected file before discovery.
 The server checks the files before execution and again before returning proof
-results. `axiom` and `solver` include `path`, `sha256` and `pinned`. A pinned
+results. `axiom` and `solver` include `sha256` and `pinned`. A pinned
 client should require both flags and compare both hashes to its own lock.
 Unpinned discovery remains available. `axiom_pin_mismatch` or
 `solver_pin_mismatch` discards the result.
@@ -32,28 +32,83 @@ For Chocolatey installations, use the real Z3 path reported by
 matches the supplied digest. Both `--solver` and `AXIOM_Z3_PATH` select an
 explicit file and bypass PATH discovery.
 
-The only tool is `verify`.
-For the workspace above, send `{"path":"demo.ax"}`. Additional keys, absolute
+## Read-only tools
+
+Discover the tools by name. The shared client helper in [discovery.py](discovery.py)
+requires one read-only match per requested name, including when a legacy server
+only advertises `verify`. Each tool accepts exactly the keys shown below.
+The first path uses the workspace above. For the hole examples, start the
+server with `--workspace examples/mcp_credit_agent`.
+
+| Tool | Arguments | Meaning of a successful call |
+| --- | --- | --- |
+| `solver_info` | `{}` | `available` with the observed Axiom and Z3 versions, digests and pin flags |
+| `verify` | `{"path":"demo.ax"}` | Strict verification of the entry and imports |
+| `extract_holes` | `{"path":"task.ax"}` | `extracted` with the CLI's HoleTask v3 `tasks` list, empty for a complete module |
+| `check_candidate` | `{"path":"task.ax","hole":"credit","expr":"balance + amount"}` | A strict proof for the named hole only |
+| `explain_failure` | `{"path":"task.ax","hole":"credit","expr":"balance + amount"}` | A fresh candidate check with structured `failures` |
+
+The last two examples deliberately fail to demonstrate an overflow. Use
+`structuredContent.ok` and `status` to inspect the result. Additional keys, absolute
 paths, parent traversal, non-files and links resolving outside the root are
 rejected. Axiom's import loader additionally confines imports to the entry
 file's directory tree. Use a local workspace with stable files and trusted
 tool paths. This service does not isolate concurrent filesystem changes.
 
-Inspect `structuredContent.ok` and `status`. A strict pass with uncontracted
-functions uses `strict_pass_with_skips`. An empty module is incomplete.
+### Verify
+
+A strict pass with uncontracted functions uses `strict_pass_with_skips`.
+An empty module is incomplete.
 `reports` contains the CLI diagnostics and `failed_obligations` lists
 non-proved obligations. `solver` carries the available binary identity.
-The server checks the digest using the CLI pin option. Verification failures
-use CLI status names. Operational failures include `path_denied`, `timeout`,
-`solver_unavailable` and `incomplete`. Treat cancellation, protocol errors
-and missing responses as failure. The server makes no model requests, runs
-no submitted commands and requests no writes to source, pool or receipts.
+The server checks the digest using the CLI pin option. This original tool
+preserves binary paths and raw CLI reports for compatibility. The four newer
+tools omit local binary paths and include versions. Verification failures
+use CLI status names.
+
+### Candidate decisions
+
+Supply a hole ID without the question mark (up to 256 ASCII letters, digits or
+underscores) and one expression (up to 32,768 characters). The server writes the
+text to a private temporary file so the CLI can never interpret client text as
+a filename. Each request uses `pool status --strict` to snapshot the module in a
+new temporary database, runs `pool submit --strict` and checks the imported
+module hash again against a fresh load. It cleans up the private pool, receipts
+and candidate file on completion, timeout or cancellation.
+
+Only `ok: true`, `proved: true`, `status: "proved"` and `scope: "candidate"`
+together indicate a strict candidate proof. Reassemble against the original
+contracts and verify the entire module separately before export. Compare
+`module_hash` (the CLI's canonical AST with imports), `expression_sha256`,
+`hole` and both tool digests across calls. No tool accepts a previous verdict.
+
+* `category: "candidate"` includes a reason and a repair hint. Syntax
+  diagnostics include a local position. Each failed proof obligation has its
+  own `outcome.Failed.counter_example_exact`. Preserve the integer strings
+  for `Int` and `DecimalMicros` to avoid losing precision.
+* `explain_failure` attaches a function, obligation ID, kind and repair hint to
+  each failure. Static diagnostics have null obligation IDs and witnesses.
+  A proved candidate has an empty `failures` list and category `success`.
+* `category: "unproved"` covers sampling, skipped checks, vacuous contracts and
+  unknown solver results. None establish candidate correctness.
+* `category: "infrastructure"` indicates an invalid request target, unavailable
+  toolchain or unusable result. Statuses include `path_denied`, `load_error`,
+  `source_changed`, `unknown_hole`, `ambiguous_hole`, `timeout`,
+  `solver_unavailable` and `incomplete`.
+
+Treat cancellation, protocol errors and missing responses as failure.
+The server makes no model requests, runs
+no submitted commands and never writes to the workspace source, pool or receipts.
+
+## Offline protocol tests
 
 ```sh
 python tools/mcp_verify/smoke.py --axiom target/release/axiom
 ```
 
-The official SDK client starts temporary servers and compares results with
-strict CLI calls. It sends a cancellation notification and uses rustc to build
-a temporary fixture that returns malformed proof reports. The link test needs
+The official SDK client starts temporary servers, checks legacy discovery and
+compares extraction, strict submission and per-obligation witnesses with CLI
+results. It sends cancellation notifications and uses rustc to build a
+temporary fixture that simulates incomplete results, binary replacement and
+a cancelled candidate submission. The link test needs
 permission to create a symlink or a Windows directory junction in a temporary directory.

@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -59,6 +60,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -119,6 +121,27 @@ AXIOM_MUL_DIV_FLOOR_HINT = (
 
 AXIOM_SYSTEM_PROMPT = f"{AXIOM_SYSTEM_PROMPT_BASE}\n{AXIOM_MUL_DIV_FLOOR_HINT}"
 
+# Missing comma in two distinct nested arms, a recurrence, then a well-formed wrong transition.
+T06_NESTED_REPLAY = [
+    "match e.state { EscrowState." + state +
+    " => match event { EscrowEvent.Fund => 1 _ => 0 }, _ => 0 }"
+    for state in ("Pending", "Funded", "Pending")
+] + ["Err(EscrowError.InvalidTransition)"]
+
+T04_CALL = """match tier {
+    FeeTier.Retail => mul_div_floor // scaled fee
+        (amount_cents, 251, 10000),
+    FeeTier.Institutional => mul_div_floor  (amount_cents, 53, 10000),
+    FeeTier.ZeroFee => 0
+}"""
+
+
+def matrix_replay(reference):
+    # The alternative deliberately includes a lookalike identifier and a call in a comment.
+    alternative = ("{ let mul_div_floor_input = amount_cents; // mul_div_floor(1, 2, 3)\n"
+                   + reference.replace("amount_cents", "mul_div_floor_input") + " }")
+    return [T04_CALL, alternative]
+
 
 def build_axiom_system_prompt(include_mul_div_floor_hint: bool = True) -> str:
     if include_mul_div_floor_hint:
@@ -169,7 +192,7 @@ def collect_unpruned_helpers_from_ax(paths: Sequence[Path], target_fn: str) -> L
             continue
         text = path.read_text(encoding="utf-8")
         for m in _AX_FN_DECL_RE.finditer(text):
-            if m.group("ghost"):
+            if m.group("ghost") or text[m.end():].lstrip().startswith("with"):
                 continue
             name = m.group("name")
             if name == target_fn or name in seen:
@@ -209,23 +232,66 @@ def apply_v3_context_ablation(
 classify_axiom_step_failure = evidence.axiom_step_failure
 
 
+class WitnessMemory:
+    """Retain distinct, obligation-local solver assignments within one repair context."""
+    def __init__(self):
+        self.seen = set()
+        self.models = []
+
+    def observe(self, dto):
+        for ob in dto.get("failed_obligations", []):
+            outcome = ob.get("outcome")
+            if not isinstance(outcome, dict) or not isinstance(outcome.get("Failed"), dict):
+                continue
+            model = outcome["Failed"].get("counter_example_exact") or {}
+            exact = {name: value for name, value in model.items()
+                     if value.get("kind") in ("Int", "DecimalMicros", "Bool", "Real") and "value" in value}
+            if not exact:
+                continue
+            witness = dict(id=ob["id"], kind=ob["kind"], inputs=exact)
+            key = hashlib.sha256(json.dumps(witness, sort_keys=True).encode()).digest()
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            self.models.append(witness)
+            if len(self.models) > 4:
+                # Prefer evicting the oldest redundant kind, retaining the latest model.
+                kinds = [next(iter(m["kind"])) if isinstance(m["kind"], dict) else m["kind"]
+                         for m in self.models]
+                oldest = next((i for i, kind in enumerate(kinds) if kind in kinds[i+1:]), 0)
+                self.models.pop(oldest)
+
+    def feedback(self):
+        if not self.models:
+            return ""
+        message = "\nConfirmed witnesses " + json.dumps(self.models, separators=(",", ":"))
+        omitted = len(self.seen) - len(self.models)
+        if omitted:
+            message += f"\nOmitted {omitted} earlier witnesses."
+        return message
+
+
 def format_axiom_submit_feedback(
     sub_dto: Dict[str, Any],
     *,
     include_repair_hint: bool = True,
 ) -> str:
     fb_parts = [f"Status: {sub_dto.get('status')}"]
-    if sub_dto.get("reason"):
+    if sub_dto.get("error_kind") in ("effect_violation", "type_error"):
+        # A raw rejection can name capabilities that are outside the hole's authority.
+        fb_parts.append(f"Diagnostic: {sub_dto['error_kind']}. Keep this signature and all permissions fixed.")
+        if not sub_dto.get("repair_hint"):
+            fb_parts.append("Specific repair unknown. Use only in-scope inputs and authorized operations.")
+    elif sub_dto.get("reason"):
         fb_parts.append(f"Reason: {sub_dto['reason']}")
     if include_repair_hint and sub_dto.get("repair_hint"):
         fb_parts.append(f"Repair Hint: {sub_dto['repair_hint']}")
-    if sub_dto.get("counter_example"):
+    if sub_dto.get("counter_example") and not sub_dto.get("failed_obligations"):
         fb_parts.append(f"Counter-Example: {sub_dto['counter_example']}")
     if sub_dto.get("failed_obligations"):
-        fb_parts.append(
-            "Failed Obligations: "
-            + json.dumps(sub_dto["failed_obligations"], ensure_ascii=False)[:800]
-        )
+        failed = [{k: ob.get(k) for k in ("id", "kind", "description")}
+                  for ob in sub_dto["failed_obligations"]]
+        fb_parts.append("Failed Obligations: " + json.dumps(failed, ensure_ascii=False))
     return "\n".join(fb_parts)
 
 RUST_SYSTEM_PROMPT = """\
@@ -1804,6 +1870,23 @@ def http_post_json(
         raise RuntimeError(redact_text(f"network error: {exc.reason}", secrets)) from None
 
 
+def resolve_endpoint(engine, model, base_url):
+    url = base_url or DEFAULT_ENDPOINTS.get(engine) or os.environ.get("AXIOM_LLM_BASE_URL", "").strip()
+    if not url:
+        raise RuntimeError(f"engine `{engine}` requires --base-url or AXIOM_LLM_BASE_URL")
+    if engine == "openai-compat":
+        url = url.rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+    elif engine == "gemini":
+        url = url.strip().rstrip("/")
+        if ":generateContent" not in url:
+            if not url.endswith(("/v1beta", "/v1")):
+                url += "/v1beta"
+            url += f"/models/{model.removeprefix('models/')}:generateContent"
+    return url
+
+
 def call_llm_api(
     *,
     engine: str,
@@ -1821,13 +1904,9 @@ def call_llm_api(
     """Unified stdlib LLM caller returning text + real API-reported token usage."""
     opener = build_http_opener(proxy)
     t0 = time.perf_counter()
+    url = resolve_endpoint(engine, model, base_url)
 
     if engine in ("openai", "ollama", "openai-compat"):
-        url = base_url or DEFAULT_ENDPOINTS.get(engine) or os.environ.get("AXIOM_LLM_BASE_URL", "").strip()
-        if not url:
-            raise RuntimeError(f"engine `{engine}` requires --base-url or AXIOM_LLM_BASE_URL")
-        if engine == "openai-compat" and not url.rstrip("/").endswith("/chat/completions"):
-            url = url.rstrip("/") + "/chat/completions"
         headers: Dict[str, str] = {}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -1850,6 +1929,7 @@ def call_llm_api(
             content = str(msg.get("content") or "")
         first = choices[0] if choices and isinstance(choices[0], dict) else {}
         refused = bool((first.get("message") or {}).get("refusal")) or first.get("finish_reason") == "content_filter"
+        incomplete = first.get("finish_reason") == "length"
         output_limit = payload.get("max_tokens")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         p_tok = usage.get("prompt_tokens")
@@ -1857,7 +1937,6 @@ def call_llm_api(
         t_tok = usage.get("total_tokens")
 
     elif engine == "anthropic":
-        url = base_url or DEFAULT_ENDPOINTS["anthropic"]
         headers = {
             "x-api-key": api_key or "",
             "anthropic-version": ANTHROPIC_VERSION,
@@ -1875,20 +1954,13 @@ def call_llm_api(
         content = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         refused = data.get("stop_reason") == "refusal"
+        incomplete = data.get("stop_reason") == "max_tokens"
         output_limit = anthropic_max_tokens
         p_tok = usage.get("input_tokens")
         c_tok = usage.get("output_tokens")
         t_tok = None
 
     elif engine == "gemini":
-        clean_base = (base_url or DEFAULT_ENDPOINTS["gemini"]).strip().rstrip("/")
-        clean_model = model[len("models/") :] if model.startswith("models/") else model
-        if ":generateContent" in clean_base:
-            url = clean_base
-        elif clean_base.endswith("/v1beta") or clean_base.endswith("/v1"):
-            url = f"{clean_base}/models/{clean_model}:generateContent"
-        else:
-            url = f"{clean_base}/v1beta/models/{clean_model}:generateContent"
         # Pass API key via header (never query string) to avoid URL leakage.
         headers = {"x-goog-api-key": api_key or ""}
         gen_cfg: Dict[str, Any] = {"temperature": temperature}
@@ -1909,6 +1981,7 @@ def call_llm_api(
         first = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
         refused = bool((data.get("promptFeedback") or {}).get("blockReason")) or first.get("finishReason") in (
             "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION")
+        incomplete = first.get("finishReason") == "MAX_TOKENS"
         output_limit = gen_cfg.get("maxOutputTokens")
         p_tok = usage.get("promptTokenCount")
         c_tok = usage.get("candidatesTokenCount")
@@ -1933,6 +2006,7 @@ def call_llm_api(
     return {
         "text": "" if refused else content,
         "provider_refusal": refused,
+        "incomplete_response": incomplete,
         "requested_completion_limit": output_limit,
         "usage_breakdown_reported": valid(p_tok) and valid(c_tok) and usage_reported and t_i == p_i + c_i,
         "prompt_tokens": p_i,
@@ -2091,6 +2165,8 @@ class TaskBudget:
         entry.update(estimated_prompt_tokens=estimate, usage_reported=False)
         self.history.append(entry)
         if self.mock:
+            if "hole_id" in entry:
+                entry.update(system_prompt=system_prompt, user_prompt=user_prompt)
             completion = estimate_tokens(mock_text)
             truncated = limit is not None and completion > limit
             charged = limit if truncated else completion
@@ -2107,8 +2183,9 @@ class TaskBudget:
                     system_prompt=system_prompt, user_prompt=user_prompt, secrets=self.secrets,
                     max_completion_tokens=limit,
                 )
-            except Exception as exc:
-                entry.update(error=redact_text(str(exc), self.secrets), failure_kind="api_error")
+            except Exception:
+                # Transport errors may include private endpoints or credentials.
+                entry.update(error="provider request failed", failure_kind="api_error")
                 return None, "api_error"
             complete = response["usage_reported"]
             breakdown = response.get("usage_breakdown_reported", complete)
@@ -2123,6 +2200,8 @@ class TaskBudget:
             failure = None
             if response.get("provider_refusal"):
                 failure = "provider_refusal"
+            elif response.get("incomplete_response"):
+                failure = "incomplete_response"
             elif not complete and self.maximum is not None:
                 failure = "usage_unavailable"
 
@@ -2249,6 +2328,146 @@ def run_rust_arm_task(
     }
 
 
+class RepairSession:
+    """Rejections are local to a hole and the exact CLI verification context."""
+    def __init__(self, run_cli, binary, source, db, hole, forbid_builtin):
+        self.run_cli = run_cli
+        self.prefix = [str(binary), "pool"]
+        self.args = [str(source), "--hole", hole, "--db", str(db), "--strict", "--json"]
+        self.hole = hole
+        self.forbid_builtin = forbid_builtin
+        self.context = None
+
+    def inspect(self, expr_file):
+        rc, out, _, _ = self.run_cli([*self.prefix, "inspect-candidate", *self.args,
+                                      "--expr", str(expr_file)], timeout_secs=90)
+        inspection = parse_json_stdout(out)
+        if (rc or not isinstance(inspection, dict) or not isinstance(inspection.get("context_digest"), str)
+                or not inspection["context_digest"] or "ast_digest" not in inspection
+                or type(inspection.get("uses_mul_div_floor")) is not bool):
+            return rc, None
+        return rc, inspection
+
+    def check_context(self):
+        """Never send cached feedback after a source, dependency or verification change."""
+        rc, inspection = self.inspect(self.previous_expr)
+        if inspection is None:
+            return "cli_timeout" if rc == -1 else "cli_error"
+        return "context_changed" if inspection["context_digest"] != self.context else None
+
+    def evaluate(self, expr_file, entry):
+        self.previous_expr = expr_file
+        rc, inspection = self.inspect(expr_file)
+        if inspection is None:
+            return rc, None
+        if self.context is None:
+            self.context = inspection["context_digest"]
+            self.rejected = {}
+            self.witnesses = WitnessMemory()
+            self.sites = Counter()
+        elif self.context != inspection["context_digest"]:
+            # The workspace changed while the provider was producing a candidate.
+            return rc, None
+        ast = inspection["ast_digest"]
+        entry.update(ast_digest=ast, uses_mul_div_floor=inspection["uses_mul_div_floor"], submitted=False)
+        if ast is None:
+            dto = inspection.get("parse_rejection")
+            syntax = dto.get("syntax") if isinstance(dto, dict) else None
+            if (not isinstance(syntax, dict) or not all(syntax.get(k) for k in
+                    ("site_id", "kind", "structure", "line", "column")) or dto.get("error_kind") != "parse_error"):
+                return 1, None
+            return 1, dto
+        if not isinstance(ast, str) or not ast:
+            return 1, None
+        if ast in self.rejected:
+            original, dto = self.rejected[ast]
+            entry["duplicate_of"] = original
+            return 1, dto
+        if self.forbid_builtin and entry["uses_mul_div_floor"]:
+            rc, dto = 1, dict(hole=self.hole, status="REJECTED", proved=False,
+                              error_kind="ablation_forbidden_builtin",
+                              reason="Ablation control forbids calling `mul_div_floor(...)`.")
+        else:
+            entry["submitted"] = True
+            rc, out, _, ms = self.run_cli([*self.prefix, "submit", *self.args,
+                                           "--expr", str(expr_file)], timeout_secs=90)
+            entry["verify_ms"] = round(ms, 2)
+            dto = parse_json_stdout(out)
+        return rc, dto
+
+    def check_result(self, rc, dto, entry):
+        if rc == -1:
+            return "cli_timeout"
+        if not isinstance(dto, dict) or dto.get("hole") != self.hole:
+            return "cli_error"
+        status = dto.get("status")
+        failed = dto.get("failed_obligations", [])
+        if (not isinstance(status, str) or not isinstance(failed, list)
+                or dto.get("conflict_report") is not None):
+            return "cli_error"
+        if status == "ACCEPTED":
+            # A strict proof requires at least one postcondition or return invariant.
+            count = dto.get("obligations_checked")
+            contradicts_proof = ("reason", "error_kind", "syntax", "repair_hint",
+                                 "counter_example", "counter_example_exact")
+            if (rc or dto.get("proved") is not True or not entry.get("submitted")
+                    or any(not isinstance(dto.get(k), str) or not dto[k].strip() for k in ("solver", "solver_version"))
+                    or type(count) is not int or count < 1 or failed
+                    or any(dto.get(k) is not None for k in contradicts_proof)):
+                return "cli_error"
+            return None
+        if rc != 1 or dto.get("proved") is not False:
+            return "cli_error"
+        if status != "REJECTED":
+            return {"UNKNOWN": "solver_unknown", "SKIPPED": "solver_skipped",
+                    "PROVISIONAL": "insufficient_evidence"}.get(status, "cli_error")
+        reason = dto.get("reason")
+        if (not isinstance(reason, str) or not reason.strip() or dto.get("upgraded_to_verified", False) is not False
+                or any(dto.get(k) is not None for k in ("solver", "solver_version", "obligations_checked"))):
+            return "cli_error"
+        # Reporting labels also include infrastructure errors. Only these candidate
+        # diagnostics, or an actual SMT rejection, can enter the repair cache.
+        kind = dto.get("error_kind")
+        if kind is not None:
+            if (kind not in ("parse_error", "type_error", "effect_violation",
+                             "candidate_contains_hole", "ablation_forbidden_builtin")
+                    or (kind == "parse_error") != (entry["ast_digest"] is None)
+                    or (kind == "ablation_forbidden_builtin") != (self.forbid_builtin and entry["uses_mul_div_floor"])
+                    or failed or dto.get("counter_example") is not None or dto.get("counter_example_exact") is not None):
+                return "cli_error"
+        elif not isinstance(dto.get("counter_example"), str) and not reason.startswith("vacuous contract:"):
+            return "cli_error"
+        if kind != "parse_error" and dto.get("syntax") is not None:
+            return "cli_error"
+        for ob in failed:
+            if not isinstance(ob, dict) or not ob.get("id") or not ob.get("kind"):
+                return "cli_error"
+            outcome = ob.get("outcome")
+            if not isinstance(outcome, dict) or set(outcome) != {"Failed"} or not isinstance(outcome["Failed"], dict):
+                return "cli_error"
+            model = outcome["Failed"].get("counter_example_exact", {})
+            if not isinstance(model, dict) or not all(isinstance(v, dict) for v in model.values()):
+                return "cli_error"
+        if entry["ast_digest"] and "duplicate_of" not in entry:
+            self.rejected[entry["ast_digest"]] = (entry["step"], dto)
+        return None
+
+
+@contextmanager
+def repair_workspace(task, args, budget):
+    """Preserve consumed usage on cancellation and pinned-toolchain failures."""
+    budget.interruption = None
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"axiom-ab-{task['id']}-") as tmpdir:
+            yield Path(tmpdir)
+    except KeyboardInterrupt:
+        budget.interruption = "cancelled"
+    except getattr(args, "pin_errors", ()):
+        budget.interruption = "toolchain_drift"
+    except OSError:
+        budget.interruption = "cli_error"
+
+
 def run_axiom_hole_arm_task(
     *,
     task: Dict[str, Any],
@@ -2275,8 +2494,7 @@ def run_axiom_hole_arm_task(
     hidden_tests_passed = 0
     hidden_tests_failed = 0
 
-    with tempfile.TemporaryDirectory(prefix=f"axiom-ab-{task['id']}-") as tmpdir:
-        tmp_root = Path(tmpdir)
+    with repair_workspace(task, args, budget) as tmp_root:
         tmp_entry = copy_task_workspace(suite_dir, task, tmp_root)
         db_file = tmp_root / "astdb.json"
 
@@ -2318,82 +2536,67 @@ def run_axiom_hole_arm_task(
             last_cand: Optional[str] = None
             last_feedback: Optional[str] = None
 
-            last_site = None
+            repair = RepairSession(run_cli, axiom_bin, tmp_entry, db_file, hid, forbid_mul_div_floor)
             switch_pending = False
             for step in range(1, args.max_steps + 1):
                 if paired and budget.steps >= args.max_steps:
                     failure_category = "call_budget_exhausted"
                     budget.exhausted = True
                     break
+                if step > 1:
+                    failure_category = repair.check_context()
+                    if failure_category:
+                        break
                 user_prompt = build_axiom_hole_prompt(ht, last_cand, last_feedback)
                 mock_text = None
                 if is_mock:
                     mock_text = hole["reference_expr"]
+                    if getattr(args, "replay_candidates", None):
+                        if budget.steps >= len(args.replay_candidates):
+                            failure_category = "replay_exhausted"
+                            break
+                        candidate = args.replay_candidates[budget.steps]
+                        if candidate is not None:
+                            mock_text = candidate
                     if paired and args.t06_replay == "repeat" and budget.steps < 2:
                         mock_text = "match event { EscrowEvent.Fund => 1 _ => 0 }"
                     if paired and args.t06_replay == "wrong":
                         mock_text = "Err(EscrowError.InvalidTransition)"
-                history_entry = {"hole_id": hid, "step": step}
+                    if paired and args.t06_replay == "nested" and budget.steps < len(T06_NESTED_REPLAY):
+                        mock_text = T06_NESTED_REPLAY[budget.steps]
+                history_entry = {"hole_id": hid, "step": step, "strategy_switch": switch_pending}
+                previous_calls = budget.steps
                 text, failure_category = budget.request(history_entry, system_prompt, user_prompt, mock_text)
+                switches += int(switch_pending and budget.steps > previous_calls)
                 if failure_category:
                     break
-                switches += int(switch_pending)
                 switch_pending = False
                 cand_expr = extract_code_block(text, "axiom")
                 last_cand = cand_expr
 
-                if forbid_mul_div_floor and re.search(r"\bmul_div_floor\s*\(", cand_expr):
-                    sub_dto: Optional[Dict[str, Any]] = {
-                        "status": "REJECTED",
-                        "proved": False,
-                        "error_kind": "ablation_forbidden_builtin",
-                        "reason": "Ablation control forbids calling `mul_div_floor(...)`.",
-                    }
-                    rc_sub, out_sub, err_sub, sub_ms = 1, json.dumps(sub_dto), "", 0.0
-                else:
-                    expr_file = tmp_root / f"cand_{hid}_{step}.expr"
-                    expr_file.write_text(cand_expr, encoding="utf-8")
-
-                    rc_sub, out_sub, err_sub, sub_ms = run_cli(
-                        [
-                            str(axiom_bin),
-                            "pool",
-                            "submit",
-                            str(tmp_entry),
-                            "--hole",
-                            hid,
-                            "--expr",
-                            str(expr_file),
-                            "--db",
-                            str(db_file),
-                            "--strict",
-                            "--json",
-                        ],
-                        timeout_secs=90,
-                    )
-                    sub_dto = parse_json_stdout(out_sub)
-                status = sub_dto.get("status") if isinstance(sub_dto, dict) else None
-                proved = status == "ACCEPTED"
-                history_entry["verify_ms"] = round(sub_ms, 2)
-                if (status not in ("ACCEPTED", "REJECTED", "PROVISIONAL", "SKIPPED", "UNKNOWN")
-                        or sub_dto.get("proved") is not proved or (rc_sub == 0) != proved or rc_sub < 0):
-                    # There is no candidate feedback to act on. Do not spend
-                    # another model call trying to repair a verifier failure.
-                    history_entry.update(status=f"CLI_ERROR_{rc_sub}", proved=False)
-                    failure_category = classify_axiom_step_failure(history_entry)
-                    history_entry["failure_kind"] = failure_category
+                expr_file = tmp_root / f"cand_{hid}_{step}.expr"
+                expr_file.write_text(cand_expr, encoding="utf-8")
+                rc_sub, sub_dto = repair.evaluate(expr_file, history_entry)
+                failure_category = repair.check_result(rc_sub, sub_dto, history_entry)
+                if failure_category:
+                    history_entry.update(failure_kind=failure_category, proved=False)
                     break
+                status = sub_dto["status"]
+                proved = sub_dto["proved"]
                 history_entry.update(status=status, proved=proved)
                 if sub_dto.get("error_kind"):
                     history_entry["error_kind"] = sub_dto["error_kind"]
+                    if sub_dto["error_kind"] in ("effect_violation", "type_error"):
+                        last_cand = None
                 syntax = sub_dto.get("syntax")
                 site = syntax.get("site_id") if syntax else None
-                repeated = site is not None and site == last_site
-                last_site = site
+                repeated = site is not None and repair.sites[site] > 0
                 repeats += int(repeated)
                 if syntax:
+                    repair.sites[site] += 1
                     last_cand = None
                     history_entry.update(syntax_kind=syntax["kind"], structure=syntax["structure"],
+                                         line=syntax["line"], column=syntax["column"],
                                          site_id=site, repeated_error=repeated)
                 if proved:
                     hole_proved = True
@@ -2409,12 +2612,17 @@ def run_axiom_hole_arm_task(
                 last_feedback = format_axiom_submit_feedback(
                     sub_dto, include_repair_hint=not disable_repair_hint
                 )
-                if repeated and not disable_repair_hint and not getattr(args, "disable_repeat_hints", False):
+                repair.witnesses.observe(sub_dto)
+                last_feedback += repair.witnesses.feedback()
+                if (repeated and repair.sites[site] == 2 and not disable_repair_hint
+                        and not getattr(args, "disable_repeat_hints", False)):
                     example = {"match_arm": "match flag { true => 1, false => 0 }",
                                "record_field": "Point { x: 1, y: 2 }",
                                "call_argument": "combine(first, second)"}.get(syntax["structure"])
                     if example:
-                        last_feedback += f"\nMinimal example: {example}\nKeep the contract unchanged."
+                        last_feedback += (f"\nMinimal example: {example}\nRepair only the innermost "
+                                          f"{syntax['structure']} at {syntax['line']}:{syntax['column']}. "
+                                          "Preserve other branches and keep the contract unchanged.")
                         switch_pending = True
                 last_feedback = redact_text(last_feedback, secrets)
                 failure_category = f"axiom_{status.lower()}"
@@ -2422,6 +2630,13 @@ def run_axiom_hole_arm_task(
                 if budget.at_limit:
                     budget.exhausted = True
                     failure_category = "token_budget_exhausted"
+                    break
+                if step == args.max_steps or (paired and budget.steps == args.max_steps):
+                    budget.exhausted = True
+                    failure_category = "call_budget_exhausted"
+                    break
+                if "duplicate_of" in history_entry or (repeated and not switch_pending):
+                    failure_category = "stalled"
                     break
 
             if not hole_proved:
@@ -2466,11 +2681,27 @@ def run_axiom_hole_arm_task(
             else:
                 failure_category = "assemble_failed"
 
+    if budget.interruption:
+        failure_category = budget.interruption
+        all_proved = hidden_passed = False
+        if budget.history and "status" not in budget.history[-1]:
+            budget.history[-1].update(failure_kind=failure_category, proved=False)
     false_positive = all_proved and failure_category == "false_positive_weak_contract_or_spec_gap"
+    infrastructure = failure_category in {
+        "cli_error", "cli_timeout", "solver_unknown", "solver_skipped", "insufficient_evidence",
+        "toolchain_drift", "context_changed", "cancelled", "extract_holes_missing", "api_error", "empty_response",
+        "usage_unavailable", "assemble_failed", "emit_rust_failed", "replay_exhausted", "incomplete_response",
+    }
     return {
         "id": task["id"],
         "suite": task.get("suite"),
         "arm": "axiom-hole",
+        "model_calls": budget.steps,
+        "strict_submissions": sum(h.get("submitted") is True for h in budget.history),
+        "duplicate_candidates": sum("duplicate_of" in h for h in budget.history),
+        "builtin_used": sum(bool(h.get("submitted") and h.get("uses_mul_div_floor")) for h in budget.history),
+        "builtin_blocked": sum(h.get("error_kind") == "ablation_forbidden_builtin" for h in budget.history),
+        "stop_reason": "infrastructure_error" if infrastructure else failure_category or "success",
         "repeated_errors": repeats,
         "strategy_switches": switches,
         "used_monolith_context": False,
@@ -2545,6 +2776,9 @@ def summarize_arm(
         "result_counts": dict(Counter(r.get("result_class", "unknown") for r in rows)),
         "estimated_cost_usd": est_cost,
         "total_calls": sum(r["steps"] for r in rows),
+        "strict_submissions": sum_known(rows, "strict_submissions"),
+        "duplicate_candidates": sum_known(rows, "duplicate_candidates"),
+        "stop_counts": dict(Counter(r["stop_reason"] for r in rows if "stop_reason" in r)),
         "elapsed_ms": round(sum(r.get("elapsed_ms", 0.0) for r in rows), 2),
         "repeated_errors": sum(r.get("repeated_errors", 0) for r in rows),
         "strategy_switches": sum(r.get("strategy_switches", 0) for r in rows),
@@ -2562,6 +2796,8 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
         lines.append(f"> **{DRY_RUN_BANNER}**")
         lines.append("")
     lines.append("# Axiom typed-hole evaluation")
+    if report["protocol"] == "ablation":
+        lines.append("Offline fixed T04 replay for plumbing checks only. No model-quality or causal claims.")
     if report.get("toolchain_pins"):
         for key, value in report["toolchain_pins"].items():
             lines.append(f"- {key} SHA-256 {value}")
@@ -2625,6 +2861,15 @@ def render_ab_markdown(report: Dict[str, Any]) -> str:
                      f"{summary['strategy_switches']} strategy switches in {summary['elapsed_ms']} ms. "
                      f"Results {summary['result_counts']}. Budgets {summary['budget_counts']}. "
                      f"mul_div_floor {report['mul_div_floor'][arm]}.")
+        if summary["stop_counts"]:
+            lines.append(f"  Strict submissions {summary['strict_submissions']}, "
+                         f"duplicate candidates {summary['duplicate_candidates']}, stops {summary['stop_counts']}.")
+        if report["protocol"] == "ablation":
+            controls = report["controls_by_arm"][arm]
+            for row in report["results_by_arm"][arm]:
+                lines.append(f"  Pair {row['pair_id']} · hint {not controls['disable_mul_div_floor_hint']} · "
+                             f"allowed {not controls['forbid_mul_div_floor']} · "
+                             f"used {row['builtin_used']} · blocked {row['builtin_blocked']}.")
     lines.append("")
     lines.append("## Per-Task Breakdown")
     lines.append("")
@@ -2675,13 +2920,15 @@ def run_ab_mode(
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     for arm in arms:
-        if args.mode != "t06" and arm not in VALID_ARMS:
+        if args.mode == "ab" and arm not in VALID_ARMS:
             print(f"ERROR: invalid arm `{arm}`. Valid arms: {', '.join(VALID_ARMS)}.", file=sys.stderr)
             return 2
 
     args.engine = engine
     if not args.model:
         args.model = DEFAULT_MODELS.get(engine, "unknown")
+    # Resolve once so an environment override cannot drift between requests.
+    args.base_url = None if is_mock else resolve_endpoint(engine, args.model, args.base_url)
 
     secrets = collect_active_secrets([args.api_key_env] if args.api_key_env else [])
     api_key = None if is_mock else resolve_api_key(engine, args.api_key_env)
@@ -2701,8 +2948,20 @@ def run_ab_mode(
 
     results_by_arm: Dict[str, List[Dict[str, Any]]] = {arm: [] for arm in arms}
     arm_summaries: Dict[str, Dict[str, Any]] = {}
+    controls = {key: getattr(args, key) for key in (
+        "disable_v3_context", "disable_mul_div_floor_hint", "forbid_mul_div_floor",
+        "disable_repair_hint", "disable_repeat_hints")}
+    controls_by_arm = {}
+    exit_status = 0
 
     for arm in arms:
+        arm_args = argparse.Namespace(**vars(args))
+        if args.mode == "ablation":
+            removed, forbidden = evidence.MATRIX[arm]
+            arm_args.disable_mul_div_floor_hint = removed
+            arm_args.forbid_mul_div_floor = forbidden
+            controls_by_arm[arm] = dict(controls, disable_mul_div_floor_hint=removed,
+                                        forbid_mul_div_floor=forbidden)
         print(f"\n--- Running Arm: {arm} (engine={engine}, model={args.model}, max_steps={args.max_steps}, budget={args.max_tokens_budget or 'unlimited'}) ---")
         for task in concrete_tasks:
             if arm == "t06-split":
@@ -2710,13 +2969,13 @@ def run_ab_mode(
                          if is_mock else None)
                 task = dict(task, file="tasks/t06_split.ax", holes=split)
             started = time.monotonic()
-            if arm in {"axiom-hole", "t06-single", "t06-split"}:
+            if evidence.execution_mode(arm) == "sequential_holes":
                 row = run_axiom_hole_arm_task(
                     task=task,
                     suite_dir=suite_dir,
                     axiom_bin=axiom_bin,
                     rustc_bin=rustc_bin,
-                    args=args,
+                    args=arm_args,
                     api_key=api_key,
                     secrets=secrets,
                 )
@@ -2731,6 +2990,12 @@ def run_ab_mode(
                     secrets=secrets,
                 )
             row["arm"] = arm
+            if args.round_id:
+                row["pair_id"] = hashlib.sha256(json.dumps([task["id"], args.round_id]).encode()).hexdigest()[:20]
+                files = get_task_ax_files(suite_dir, task) + [suite_dir / task["hidden_oracle"]]
+                row["task_digest"] = hashlib.sha256(json.dumps([
+                    (str(p.relative_to(suite_dir)), hashlib.sha256(p.read_bytes()).hexdigest()) for p in files
+                ]).encode()).hexdigest()
             fields = evidence.observation(row, arm, args.max_tokens_budget, is_mock, row["hidden_oracle_passed"])
             row["total_tokens"] = fields.pop("tokens")
             row.update(fields)
@@ -2743,43 +3008,50 @@ def run_ab_mode(
                 f"steps={row['steps']} tok={row['total_tokens']} source={row['token_source']} "
                 f"budget={row['budget_status']} {row['latency_ms']:6.0f}ms"
             )
+            if row["failure_category"] in ("cancelled", "toolchain_drift"):
+                break
         arm_summaries[arm] = summarize_arm(
             results_by_arm[arm], args.price_input_per_1m, args.price_output_per_1m
         )
+        if row["failure_category"] in ("cancelled", "toolchain_drift"):
+            exit_status = 130 if row["failure_category"] == "cancelled" else 1
+            arms = list(arm_summaries)
+            results_by_arm = {key: results_by_arm[key] for key in arms}
+            break
 
     report: Dict[str, Any] = {
         "banner": DRY_RUN_BANNER if is_mock else None,
         "is_real_llm": not is_mock,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "schema_version": 3,
+        "schema_version": 4,
+        "round_id": args.round_id,
+        "repair_policy": "strict-ast-witness4-site-retry1",
+        "host_toolchain": getattr(args, "host_toolchain", None),
         "toolchain_pins": args.chain.pins if getattr(args, "chain", None) else None,
         "budget_method": evidence.budget_method(args.budget_mode, args.max_tokens_budget),
         "absolute_token_cap": False,
         "protocol": args.mode,
-        "replay": args.t06_replay if is_mock and args.mode == "t06" else None,
+        "replay": (args.t06_replay if is_mock and args.mode == "t06" else
+                   hashlib.sha256(json.dumps(args.replay_candidates).encode()).hexdigest()
+                   if args.replay_candidates else None),
         "suite_name": "axiom-v1.3.0-benchmark-hole-eval",
         "axiom_bin": str(axiom_bin),
         "rustc_bin": str(rustc_bin),
         "engine": engine,
         "model": args.model,
-        "base_url": args.base_url,
+        "endpoint_digest": hashlib.sha256(args.base_url.encode()).hexdigest() if args.base_url else None,
         "temperature": args.temperature,
         "max_steps": args.max_steps,
         "max_tokens_budget": args.max_tokens_budget,
         "budget_mode": args.budget_mode,
-        "ablation_controls": {
-            "disable_v3_context": bool(args.disable_v3_context),
-            "disable_mul_div_floor_hint": bool(args.disable_mul_div_floor_hint),
-            "forbid_mul_div_floor": bool(args.forbid_mul_div_floor),
-            "disable_repair_hint": bool(args.disable_repair_hint),
-            "disable_repeat_hints": args.disable_repeat_hints,
-        },
+        "ablation_controls": controls if args.mode != "ablation" else None,
+        "controls_by_arm": controls_by_arm,
         "timeout_secs": args.timeout_secs,
         "arms": arms,
         "arm_summaries": arm_summaries,
         "results_by_arm": results_by_arm,
     }
-    report["mul_div_floor"] = {arm: evidence.ablation(report["ablation_controls"], arm) for arm in arms}
+    report["mul_div_floor"] = {arm: evidence.ablation(controls_by_arm.get(arm, controls), arm) for arm in arms}
     redacted_report = redact_obj(report, secrets)
 
     print("\n" + "=" * 92)
@@ -2811,7 +3083,7 @@ def run_ab_mode(
         out_md.write_text(md_text, encoding="utf-8")
         print(f"Wrote redacted Markdown report: {out_md}")
 
-    return 0
+    return exit_status
 
 
 # ---------------------------------------------------------------------------
@@ -2846,9 +3118,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["ab","t06"],
+        choices=["ab", "t06", "ablation"],
         default=None,
-        help="Live evaluation mode: `ab` (budget-matched Rust Monolith vs Rust Micro vs Axiom Hole).",
+        help="Run budget-matched arms, paired T06, or an offline 2×2 T04 ablation.",
     )
     parser.add_argument(
         "--arms",
@@ -2867,7 +3139,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (default: 0.2).")
     parser.add_argument("--max-steps", type=int, help="Steps per hole (ab default 3), or total calls per arm in t06 (default 8).")
     parser.add_argument("--disable-repeat-hints",action="store_true")
-    parser.add_argument("--t06-replay",choices=["reference","repeat","wrong"],default="reference",
+    parser.add_argument("--round-id", help="Matched round identifier shared across the four settings.")
+    parser.add_argument("--replay-candidates", type=Path,
+                        help="Offline axiom-hole JSON array. Each call consumes one expression, or null for the reference.")
+    parser.add_argument("--t06-replay",choices=["reference","repeat","nested","wrong"],default="reference",
                         help="Offline T06 exercise using local fixtures only.")
     parser.add_argument(
         "--max-tokens-budget",
@@ -2949,6 +3224,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.max_steps = 8 if args.mode == "t06" else 3
     if args.t06_replay != "reference" and (args.engine != "mock" or args.mode != "t06"):
         parser.error("fixtures require --mode t06 --engine mock --dry-run-mock")
+    if args.replay_candidates:
+        if (args.mode != "ab" or args.engine != "mock" or not args.dry_run_mock
+                or args.arms != "axiom-hole" or not args.task):
+            parser.error("candidate scripts require --mode ab --task ID --arms axiom-hole --engine mock --dry-run-mock")
+        try:
+            script = json.loads(args.replay_candidates.read_text("utf-8-sig"))
+        except (ValueError, OSError):
+            parser.error("could not read replay JSON")
+        if not isinstance(script, list) or not script or any(x is not None and not isinstance(x, str) for x in script):
+            parser.error("expected a nonempty JSON array of expressions or null")
+        args.replay_candidates = script
     if args.mode == "t06":
         if args.budget_mode != "hard-preflight":
             parser.error("t06 requires hard-preflight")
@@ -2956,6 +3242,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.max_tokens_budget = 30000
         args.task = "t06_escrow_matrix"
         args.arms = "t06-single,t06-split"
+    if args.mode == "ablation":
+        if args.engine != "mock" or not args.dry_run_mock or args.validate_suite:
+            parser.error("the matrix is offline only and requires --engine mock --dry-run-mock")
+        if args.disable_mul_div_floor_hint or args.forbid_mul_div_floor:
+            parser.error("the matrix sets both independent controls automatically")
+        if args.suite or args.task not in (None, "t04_tiered_prorate"):
+            parser.error("the fixed replay targets t04_tiered_prorate")
+        args.task = "t04_tiered_prorate"
+        args.round_id = args.round_id or "offline-t04-1"
+        args.arms = ",".join(evidence.MATRIX)
     if args.max_steps < 1:
         parser.error("--max-steps must be >= 1")
     if args.timeout_secs < 1:
@@ -2969,20 +3265,43 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not selected_tasks:
         print("ERROR: no tasks matched the selected filters.", file=sys.stderr)
         return 2
+    if args.mode == "ablation":
+        args.replay_candidates = matrix_replay(selected_tasks[0]["reference_expr"])
 
     args.chain = None
-    if args.toolchain_lock:
+    if args.toolchain_lock or args.round_id:
         # The lock reader only needs the standard library. Do not import the MCP SDK.
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         try:
-            from mcp_credit_agent.toolchain import Refused, Toolchain
-            args.chain = Toolchain(args.toolchain_lock)
+            from mcp_credit_agent.toolchain import Refused, Toolchain, freeze
+            if args.toolchain_lock:
+                args.chain = Toolchain(args.toolchain_lock)
+            else:
+                # Freeze observed binaries for this comparison. A supplied lock is never replaced.
+                binary = find_axiom_bin(args.axiom_bin)
+                rc, output, _, _ = run_cmd([str(binary), "solver-info", "--json"], timeout_secs=30)
+                info = json.loads(output)
+                if rc or info.get("available") is not True:
+                    parser.error("paired runs require an available solver")
+                pins = dict(axiom=freeze(binary, "axiom"), solver=freeze(Path(info["path"]), "solver"))
+                if pins["solver"]["sha256"] != info.get("sha256"):
+                    parser.error("solver digest changed during discovery")
+                with tempfile.TemporaryDirectory() as tmp:
+                    lock = Path(tmp) / "observed.json"
+                    lock.write_text(json.dumps(pins), encoding="utf8")
+                    args.chain = Toolchain(lock)
+            args.pin_errors = (Refused,)
         except (Refused, OSError, ValueError, KeyError, TypeError) as error:
             parser.error(f"invalid toolchain lock ({error})")
         finally:
             sys.path.pop(0)
     axiom_bin = args.chain.paths["axiom"] if args.chain else find_axiom_bin(args.axiom_bin)
     rustc_bin = find_rustc_bin(args.rustc_bin)
+    if args.round_id:
+        rc, version, _, _ = run_cmd([str(rustc_bin), "-vV"], timeout_secs=30)
+        if rc or not version:
+            parser.error("cannot identify the Rust host toolchain")
+        args.host_toolchain = hashlib.sha256(version.encode()).hexdigest()
 
     if args.validate_suite:
         return validate_suite(

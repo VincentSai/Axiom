@@ -20,6 +20,94 @@ fn axiom_bin() -> PathBuf {
 }
 
 #[test]
+fn inspect_candidate_identifies_syntax_trees_and_invalidates_changed_context() {
+    let dir = temp_dir("inspect");
+    let src = dir.join("task.ax");
+    let dep = dir.join("helper.ax");
+    let db = dir.join("pool.json");
+    let expr = dir.join("candidate.expr");
+    fs::write(
+        &src,
+        "import \"helper.ax\"; fn f(x: Int) -> Int ensures { result == x } { ?body }",
+    )
+    .unwrap();
+    fs::write(&dep, "fn n() -> Int { 1 }").unwrap();
+    let inspect = |body: &str| {
+        fs::write(&expr, body).unwrap();
+        let output = Command::new(axiom_bin())
+            .args(["pool", "inspect-candidate"])
+            .arg(&src)
+            .args(["--hole", "body", "--expr"])
+            .arg(&expr)
+            .arg("--db")
+            .arg(&db)
+            .args(["--strict", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let first = inspect("x + 1");
+    assert!(first["ast_digest"].is_string() && first["context_digest"].is_string());
+    let second = inspect(" (x + (1)) // ignored");
+    assert_eq!(first, second);
+    assert_ne!(inspect("x - 1")["ast_digest"], first["ast_digest"]);
+    fs::write(&dep, "fn n() -> Int { 2 }").unwrap();
+    assert_ne!(inspect("x + 1")["context_digest"], first["context_digest"]);
+    assert_eq!(
+        inspect("if x > 0 { mul_div_floor (x, 2, 3) } else { 0 }")["uses_mul_div_floor"],
+        true
+    );
+    assert_eq!(
+        inspect("not_mul_div_floor(x) // mul_div_floor(x, 2, 3)")["uses_mul_div_floor"],
+        false
+    );
+    let invalid = inspect("if x > 0 {");
+    assert!(invalid["ast_digest"].is_null());
+    assert_eq!(invalid["parse_rejection"]["error_kind"], "parse_error");
+    assert_eq!(invalid["parse_rejection"]["proved"], false);
+    assert!(!db.exists());
+    // A freshly opened DB has the same root as the skeleton. A solved dependency
+    // changes that root even when none of the source files on disk have changed.
+    fs::write(
+        &src,
+        "fn f(x: Int) -> Int ensures { result == x } { ?body }
+         fn g(x: Int) -> Int ensures { result == x } { ?other }",
+    )
+    .unwrap();
+    let before = inspect("x");
+    let status = Command::new(axiom_bin())
+        .args(["pool", "status"])
+        .arg(&src)
+        .arg("--db")
+        .arg(&db)
+        .args(["--strict", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(before, inspect("x"));
+    let solved = Command::new(axiom_bin())
+        .args(["pool", "submit"])
+        .arg(&src)
+        .args(["--hole", "other", "--expr"])
+        .arg(&expr)
+        .arg("--db")
+        .arg(&db)
+        .args(["--strict", "--json"])
+        .output()
+        .unwrap();
+    assert!(solved.status.success(), "{solved:?}");
+    let snapshot = fs::read(&db).unwrap();
+    assert_ne!(before["context_digest"], inspect("x")["context_digest"]);
+    assert_eq!(snapshot, fs::read(&db).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pool_cli_status_submit_and_assemble_flow() {
     let dir = temp_dir("cli-pool");
     let skeleton_path = dir.join("math_skeleton.ax");

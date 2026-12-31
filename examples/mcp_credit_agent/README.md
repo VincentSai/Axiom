@@ -1,8 +1,9 @@
 # External Agent repair with Axiom and a Rust host
 
 An external coding Agent proposes the body of [capped credit](task.ax). The
-[MCP server](../../tools/mcp_verify/README.md) exposes one read-only tool,
-`verify`. The Agent owns the edit. The host independently rebuilds the body
+[MCP server](../../tools/mcp_verify/README.md) exposes read-only tools.
+The recorded client uses `verify` and remains compatible with a server
+offering that tool alone. The Agent owns the edit. The host independently rebuilds the body
 against its own contract, verifies the [actual importing module](../stdlib/demo.ax),
 exports Rust and tests `deposit`.
 
@@ -44,6 +45,76 @@ for all subsequent steps. To reproduce the exact binary pair in `observed.json`,
 compare both digests before starting. A rebuild can have a different digest
 even at the same version. Keep the installation and workspace stable while
 running. The digest checks do not sandbox local processes.
+
+## Blind generation
+
+Use Node.js 24 with the permission model enabled by the runner, plus the
+pinned Python, Axiom and Z3 setup above. From the repository root run
+
+```sh
+python examples/mcp_credit_agent/blind.py --lock target/credit.lock.json --case all --out target/blind.json
+python examples/mcp_credit_agent/summarize_blind.py target/blind.json examples/mcp_credit_agent/observed.json --out-json target/summary.json --out-md target/summary.md
+```
+
+Use a new trace name for each run. Choose `--case credit` for the small
+example. `--max-rounds` limits proposals per task (1–16, default 4).
+The command returns success only when every selected case passes its
+independent host check. A rejected proposal can be repaired until the limit.
+A missing proof, invalid reply or changed toolchain cannot authorize export.
+If startup fails, each selected case records an infrastructure error with
+zero calls and no verified pins. The summary excludes these cases from
+success-rate denominators.
+
+| Case | Public task | Host acceptance |
+| --- | --- | --- |
+| `credit` | Capped credit | Imported `deposit` function, 500 inputs |
+| `t02` | Discount at a local binding | 20 quote tests |
+| `t04` | Tiered fees with exact floor rounding | 20 fee tests |
+| `t06` | Escrow state transitions | 22 state-machine tests |
+| `t07` | Pure margin reservation inside an effectful service | 20 service tests |
+
+The bundled [rule-based Agent](offline_agent.js) constructs expressions from
+the public contracts, type declarations, helper definitions and task comments.
+It is specialized to these examples. It receives no initial candidate. The
+runner labels its output `offline_synthesis`. No inference service or model
+key is involved. The older recorded exercise below supplies the first error
+and remains a separate observation.
+
+### Bring an offline Agent
+
+Pass `--agent path/to/agent.js` to supply a trusted JavaScript adapter defining
+a synchronous `step(message)` function. Each call gets a fresh JavaScript
+context. The Agent starts with an empty message and requests extraction with
+`{ "tool": "extract_holes" }`. On subsequent calls it receives `task` (one
+HoleTask v3) and `rounds` (only this case's candidates, verdicts, hints, syntax
+and failed obligations). Return `{ "tool": "check_candidate", "expr": "..." }`
+with a single expression. No other argument or operation is allowed. For an
+integer counterexample, read the exact string from the corresponding
+`outcome.Failed.counter_example_exact` assignment before converting to BigInt.
+
+The broker supplies paths, hole IDs and pins and calls the real MCP server
+over stdio. A separate Node process for each case starts in an empty directory
+without filesystem, child-process or worker permissions. Its JavaScript
+context receives JSON data only, with no imports, environment, shell or HTTP
+client. The host retains its own contract, importing module and Rust test
+harness. Keep the host installation trusted. This local exercise does not
+provide OS isolation for hostile native code. Never give an Agent shell access
+to the repository and describe that session as a blind run.
+
+The host repeats strict assembly and verification, checks the source digest,
+then exports Rust through the normal gate. Raw traces include candidates.
+Keep them private and share the aggregate report when appropriate.
+
+### Reading the summary
+
+First-pass proof uses runs with a known first verdict. Repair success counts
+later strict proofs among initially rejected cases that reached proof or
+exhausted the call budget. Mean repairs counts checks after the first among
+those same cases. Host acceptance uses completed cases. Interruptions, tool
+faults and unstarted cases are listed separately. An unknown cost or empty
+denominator stays unavailable. An `external_agent` label alone provides no
+evidence of model accuracy. The supplied-error recording, deterministic
+search, scripted replay and blind synthesis have separate groups.
 
 ## Use an existing coding Agent
 
@@ -118,7 +189,7 @@ Run the process tests and the pinned offline benchmark from PowerShell.
 
 ```powershell
 $env:AXIOM_MCP_LOCK = (Resolve-Path target/credit.lock.json).Path
-python -m unittest -v examples/mcp_credit_agent/test_workflow.py
+python -m unittest -v examples/mcp_credit_agent/test_workflow.py examples/mcp_credit_agent/test_blind.py examples/mcp_credit_agent/test_blind_summary.py
 python examples/benchmark_hole_eval/run_eval.py --validate-suite --toolchain-lock target/credit.lock.json --out-json target/validation.json
 ```
 

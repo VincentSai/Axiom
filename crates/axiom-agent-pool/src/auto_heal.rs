@@ -3,6 +3,7 @@
 //! Provides automated single-step and iterative self-healing loops for hole tasks,
 //! orchestrating external Agent/LLM engines (Mock, Codex, OpenAI, Anthropic, Gemini, Ollama, OpenAI-compat) with strict formal SMT verification.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,6 +44,9 @@ pub enum HealingKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealStepRecord {
     pub step: usize,
+    /// Original rejected step when an equivalent AST was generated again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<usize>,
     pub candidate_solution: String,
     pub status: SubmitStatus,
     pub counter_example: Option<String>,
@@ -54,6 +58,36 @@ pub struct HealStepRecord {
     pub failed_obligations: Vec<ObligationReport>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    Success,
+    #[default]
+    CallBudgetExhausted,
+    Stalled,
+    VacuousContract,
+    InfrastructureError,
+}
+
+/// Unknown usage stays unknown. A missing provider counter never means zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+impl TokenUsage {
+    fn add(&mut self, call: Self) {
+        fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            a?.checked_add(b?)
+        }
+        self.prompt_tokens = sum(self.prompt_tokens, call.prompt_tokens);
+        self.completion_tokens = sum(self.completion_tokens, call.completion_tokens);
+        self.total_tokens = sum(self.total_tokens, call.total_tokens);
+    }
+}
+
 /// Aggregated outcome of an auto-heal workflow execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoHealOutcome {
@@ -61,6 +95,18 @@ pub struct AutoHealOutcome {
     pub success: bool,
     pub final_solution: Option<String>,
     pub total_steps: usize,
+    #[serde(default)]
+    pub stop_reason: StopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infrastructure_error: Option<String>,
+    #[serde(flatten)]
+    pub usage: TokenUsage,
+    #[serde(default)]
+    pub model_calls: usize,
+    #[serde(default)]
+    pub strict_submissions: usize,
+    #[serde(default)]
+    pub duplicate_candidates: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub healing_kind: Option<HealingKind>,
     pub history: Vec<HealStepRecord>,
@@ -120,19 +166,16 @@ pub fn classify_healing_kind(history: &[HealStepRecord], success: bool) -> Optio
     }
 }
 
-/// One tracker per solve call. A different error or successful parse ends the streak.
+/// Track sites across intervening errors without carrying a hint to a different site.
 #[derive(Default)]
-pub(crate) struct RepairTracker {
-    previous: Option<String>,
+struct RepairTracker {
+    sites: HashMap<String, usize>,
     pub repeated: usize,
     pub switches: usize,
+    exhausted: bool,
 }
 
 impl RepairTracker {
-    pub fn reset(&mut self) {
-        self.previous = None;
-    }
-
     pub fn rejection(
         &mut self,
         step: usize,
@@ -145,6 +188,7 @@ impl RepairTracker {
             feedback,
             HealStepRecord {
                 step,
+                duplicate_of: None,
                 candidate_solution: if matches!(err, PoolError::Parse(_)) {
                     "[invalid expression]".into()
                 } else {
@@ -163,21 +207,22 @@ impl RepairTracker {
     fn feedback(&mut self, err: &PoolError, candidate: &str, can_switch: bool) -> (String, String) {
         let (mut feedback, reason) = format_rejection_feedback(err, candidate);
         let PoolError::Parse(error) = err else {
-            self.reset();
             return (feedback, reason);
         };
         let diag = crate::SyntaxDiagnostic::new(error, candidate);
-        let previous = self.previous.replace(diag.site_id.clone());
-        if previous.as_ref() == Some(&diag.site_id) {
+        let attempts = self.sites.entry(diag.site_id).or_default();
+        *attempts += 1;
+        self.exhausted = *attempts > 2 || (*attempts == 2 && !can_switch);
+        if *attempts > 1 {
             self.repeated += 1;
-            if can_switch {
+            if *attempts == 2 && can_switch {
                 let example = match diag.structure.as_str() {
                     "match_arm" => "match flag { true => 1, false => 0 }",
                     "record_field" => "Point { x: 1, y: 2 }",
                     "call_argument" => "combine(first, second)",
                     _ => "Check the innermost expression and close each delimiter.",
                 };
-                feedback.push_str(&format!("\nMinimal example: {example}\nRepair the expression only. Keep the contract unchanged."));
+                feedback.push_str(&format!("\nMinimal example: {example}\nRepair only the innermost {} at {}:{} and preserve the other branches. Keep the contract unchanged.", diag.structure, diag.line, diag.column));
                 self.switches += 1;
             }
         }
@@ -193,7 +238,7 @@ pub(crate) fn format_rejection_feedback(err: &PoolError, candidate: &str) -> (St
             (message.clone(), message)
         }
         PoolError::EffectViolation(msg) => (
-            format!("Effect violation: {msg}"),
+            "Effect violation".to_string(),
             format!("Effect violation: {msg}"),
         ),
         PoolError::TypeError(msg) => (format!("Type error: {msg}"), format!("Type error: {msg}")),
@@ -242,51 +287,291 @@ pub fn solve_and_heal_with_strategy_options<F>(
 where
     F: FnMut(usize, Option<&str>) -> String,
 {
-    if pool.hole_status(hole_id).is_none() {
-        return Err(PoolError::UnknownHole(hole_id.to_string()));
+    run_repair(pool, hole_id, max_steps, enhance, |step, feedback, _| {
+        Ok(strategy(step, feedback.summary().as_deref()))
+    })
+}
+
+/// Keep at most four models in a prompt. Prefer distinct failure categories
+/// (e.g. an overflow and a failed postcondition) when replacing old entries.
+#[derive(Default)]
+struct WitnessMemory {
+    seen: HashSet<axiom_db::NodeHash>,
+    reports: Vec<ObligationReport>,
+}
+
+impl WitnessMemory {
+    const LIMIT: usize = 4;
+
+    fn remember(&mut self, reports: Vec<ObligationReport>) {
+        for report in reports {
+            let ObligationOutcome::Failed { counter_example } = &report.outcome else {
+                continue;
+            };
+            let key = axiom_db::compute_hash(
+                "witness",
+                &(&report.id, &report.kind, counter_example.assignments()),
+            );
+            if !self.seen.insert(key) {
+                continue;
+            }
+            self.reports.push(report);
+            if self.reports.len() > Self::LIMIT {
+                let remove = self
+                    .reports
+                    .iter()
+                    .enumerate()
+                    .position(|(i, older)| {
+                        self.reports[i + 1..].iter().any(|newer| {
+                            std::mem::discriminant(&newer.kind)
+                                == std::mem::discriminant(&older.kind)
+                        })
+                    })
+                    .unwrap_or(0);
+                self.reports.remove(remove);
+            }
+        }
+    }
+}
+
+pub(crate) struct RepairFeedback {
+    task: HoleTask,
+    message: Option<String>,
+    candidate: Option<String>,
+    obligations: Vec<ObligationReport>,
+}
+
+impl RepairFeedback {
+    fn summary(&self) -> Option<String> {
+        let mut message = self.message.clone()?;
+        append_obligations(&mut message, &self.obligations);
+        Some(message)
     }
 
+    pub fn prompt(&self) -> String {
+        let task = &self.task;
+        match self.candidate.as_deref() {
+            Some(candidate) => build_hole_prompt_with_obligations(
+                task,
+                Some(candidate),
+                self.message.as_deref(),
+                &self.obligations,
+            ),
+            None => build_prompt(task, None, None, &[], self.summary().as_deref()),
+        }
+    }
+}
+
+// Strict submission still seals and verifies its own solver. Pin the source
+// as well, so a replacement during generation cannot inherit prior rejections.
+fn solver_fingerprint() -> Result<(PathBuf, String), String> {
+    if std::env::var_os("AXIOM_Z3_PATH").is_some_and(|p| !Path::new(&p).is_file()) {
+        return Err("Configured solver executable is unavailable".into());
+    }
+    let path = axiom_smt::find_z3_executable().ok_or("Verification solver unavailable")?;
+    let digest =
+        axiom_smt::compute_file_sha256(&path).ok_or("Cannot fingerprint the solver executable")?;
+    Ok((path, digest))
+}
+
+/// One solve owns its entire rejection history. A fresh solve always starts empty,
+/// even if the same hole was previously attempted on this pool.
+pub(crate) fn run_repair(
+    pool: &mut AgentTaskPool,
+    hole_id: &str,
+    max_steps: usize,
+    enhance: bool,
+    mut generate: impl FnMut(usize, &RepairFeedback, &mut TokenUsage) -> Result<String, PoolError>,
+) -> Result<AutoHealOutcome, PoolError> {
+    match pool.hole_status(hole_id) {
+        None => return Err(PoolError::UnknownHole(hole_id.into())),
+        Some(HoleStatus::Verified) => return Err(PoolError::AlreadyResolved(hole_id.into())),
+        _ => {}
+    }
+    let task = pool
+        .task_for_hole(hole_id)
+        .cloned()
+        .ok_or_else(|| PoolError::UnknownHole(hole_id.into()))?;
     let mut tracker = RepairTracker::default();
-    let mut history = Vec::new();
-    let mut last_feedback: Option<String> = None;
+    let mut history: Vec<HealStepRecord> = Vec::new();
+    let mut feedback = RepairFeedback {
+        task,
+        message: None,
+        candidate: None,
+        obligations: Vec::new(),
+    };
+    let mut witnesses = WitnessMemory::default();
+    let mut rejected = HashMap::<axiom_db::NodeHash, usize>::new();
+    let mut strict_submissions = 0;
+    let mut duplicate_candidates = 0;
     let mut final_solution = None;
-    let mut success = false;
-    let mut total_steps = 0;
+    let mut usage = TokenUsage {
+        prompt_tokens: Some(0),
+        completion_tokens: Some(0),
+        total_tokens: Some(0),
+    };
+    let mut stop_reason = StopReason::CallBudgetExhausted;
+    let mut infrastructure_error = None;
+    let mut model_calls = 0;
+    let solver = solver_fingerprint();
+
+    let refresh = |pool: &mut AgentTaskPool,
+                   tracker: &mut RepairTracker,
+                   feedback: &mut RepairFeedback,
+                   witnesses: &mut WitnessMemory,
+                   rejected: &mut HashMap<axiom_db::NodeHash, usize>|
+     -> Result<(), PoolError> {
+        if pool.refresh_for_heal()? {
+            tracker.sites.clear();
+            rejected.clear();
+            *witnesses = WitnessMemory::default();
+            let task = pool
+                .task_for_hole(hole_id)
+                .cloned()
+                .ok_or_else(|| PoolError::UnknownHole(hole_id.into()))?;
+            *feedback = RepairFeedback {
+                task,
+                message: None,
+                candidate: None,
+                obligations: Vec::new(),
+            };
+        }
+        Ok(())
+    };
 
     for step in 0..max_steps {
-        total_steps += 1;
-        let candidate = strategy(step, last_feedback.as_deref());
+        if let Err(err) = refresh(
+            pool,
+            &mut tracker,
+            &mut feedback,
+            &mut witnesses,
+            &mut rejected,
+        ) {
+            infrastructure_error = Some(err.to_string());
+            break;
+        }
+        if let Err(reason) = &solver {
+            infrastructure_error = Some(reason.clone());
+            break;
+        }
+        let mut call = TokenUsage::default();
+        model_calls += 1;
+        let response = generate(step, &feedback, &mut call);
+        usage.add(call);
+        let candidate = match response {
+            Ok(text) if !text.trim().is_empty() => text,
+            Ok(_) => {
+                infrastructure_error = Some("Provider returned an empty expression".into());
+                break;
+            }
+            Err(err) => {
+                infrastructure_error = Some(err.to_string());
+                break;
+            }
+        };
+        if let Err(err) = refresh(
+            pool,
+            &mut tracker,
+            &mut feedback,
+            &mut witnesses,
+            &mut rejected,
+        ) {
+            infrastructure_error = Some(err.to_string());
+            break;
+        }
+        if solver_fingerprint() != solver {
+            infrastructure_error =
+                Some("Verification solver executable changed during repair".into());
+            break;
+        }
+        let parsed = axiom_parser::parse_strict_expr(&candidate);
+        let key = parsed.as_ref().ok().map(axiom_db::compute_expr_hash);
+        if let Some(&original) = key.as_ref().and_then(|key| rejected.get(key)) {
+            duplicate_candidates += 1;
+            let mut record = history[original].clone();
+            record.step = step;
+            record.duplicate_of = Some(original);
+            record.candidate_solution = candidate;
+            history.push(record);
+            if step + 1 < max_steps {
+                stop_reason = StopReason::Stalled;
+            }
+            break;
+        }
 
-        match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
+        let submission = match parsed {
+            Ok(solution) => {
+                strict_submissions += 1;
+                pool.submit_parsed_candidate(
+                    hole_id,
+                    &candidate,
+                    Ok(solution),
+                    "axiom-agent",
+                    crate::PoolVerificationPolicy::StrictProved,
+                )
+            }
+            Err(err) => Err(PoolError::Parse(err)),
+        };
+        match submission {
             Ok(outcome) => {
-                tracker.reset();
                 let dto = outcome.to_dto(hole_id);
-                let is_verified =
+                let verified =
                     dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
-                let failure_kind = if is_verified {
-                    None
-                } else {
-                    Some(classify_smt_failure_kind(&outcome.smt_result))
-                };
-                let record = HealStepRecord {
+                if !verified && dto.status != SubmitStatus::Rejected {
+                    infrastructure_error = Some(
+                        dto.reason
+                            .unwrap_or_else(|| "Missing strict proof or receipt".into()),
+                    );
+                    break;
+                }
+                if let Some(reason) =
+                    dto.failed_obligations
+                        .iter()
+                        .find_map(|ob| match &ob.outcome {
+                            ObligationOutcome::Unknown(reason)
+                            | ObligationOutcome::Skipped(reason) => Some(reason),
+                            _ => None,
+                        })
+                {
+                    infrastructure_error =
+                        Some(format!("Incomplete obligation verification: {reason}"));
+                    break;
+                }
+                history.push(HealStepRecord {
                     step,
+                    duplicate_of: None,
                     candidate_solution: candidate.clone(),
                     status: dto.status,
                     counter_example: dto.counter_example.clone(),
                     reason: dto.reason.clone(),
-                    proved: dto.proved,
-                    failure_kind,
-                    failed_obligations: dto.failed_obligations,
-                };
-                history.push(record);
-
-                if is_verified {
+                    proved: verified,
+                    failure_kind: (!verified)
+                        .then(|| classify_smt_failure_kind(&outcome.smt_result)),
+                    failed_obligations: dto.failed_obligations.clone(),
+                });
+                if verified {
                     final_solution = Some(candidate);
-                    success = true;
+                    stop_reason = StopReason::Success;
                     break;
                 }
-
-                last_feedback = dto.counter_example.or(dto.reason);
+                if matches!(outcome.smt_result, SmtResult::VacuousContract { .. }) {
+                    stop_reason = StopReason::VacuousContract;
+                    break;
+                }
+                rejected.insert(key.expect("submitted AST"), step);
+                witnesses.remember(dto.failed_obligations);
+                feedback.obligations.clone_from(&witnesses.reports);
+                let omitted = witnesses.seen.len() - witnesses.reports.len();
+                feedback.message = if witnesses.reports.is_empty() {
+                    dto.counter_example
+                        .filter(|value| !value.is_empty())
+                        .or(dto.reason)
+                } else if omitted > 0 {
+                    Some(format!("Separate models below ({omitted} omitted)."))
+                } else {
+                    Some("See the separate models below.".into())
+                };
+                feedback.candidate = Some(candidate);
             }
             Err(
                 err @ (PoolError::Parse(_)
@@ -294,24 +579,51 @@ where
                 | PoolError::TypeError(_)
                 | PoolError::CandidateContainsHole(_)),
             ) => {
-                let (feedback, record) =
+                if let Some(key) = key {
+                    rejected.insert(key, step);
+                }
+                feedback.candidate = None;
+                let (message, record) =
                     tracker.rejection(step, &err, candidate, enhance && step + 1 < max_steps);
-                last_feedback = Some(feedback);
+                let omitted = witnesses.seen.len() - witnesses.reports.len();
+                let prior = if witnesses.reports.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nPreviously failed obligations from earlier candidates ({omitted} omitted). Keep their inputs separate.")
+                };
+                feedback.message = Some(format!("{message}\nEdit the expression only. Keep the contract and permissions unchanged. Target return type: {}. Allowed effects: {:?}. Pure helpers: {:?}.{prior}",
+                    feedback.task.return_type, feedback.task.allowed_effects, feedback.task.available_helpers.iter().map(|helper| &helper.name).collect::<Vec<_>>()
+                ));
                 history.push(record);
+                if tracker.exhausted && step + 1 < max_steps {
+                    stop_reason = StopReason::Stalled;
+                    break;
+                }
             }
-            Err(other_err) => {
-                return Err(other_err);
+            Err(err) => {
+                infrastructure_error = Some(err.to_string());
+                break;
             }
         }
     }
 
-    let healing_kind = classify_healing_kind(&history, success);
+    let success = final_solution.is_some();
     Ok(AutoHealOutcome {
         hole_id: hole_id.to_string(),
         success,
         final_solution,
-        total_steps,
-        healing_kind,
+        total_steps: model_calls,
+        usage,
+        stop_reason: if infrastructure_error.is_some() {
+            StopReason::InfrastructureError
+        } else {
+            stop_reason
+        },
+        infrastructure_error,
+        model_calls,
+        strict_submissions,
+        duplicate_candidates,
+        healing_kind: classify_healing_kind(&history, success),
         repeated_errors: tracker.repeated,
         strategy_switches: tracker.switches,
         history,
@@ -367,6 +679,22 @@ pub fn build_hole_prompt_with_obligations(
     last_candidate: Option<&str>,
     counter_example: Option<&str>,
     failed_obligations: &[ObligationReport],
+) -> String {
+    build_prompt(
+        task,
+        last_candidate,
+        counter_example,
+        failed_obligations,
+        None,
+    )
+}
+
+fn build_prompt(
+    task: &HoleTask,
+    last_candidate: Option<&str>,
+    counter_example: Option<&str>,
+    failed_obligations: &[ObligationReport],
+    diagnostic: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str("You are an expert formal verification coding agent writing pure expressions in the Axiom language.\n\n");
@@ -469,6 +797,9 @@ pub fn build_hole_prompt_with_obligations(
         prompt.push_str(&format!("    - {}\n", ens));
     }
 
+    if let Some(message) = diagnostic {
+        prompt.push_str(&format!("\nCandidate diagnostic:\n{message}\n"));
+    }
     if counter_example.is_some() || !failed_obligations.is_empty() {
         prompt.push_str("\n==================================================\n");
         prompt.push_str("CRITICAL SMT VERIFICATION FAILURE FEEDBACK:\n");
@@ -478,27 +809,7 @@ pub fn build_hole_prompt_with_obligations(
         if let Some(ce) = counter_example {
             prompt.push_str(&format!("Counter-Example Violating Contract: {}\n", ce));
         }
-        if !failed_obligations.is_empty() {
-            prompt.push_str("Failed Proof Obligations:\n");
-            for ob in failed_obligations {
-                prompt.push_str(&format!(
-                    "  - [{}] {:?}: {}\n",
-                    ob.id, ob.kind, ob.description
-                ));
-                match &ob.outcome {
-                    ObligationOutcome::Failed { counter_example } => {
-                        prompt.push_str(&format!("      Counter-Example: {}\n", counter_example));
-                    }
-                    ObligationOutcome::Unknown(reason) => {
-                        prompt.push_str(&format!("      Unknown Reason: {}\n", reason));
-                    }
-                    ObligationOutcome::Skipped(reason) => {
-                        prompt.push_str(&format!("      Skipped Reason: {}\n", reason));
-                    }
-                    ObligationOutcome::Proved => {}
-                }
-            }
-        }
+        append_obligations(&mut prompt, failed_obligations);
         prompt.push_str(
             "Each obligation has its own model. Keep inputs separate. Unavailable or approximate values cannot be replayed exactly. Keep the contract unchanged.\n",
         );
@@ -512,6 +823,30 @@ pub fn build_hole_prompt_with_obligations(
         "Instruction: Output ONLY the raw Axiom pure expression to fill the hole. DO NOT wrap with `fn`, DO NOT include explanations, markdown code blocks, or extra text.\n",
     );
     prompt
+}
+
+fn append_obligations(prompt: &mut String, failed_obligations: &[ObligationReport]) {
+    if !failed_obligations.is_empty() {
+        prompt.push_str("\nFailed Proof Obligations:\n");
+        for ob in failed_obligations {
+            prompt.push_str(&format!(
+                "  - [{}] {:?}: {}\n",
+                ob.id, ob.kind, ob.description
+            ));
+            match &ob.outcome {
+                ObligationOutcome::Failed { counter_example } => {
+                    prompt.push_str(&format!("      Counter-Example: {}\n", counter_example));
+                }
+                ObligationOutcome::Unknown(reason) => {
+                    prompt.push_str(&format!("      Unknown Reason: {}\n", reason));
+                }
+                ObligationOutcome::Skipped(reason) => {
+                    prompt.push_str(&format!("      Skipped Reason: {}\n", reason));
+                }
+                ObligationOutcome::Proved => {}
+            }
+        }
+    }
 }
 
 /// Strip markdown fences, stray backticks, and surrounding prose from LLM output.
@@ -596,9 +931,8 @@ pub fn call_codex_cli_with_timeout(
         .map_err(|e| format!("codex supervisor execution failed: {e}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "codex execution failed (status: {:?}): {stderr}",
+            "codex execution failed (status: {:?})",
             output.status.code()
         ));
     }
@@ -650,7 +984,6 @@ pub(crate) fn solve_and_heal_mock(
 pub(crate) fn solve_and_heal_codex(
     pool: &mut AgentTaskPool,
     hole_id: &str,
-    task: &HoleTask,
     max_steps: usize,
     enhance: bool,
 ) -> Result<AutoHealOutcome, PoolError> {
@@ -658,100 +991,7 @@ pub(crate) fn solve_and_heal_codex(
         PoolError::CasFailure("codex-cli executable not found in PATH or npm default".into())
     })?;
 
-    if pool.hole_status(hole_id).is_none() {
-        return Err(PoolError::UnknownHole(hole_id.to_string()));
-    }
-
-    let mut tracker = RepairTracker::default();
-    let mut history = Vec::new();
-    let mut last_counter_example: Option<String> = None;
-    let mut last_failed_obligations: Vec<ObligationReport> = Vec::new();
-    let mut last_cand: Option<String> = None;
-    let mut final_solution = None;
-    let mut success = false;
-    let mut total_steps = 0;
-
-    for step in 0..max_steps {
-        total_steps += 1;
-        let prompt = build_hole_prompt_with_obligations(
-            task,
-            last_cand.as_deref(),
-            last_counter_example.as_deref(),
-            &last_failed_obligations,
-        );
-        let candidate = match call_codex_cli(&prompt, &codex_bin) {
-            Ok(solution) => {
-                last_cand = Some(solution.clone());
-                solution
-            }
-            Err(err) => {
-                eprintln!("[Codex Engine Error] {err}");
-                "0".to_string()
-            }
-        };
-
-        match pool.submit_solution_with_outcome(hole_id, &candidate, "axiom-agent") {
-            Ok(outcome) => {
-                tracker.reset();
-                let dto = outcome.to_dto(hole_id);
-                let is_verified =
-                    dto.proved && pool.hole_status(hole_id) == Some(HoleStatus::Verified);
-                let failure_kind = if is_verified {
-                    None
-                } else {
-                    Some(classify_smt_failure_kind(&outcome.smt_result))
-                };
-                let record = HealStepRecord {
-                    step,
-                    candidate_solution: candidate.clone(),
-                    status: dto.status,
-                    counter_example: dto.counter_example.clone(),
-                    reason: dto.reason.clone(),
-                    proved: dto.proved,
-                    failure_kind,
-                    failed_obligations: dto.failed_obligations.clone(),
-                };
-                history.push(record);
-
-                if is_verified {
-                    final_solution = Some(candidate);
-                    success = true;
-                    break;
-                }
-
-                last_counter_example = dto.counter_example.or(dto.reason);
-                last_failed_obligations = dto.failed_obligations;
-            }
-            Err(
-                err @ (PoolError::Parse(_)
-                | PoolError::EffectViolation(_)
-                | PoolError::TypeError(_)
-                | PoolError::CandidateContainsHole(_)),
-            ) => {
-                if matches!(err, PoolError::Parse(_)) {
-                    last_cand = None;
-                }
-                let (feedback, record) =
-                    tracker.rejection(step, &err, candidate, enhance && step + 1 < max_steps);
-                last_counter_example = Some(feedback);
-                last_failed_obligations.clear();
-                history.push(record);
-            }
-            Err(other_err) => {
-                return Err(other_err);
-            }
-        }
-    }
-
-    let healing_kind = classify_healing_kind(&history, success);
-    Ok(AutoHealOutcome {
-        hole_id: hole_id.to_string(),
-        success,
-        final_solution,
-        total_steps,
-        healing_kind,
-        repeated_errors: tracker.repeated,
-        strategy_switches: tracker.switches,
-        history,
+    run_repair(pool, hole_id, max_steps, enhance, |_, feedback, _| {
+        call_codex_cli(&feedback.prompt(), &codex_bin).map_err(PoolError::CasFailure)
     })
 }

@@ -974,6 +974,12 @@ impl AstDatabase {
         Ok((state, migrated))
     }
 
+    /// Validate an existing snapshot without persisting migrations or creating a database.
+    pub fn read_snapshot(path: &Path) -> Result<Self, DbError> {
+        let (state, _) = Self::load_validate_and_migrate_state(&fs::read(path)?)?;
+        Ok(Self { path: None, state })
+    }
+
     /// Opens an existing database file or creates an empty one at `path`.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         if path.exists() {

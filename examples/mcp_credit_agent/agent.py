@@ -12,6 +12,9 @@ from mcp.client.stdio import stdio_client
 
 from toolchain import CALLER, TASK, Refused, Toolchain, source_digest, write_source
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/mcp_verify"))
+from discovery import require_tools
+
 
 FIELDS = ("balance", "amount", "cap")
 CREDIT = "capped_credit__capped_credit"
@@ -89,9 +92,10 @@ async def run(args, chain, workspace):
     server = StdioServerParameters(command=sys.executable, args=chain.server_args(workspace))
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
-        tools = (await client.list_tools()).tools
-        if len(tools) != 1 or tools[0].name != "verify" or not tools[0].annotations.readOnlyHint:
-            raise Refused("unexpected_tool")
+        try:
+            await require_tools(client, "verify")
+        except ValueError as exc:
+            raise Refused("unexpected_tool") from exc
         for _ in range(args.max_rounds):
             expr, pruned = (provided, 0) if provided is not None else propose(observations)
             if not expr or len(expr) > 2048:

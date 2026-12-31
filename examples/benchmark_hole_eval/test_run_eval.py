@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -186,15 +189,137 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
             self.assertFalse(result["usage_reported"])
             self.assertGreaterEqual(result["total_tokens"], 15)
 
+    def test_truncated_provider_reply_cannot_be_submitted_as_an_expression(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "report.json"
+            payload = {"choices": [{"finish_reason": "length", "message": {"content": "balance"}}],
+                       "usage": {"prompt_tokens": 240, "completion_tokens": 1, "total_tokens": 241}}
+            binary = run_eval.find_axiom_bin(os.getenv("AXIOM_BIN"))
+            with mock.patch.object(run_eval, "http_post_json", return_value=payload) as post:
+                run_eval.main(["--mode", "ab", "--arms", "axiom-hole", "--task", "t03_safe_capped_credit",
+                               "--engine", "ollama", "--out-json", str(out), "--axiom-bin", str(binary)])
+            row, = json.loads(out.read_text("utf8"))["results_by_arm"]["axiom-hole"]
+            self.assertEqual((post.call_count, row["strict_submissions"], row["total_tokens"]), (1, 0, 241))
+            self.assertEqual(row["stop_reason"], "infrastructure_error")
+            self.assertEqual(row["failure_category"], "incomplete_response")
+
+    @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
+    def test_changed_workspace_prevents_request_with_stale_witnesses(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "report.json"
+            actual_run = run_eval.run_cmd
+
+            def run(cmd, **kwargs):
+                result = actual_run(cmd, **kwargs)
+                if cmd[1:3] == ["pool", "submit"]:
+                    entry = Path(cmd[3]).resolve()
+                    self.assertTrue(entry.is_relative_to(Path(tempfile.gettempdir()).resolve()))
+                    self.assertTrue(entry.parent.name.startswith("axiom-ab-"))
+                    with entry.open("a", encoding="utf8") as stream:
+                        stream.write("\n// workspace changed after verification\n")
+                return result
+
+            response = {"choices": [{"message": {"content": "deposit"}}], "usage": {"total_tokens": 80}}
+            with mock.patch.object(run_eval, "run_cmd", side_effect=run), \
+                    mock.patch.object(run_eval, "http_post_json", return_value=response) as post:
+                run_eval.main(["--mode", "ab", "--arms", "axiom-hole", "--task", "t03_safe_capped_credit",
+                               "--engine", "ollama", "--out-json", str(out), "--axiom-bin", os.environ["AXIOM_BIN"]])
+            row, = json.loads(out.read_text("utf8"))["results_by_arm"]["axiom-hole"]
+            self.assertEqual((post.call_count, row["strict_submissions"], row["total_tokens"]), (1, 1, 80))
+            self.assertEqual(row["history"][0]["failure_kind"], "smt_counterexample")
+            self.assertEqual((row["stop_reason"], row["failure_category"]), ("infrastructure_error", "context_changed"))
+
+    @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
+    def test_compat_servers_are_matched_by_resolved_endpoint_without_disclosing_urls(self):
+        with tempfile.TemporaryDirectory() as td:
+            reports, fingerprints = [], []
+            for server, flags in (("east", []), ("west", ["--disable-mul-div-floor-hint"]),
+                                  ("east", ["--forbid-mul-div-floor"])):
+                url = f"https://{server}.example.invalid/private-service-key/v1"
+                out = Path(td) / f"run{len(reports)}.json"
+                reports.append(out)
+                response = {"choices": [{"message": {"content": "true"}}], "usage": {"total_tokens": 50}}
+                if len(reports) == 3:
+                    flags.extend(["--base-url", url + "/chat/completions"])
+                with mock.patch.dict(os.environ, {"AXIOM_LLM_BASE_URL": url, "AXIOM_LLM_API_KEY": "mock-api-key"}), \
+                        mock.patch.object(run_eval, "http_post_json", return_value=response) as post:
+                    run_eval.main(["--mode", "ab", "--arms", "axiom-hole", "--task", "t03_safe_capped_credit",
+                                   "--engine", "openai-compat", "--round-id", "one", "--max-steps", "1",
+                                   "--out-json", str(out), "--axiom-bin", os.environ["AXIOM_BIN"], *flags])
+                self.assertEqual(post.call_args.args[1], url + "/chat/completions")
+                report = out.read_text("utf8")
+                self.assertNotIn("example.invalid", report)
+                self.assertNotIn("private-service-key", report)
+                self.assertNotIn("mock-api-key", report)
+                fingerprints.append(json.loads(report)["endpoint_digest"])
+            self.assertNotEqual(fingerprints[0], fingerprints[1])
+            self.assertEqual(fingerprints[0], fingerprints[2])
+            summary = Path(td) / "summary.json"
+            subprocess.run([sys.executable, EVAL_DIR / "summarize_runs.py", *reports,
+                            "--out-json", summary, "--out-md", summary.with_suffix(".md")], check=True)
+            result = json.loads(summary.read_text("utf8"))
+            self.assertEqual(len(result["ablation"]["groups"]), 2)
+            for panel in result["ablation"]["groups"]:
+                self.assertEqual(panel["comparisons"]["hint_when_allowed"]["paired"], 0)
+
+    @unittest.skipUnless(os.getenv("AXIOM_BIN"), "set AXIOM_BIN to the built CLI")
+    def test_toolchain_drift_stops_before_submission_and_preserves_charged_call(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "report.json"
+            binary = Path(os.environ["AXIOM_BIN"]).resolve()
+            status, stdout, _, _ = run_eval.run_cmd([str(binary), "solver-info", "--json"])
+            self.assertEqual(status, 0)
+            info = json.loads(stdout)
+            # The CLI has just been executed and can still be locked by Windows.
+            # Use a disposable solver copy that has never been started instead.
+            solver = Path(shutil.copy2(info["path"], td))
+            lock = Path(td) / "tools.json"
+            lock.write_text(json.dumps(dict(
+                axiom=dict(path=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest()),
+                solver=dict(path=str(solver), sha256=info["sha256"]))), encoding="utf8")
+
+            def response(*_):
+                with solver.open("ab") as stream:
+                    stream.write(b"drift")
+                return {"choices": [{"message": {"content": "balance"}}], "usage": {"total_tokens": 130}}
+
+            with mock.patch.object(run_eval, "http_post_json", side_effect=response) as post:
+                rc = run_eval.main(["--mode", "ab", "--arms", "axiom-hole", "--task", "t03_safe_capped_credit",
+                                    "--engine", "ollama", "--round-id", "one", "--out-json", str(out),
+                                    "--toolchain-lock", str(lock)])
+            row, = json.loads(out.read_text("utf8"))["results_by_arm"]["axiom-hole"]
+            self.assertEqual((post.call_count, row["strict_submissions"], row["total_tokens"]), (1, 0, 130))
+            self.assertEqual((row["stop_reason"], row["failure_category"]), ("infrastructure_error", "toolchain_drift"))
+            self.assertNotEqual(rc, 0)
+
     def test_submission_failure_stops_calls_and_keeps_unpriced_usage(self):
         task = next(t for t in run_eval.load_manifest(EVAL_DIR / "tasks.json")[1]
                     if t["id"].startswith("t03_"))
-        binary = run_eval.find_axiom_bin(None)
+        binary = run_eval.find_axiom_bin(os.getenv("AXIOM_BIN"))
         actual_run = run_eval.run_cmd
+        def dto(status, **fields):
+            return json.dumps(dict(hole="t03_capped_credit_impl", status=status,
+                                   proved=status == "ACCEPTED", **fields))
+
+        def accepted(**changes):
+            fields = dict(solver="Z3", solver_version="5.5.0", obligations_checked=1)
+            return dto("ACCEPTED", **{**fields, **changes})
+
         for rc, output, category in [(-1, "", "cli_timeout"), (1, "", "cli_error"),
-                                     (0, "{}", "cli_error")]:
+                                     (0, "{}", "cli_error"), (0, dto("ACCEPTED"), "cli_error"),
+                                     (0, accepted(failed_obligations=[{"id": "safe_capped_credit::ensures_1"}]), "cli_error"),
+                                     (0, accepted(counter_example="deposit = 1 (Int)"), "cli_error"),
+                                     (0, accepted(error_kind="type_error"), "cli_error"),
+                                     (0, accepted(obligations_checked=0), "cli_error"),
+                                     (1, dto("REJECTED", error_kind="cli_error", reason="tool error"), "cli_error"),
+                                     (1, dto("REJECTED", error_kind="future", reason="unknown"), "cli_error"),
+                                     (1, dto("REJECTED", error_kind="type_error", solver="Z3", reason="type"), "cli_error"),
+                                     (1, dto("REJECTED"), "cli_error"), (1, dto("UNKNOWN"), "solver_unknown"),
+                                     (1, dto("SKIPPED"), "solver_skipped"), (None, "", "cancelled")]:
             def run(cmd, **kwargs):
                 if cmd[1:3] == ["pool", "submit"]:
+                    if rc is None:
+                        raise KeyboardInterrupt
                     return rc, output, "", 2000
                 return actual_run(cmd, **kwargs)
 
@@ -216,6 +341,9 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
                 row = doc["results_by_arm"]["axiom-hole"][0]
                 self.assertEqual(post.call_count, 1)
                 self.assertEqual(row["result_class"], category)
+                self.assertEqual(row["stop_reason"], "infrastructure_error")
+                self.assertFalse(row["local_pass_final"])
+                self.assertEqual((row["strict_submissions"], row["duplicate_candidates"]), (1, 0))
                 self.assertEqual(row["history"][0]["failure_kind"], category)
                 self.assertEqual(row["total_tokens"], 30)
                 self.assertIsNone(doc["arm_summaries"]["axiom-hole"]["estimated_cost_usd"])

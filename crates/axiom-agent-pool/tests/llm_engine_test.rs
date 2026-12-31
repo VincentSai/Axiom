@@ -219,6 +219,181 @@ fn openai_chat_reply(content: &str) -> serde_json::Value {
 }
 
 #[test]
+fn type_repair_keeps_prior_models_distinct_from_the_current_diagnostic() {
+    let replies =
+        ["x", "true", "0"].map(|text| MockResponse::json(200, "OK", &openai_chat_reply(text)));
+    let (url, requests) = spawn_mock_server(replies.into());
+    let mut pool = AgentTaskPool::from_source(
+        "fn f(x: Int) -> Int requires { x == 1 } ensures { result == 0 } { ?h }",
+    )
+    .unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 3,
+        ..Default::default()
+    };
+    let out = axiom_agent_pool::llm::solve_and_heal_report(&mut pool, "h", &config, true).unwrap();
+    let requests = requests.join().unwrap();
+    let request: serde_json::Value = serde_json::from_str(&requests[2].body).unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    let (diagnostic, earlier) = prompt
+        .split_once("Previously failed")
+        .expect("retain earlier evidence");
+    assert!(diagnostic.contains("Type error") && !diagnostic.contains("Counter-Example"));
+    assert!(earlier.contains("f::ensures_0") && earlier.contains("x = 1 (Int)"));
+    assert!(out.success && out.history[1].failed_obligations.is_empty());
+}
+
+#[test]
+fn provider_interruptions_preserve_the_bill_without_submitting_a_partial_answer() {
+    for reason in ["length", "cancelled", "content_filter"] {
+        let mut reply = openai_chat_reply("0");
+        reply["choices"][0]["finish_reason"] = json!(reason);
+        reply["usage"] = json!({"total_tokens": 31});
+        let (url, requests) = spawn_mock_server(vec![MockResponse::json(200, "OK", &reply)]);
+        let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+        let config = SolveConfig {
+            engine: "ollama".into(),
+            base_url: Some(url),
+            max_steps: 3,
+            ..Default::default()
+        };
+        let out =
+            axiom_agent_pool::llm::solve_and_heal_report(&mut pool, "abs_impl", &config, true)
+                .unwrap();
+        assert_eq!(requests.join().unwrap().len(), 1);
+        assert_eq!((out.model_calls, out.strict_submissions), (1, 0));
+        assert!(out.history.is_empty() && !out.success && pool.commits().is_empty());
+        let report = serde_json::to_value(out).unwrap();
+        assert_eq!(report["stop_reason"], "infrastructure_error");
+        assert!(report["infrastructure_error"]
+            .as_str()
+            .unwrap()
+            .contains("incomplete"));
+        assert_eq!(report["total_tokens"], 31);
+        assert!(report["prompt_tokens"].is_null());
+    }
+}
+
+#[test]
+fn undeclared_effect_feedback_uses_current_permissions_and_never_claims_a_model() {
+    let (url, requests) = spawn_mock_server(
+        ["Other.fetch(x)", "x"]
+            .map(|text| MockResponse::json(200, "OK", &openai_chat_reply(text)))
+            .into(),
+    );
+    let mut pool = AgentTaskPool::from_source(
+        "effect Other { fn fetch(x: Int): Int }
+         effect Allowed { fn write(x: Int): () }
+         fn f(x: Int) -> Int with [Allowed] ensures { result == x } { ?body }",
+    )
+    .unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 2,
+        ..Default::default()
+    };
+    let out =
+        axiom_agent_pool::llm::solve_and_heal_report(&mut pool, "body", &config, true).unwrap();
+    // Even the replacement is in an effectful function. No SMT proof is possible.
+    assert!(!out.success);
+    assert_eq!(out.model_calls, 2);
+    assert!(out
+        .infrastructure_error
+        .as_deref()
+        .unwrap()
+        .contains("skipped"));
+    let requests = requests.join().unwrap();
+    let request: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        prompt.contains("undeclared effect") && prompt.contains("Allowed"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("Other") && !prompt.contains("Counter-Example"),
+        "{prompt}"
+    );
+    assert!(out.history[0].counter_example.is_none());
+}
+
+#[test]
+fn capped_credit_repairs_keep_the_cap_and_overflow_models_separate() {
+    let fix = "if deposit > max_cap - balance { max_cap } else { balance + deposit }";
+    let replies = [
+        "if deposit > 0 && balance == max_cap && balance < 9223372036854775807 { balance + 1 } else { balance }",
+        "if balance + deposit > max_cap { max_cap } else { balance + deposit }",
+        fix,
+    ].map(|text| MockResponse::json(200, "OK", &openai_chat_reply(text)));
+    let (url, requests) = spawn_mock_server(replies.into());
+    let mut pool = AgentTaskPool::from_source(include_str!(
+        "../../../examples/benchmark_hole_eval/tasks/t03_safe_capped_credit.ax"
+    ))
+    .unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 3,
+        ..Default::default()
+    };
+    let outcome = solve_and_heal_with_config(&mut pool, "t03_capped_credit_impl", &config).unwrap();
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    let request: serde_json::Value = serde_json::from_str(&requests[2].body).unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    for (index, kind) in [(0, "EnsuresClause(1)"), (1, "Overflow")] {
+        let report = outcome.history[index]
+            .failed_obligations
+            .iter()
+            .find(|ob| format!("{:?}", ob.kind) == kind)
+            .expect("strict verifier should refute this obligation");
+        let axiom_agent_pool::ObligationOutcome::Failed { counter_example } = &report.outcome
+        else {
+            panic!("expected a model")
+        };
+        assert!(
+            prompt.contains(&format!("[{}] {kind}", report.id)),
+            "{prompt}"
+        );
+        assert!(prompt.contains(&counter_example.to_string()), "{prompt}");
+    }
+    assert!(!prompt.contains(fix));
+    assert_eq!(outcome.model_calls, 3);
+    assert_eq!(outcome.strict_submissions, 3);
+    assert!(outcome.success && pool.assemble_verified_module().is_ok());
+}
+
+#[test]
+fn repeated_response_stops_without_a_hidden_retry_and_counts_reported_usage() {
+    let responses = ["true", "(true)"].map(|candidate| {
+        let mut reply = openai_chat_reply(candidate);
+        reply["usage"] = json!({"prompt_tokens": 11, "completion_tokens": 2, "total_tokens": 13});
+        MockResponse::json(200, "OK", &reply)
+    });
+    let (url, requests) = spawn_mock_server(responses.into());
+    let mut pool = AgentTaskPool::from_source(ABS_HOLE_SKELETON).unwrap();
+    let config = SolveConfig {
+        engine: "ollama".into(),
+        base_url: Some(url),
+        max_steps: 10,
+        ..Default::default()
+    };
+    let outcome = solve_and_heal_with_config(&mut pool, "abs_impl", &config).unwrap();
+    assert_eq!(requests.join().unwrap().len(), 2);
+    assert_eq!(outcome.model_calls, 2);
+    assert_eq!(outcome.strict_submissions, 1);
+    assert_eq!(outcome.duplicate_candidates, 1);
+    assert!(!outcome.success && outcome.final_solution.is_none());
+    let json = serde_json::to_value(outcome).unwrap();
+    assert_eq!(json["stop_reason"], "stalled");
+    assert_eq!(json["prompt_tokens"], 22);
+    assert_eq!(json["completion_tokens"], 4);
+    assert_eq!(json["total_tokens"], 26);
+}
+
+#[test]
 fn openai_compat_two_step_self_heal_with_fenced_response() {
     let _lock = ENV_LOCK.lock().unwrap();
     let key_env = "AXIOM_TEST_OPENAI_KEY_1";
