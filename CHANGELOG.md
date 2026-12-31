@@ -6,10 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Planned for 1.4.1
+- Added an [external Agent walkthrough](examples/mcp_credit_agent/README.md) using real MCP counterexamples, a separate offline search mode and a Rust acceptance host.
+- Added a shared Axiom and Z3 binary lock, provenance checks, and process tests for the verifier, repair loop and evaluation runner.
+- Separated estimated token preflight from provider usage, refusals, budget outcomes and proof failures. The historical `no_muldiv` run changed two controls. T08 live grading executes holes sequentially. The offline submission fixture measures no multi-Agent speedup.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added
-- **Hard-Preflight Token Budgeting & Single-Factor Ablation Suite (`examples/benchmark_hole_eval/`)**: Added `--budget-mode hard-preflight` (default, enforcing prompt preflight checks and provider `max_tokens`/`maxOutputTokens` caps, e.g. `t01_ns_settlement` `rust-monolith` `27,615 <= 30,000` vs. legacy soft-budget `41,655`), single-factor ablation controls (`--disable-v3-context`, `--disable-mul-div-floor-hint`, `--forbid-mul-div-floor`, `--disable-repair-hint`), verbatim `failure_kind`/`reason`/`repair_hint` tracing, `summarize_runs.py`, `t06_split.ax`, `test_protocol.py`, and live redacted `gpt-4o-mini` ablation reports.
+- **Estimated Prompt Preflight & Ablation Controls (`examples/benchmark_hole_eval/`)**: Added `--budget-mode hard-preflight` (default, enforcing prompt preflight checks and provider `max_tokens`/`maxOutputTokens` caps, e.g. `t01_ns_settlement` `rust-monolith` `27,615 <= 30,000` vs. legacy soft-budget `41,655`), independently selectable ablation controls (`--disable-v3-context`, `--disable-mul-div-floor-hint`, `--forbid-mul-div-floor`, `--disable-repair-hint`), verbatim `failure_kind`/`reason`/`repair_hint` tracing, `summarize_runs.py`, `t06_split.ax`, `test_protocol.py`, and live redacted `gpt-4o-mini` ablation reports.
 - **Runnable Pure-Function Wasm → TypeScript Demo (`examples/wasm_ts_demo/`)**: Added end-to-end `escrow_ledger.ax` → `axiom emit-rust` + `axiom export-wit --guest-rust` → `wasm32-wasip2` → `jco transpile` → `tsc --noEmit` → `node --test` pipeline, exercised in a dedicated CI job (`examples-and-benchmarks`).
 - **Verification Tooling, Differential Checks & Standard Library Examples**: Added `tools/ordered_differential.py` (`test_ordered_differential.py`), `tools/mcp_verify/` verification MCP server and smoke test, `examples/stdlib/`, `docs/DECIMAL_TYPED_PILOT.md`, `docs/VERIFICATION_MEASUREMENTS.md`, offline `HoleTask` v2 vs. v3 prompt comparator (`examples/benchmark_ab_v13/compare_v2_v3_offline.py`), and atomic 12-asset release + fresh-runner Action verification workflow.
 - **Incremental Editor Diagnostics & Proof Coverage Reporting**: Added `crates/axiom-diagnostics/src/editor.rs` with incremental `axiom lsp` diagnostics refreshes, shared batch analysis, and expanded proof coverage reporting.

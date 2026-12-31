@@ -1,0 +1,16 @@
+/// Credit as much as fits. Inputs and output use the same whole-number unit.
+fn capped_credit(balance: Int, amount: Int, cap: Int) -> Int
+    requires {
+        balance >= 0,
+        amount >= 0,
+        balance <= cap,
+    }
+    ensures {
+        result >= balance,
+        result <= cap,
+        (amount <= cap - balance) => (result - balance == amount),
+        (amount > cap - balance) => (result == cap),
+    }
+{
+    ?credit
+}

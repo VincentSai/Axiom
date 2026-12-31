@@ -1,0 +1,119 @@
+{
+  "mode": "external_expression",
+  "controller": "Codex coding agent via the stdio SDK adapter",
+  "starting_condition": "The exercise supplies the uncapped first attempt. The agent chooses the repair.",
+  "environment": {
+    "platform": "Windows",
+    "axiom": "1.4.0",
+    "solver": "5.5.0",
+    "mcp": "1.30.0",
+    "rustc": "1.100.1"
+  },
+  "pins": {
+    "axiom": "edf992ff67e87f8792e3f344db2e5645a57597ba3f80a0d410a2640964839b59",
+    "solver": "565ceabcee90547659368f9a929c6e66a1d42eb194f400eecf6c75daf3ced261"
+  },
+  "rounds": [
+    {
+      "expression": "balance + amount",
+      "source_sha256": "4112fb35f5e93d2c7a686162156cb98c0de00a20fc2899d9963f397cca317931",
+      "status": "ContractViolation",
+      "failed_obligations": [
+        {
+          "id": "capped_credit__capped_credit::ensures_1",
+          "kind": {
+            "EnsuresClause": 1
+          },
+          "counter_example_exact": {
+            "amount": {
+              "kind": "Int",
+              "value": "1"
+            },
+            "balance": {
+              "kind": "Int",
+              "value": "0"
+            },
+            "cap": {
+              "kind": "Int",
+              "value": "0"
+            }
+          }
+        },
+        {
+          "id": "capped_credit__capped_credit::ensures_3",
+          "kind": {
+            "EnsuresClause": 3
+          },
+          "counter_example_exact": {
+            "amount": {
+              "kind": "Int",
+              "value": "1"
+            },
+            "balance": {
+              "kind": "Int",
+              "value": "0"
+            },
+            "cap": {
+              "kind": "Int",
+              "value": "0"
+            }
+          }
+        },
+        {
+          "id": "capped_credit__capped_credit::overflow_result",
+          "kind": "Overflow",
+          "counter_example_exact": {
+            "amount": {
+              "kind": "Int",
+              "value": "1"
+            },
+            "balance": {
+              "kind": "Int",
+              "value": "9223372036854775807"
+            },
+            "cap": {
+              "kind": "Int",
+              "value": "9223372036854775807"
+            }
+          }
+        },
+        {
+          "id": "capped_credit__capped_credit::safety_0",
+          "kind": "Overflow",
+          "counter_example_exact": {
+            "amount": {
+              "kind": "Int",
+              "value": "1"
+            },
+            "balance": {
+              "kind": "Int",
+              "value": "9223372036854775807"
+            },
+            "cap": {
+              "kind": "Int",
+              "value": "9223372036854775807"
+            }
+          }
+        }
+      ],
+      "pruned": 0
+    },
+    {
+      "expression": "if amount > cap - balance { cap } else { balance + amount }",
+      "source_sha256": "90c967fb96402114ec5a80fab82ea7358ca2262ed9d2660387e473af4ccaad40",
+      "status": "proved",
+      "failed_obligations": [],
+      "pruned": 0
+    }
+  ],
+  "host": {
+    "status": "accepted",
+    "pins": {
+      "axiom": "edf992ff67e87f8792e3f344db2e5645a57597ba3f80a0d410a2640964839b59",
+      "solver": "565ceabcee90547659368f9a929c6e66a1d42eb194f400eecf6c75daf3ced261"
+    },
+    "source_sha256": "90c967fb96402114ec5a80fab82ea7358ca2262ed9d2660387e473af4ccaad40",
+    "cases": 500,
+    "solver_version": "5.5.0"
+  }
+}

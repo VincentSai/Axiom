@@ -161,6 +161,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 
 | Example | Domain | Highlights |
 | :--- | :--- | :--- |
+| [`examples/mcp_credit_agent/`](examples/mcp_credit_agent/README.md) | External Agent repair | Read-only MCP, exact counterexamples, pinned verification and Rust host acceptance |
 | [`examples/option_result_demo.ax`](examples/option_result_demo.ax) | Safe division & wallet ops | Native monomorphized `Option<T>` / `Result<T, E>`, `Unit ()` payloads, `Option<Wallet>` invariants, `is Some`/`is Ok` |
 | [`examples/list_quantifier_demo.ax`](examples/list_quantifier_demo.ax) | Bounded lists & quantifiers | Z3 `Seq` `List<T>`, `len`/`push`/`concat`, `forall`/`exists`, `IndexOutOfBounds`, `List<Account>` invariants |
 | [`examples/namespaced_demo/main.ax`](examples/namespaced_demo/main.ax) | Aliased multi-file modules | `import "v1.ax" as V1;`, `import "v2.ax" as V2;`, 2-pass lexical lowering, qualified types/enums/effects |

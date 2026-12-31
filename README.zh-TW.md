@@ -160,6 +160,7 @@ axiom pool solve examples/hole_quickstart.ax --hole abs_hole --engine openai-com
 
 | 範例檔案 | 業務域 | 涵蓋特性 |
 | :--- | :--- | :--- |
+| [`examples/mcp_credit_agent/`](examples/mcp_credit_agent/README.md) | 外部 Agent 修復 | 唯讀 MCP、精確反例、固定驗證工具與 Rust 宿主驗收 |
 | [`examples/option_result_demo.ax`](examples/option_result_demo.ax) | 安全除法與錢包操作 | 原生單態化 `Option<T>` / `Result<T, E>`、`Unit ()` 載荷、`Option<Wallet>` 不變式、`is Some`/`is Ok` |
 | [`examples/list_quantifier_demo.ax`](examples/list_quantifier_demo.ax) | 有界列表與量詞 | Z3 `Seq` `List<T>`、`len`/`push`/`concat`、`forall`/`exists`、`IndexOutOfBounds`、`List<Account>` 不變式 |
 | [`examples/namespaced_demo/main.ax`](examples/namespaced_demo/main.ax) | 別名多檔案模組 | `import "v1.ax" as V1;`、`import "v2.ax" as V2;`、兩階段詞法降級、限定型別/列舉/效應 |

@@ -103,13 +103,14 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
         t06_kinds = [run_eval.classify_axiom_step_failure(h) for h in axiom_rows["t06_escrow_matrix"]["history"]]
         t07_kinds = [run_eval.classify_axiom_step_failure(h) for h in axiom_rows["t07_effect_sandbox"]["history"]]
 
-        self.assertEqual(t03_kinds, ["smt_counterexample", "type_error", "smt_counterexample"])
+        # These older reports record rejection but lack the solver diagnosis.
+        self.assertEqual(t03_kinds, ["axiom_rejected", "type_error", "axiom_rejected"])
         self.assertEqual(t06_kinds, ["parse_error", "parse_error", "parse_error"])
         self.assertEqual(
             [h["completion_tokens"] for h in axiom_rows["t06_escrow_matrix"]["history"]],
             [646, 646, 646],
         )
-        self.assertEqual(t07_kinds, ["parse_error", "type_error", "smt_counterexample"])
+        self.assertEqual(t07_kinds, ["parse_error", "type_error", "axiom_rejected"])
 
     def test_find_rustc_bin_preserves_symlink_basename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -140,6 +141,40 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
             self.assertEqual(got_exp.name, "rustc")
             self.assertEqual(got_exp, Path(os.path.abspath(str(link))))
 
+    def test_budget_classification_and_provider_refusals_through_the_runner(self):
+        # No external traffic. Both arms see the same provider response.
+        task = next(x for x in run_eval.load_manifest(EVAL_DIR / "tasks.json")[1]
+                    if x["id"].startswith("t03_"))
+        binary = run_eval.find_axiom_bin(None)
+        for usage, message, category, budget in [
+            ({"total_tokens": 20001}, {"content": "candidate"}, "token_budget_exceeded", "over_budget"),
+            ({}, {"content": "candidate"}, "usage_unavailable", "unknown_usage"),
+            ({"total_tokens": 123}, {"refusal": "private reason"}, "provider_refusal", "within_budget"),
+            ({"total_tokens": 150}, {}, "empty_response", "within_budget"),
+        ]:
+            for arm in ["axiom-hole", "rust-micro"]:
+                with self.subTest(arm=arm, category=category), tempfile.TemporaryDirectory() as td:
+                    out = Path(td) / "report.json"
+                    args = run_eval.build_parser().parse_args([
+                        "--mode", "ab", "--engine", "ollama", "--max-steps", "3",
+                        "--arms", arm, "--max-tokens-budget", "20000", "--out-json", str(out),
+                        "--out-md", str(out.with_suffix(".md")),
+                    ])
+                    reply = {"usage": usage, "choices": [{"message": message}]}
+                    with mock.patch.object(run_eval, "http_post_json", return_value=reply) as post, \
+                            mock.patch("builtins.print"):
+                        run_eval.run_ab_mode(binary, Path("unused"), EVAL_DIR / "tasks.json", [task], args)
+                    report = json.loads(out.read_text("utf8"))
+                    row = report["results_by_arm"][arm][0]
+                    self.assertEqual(post.call_count, 1)
+                    self.assertFalse(row["hidden_oracle_passed"])
+                    self.assertEqual(row["result_class"], category)
+                    self.assertEqual(row["budget_status"], budget)
+                    self.assertEqual(row["total_tokens"], usage.get("total_tokens"))
+                    self.assertGreater(row["history"][0]["estimated_prompt_tokens"], 0)
+                    self.assertNotIn("private reason", json.dumps(report))
+                    self.assertIn(category, out.with_suffix(".md").read_text("utf8"))
+
     def test_unreliable_provider_totals_do_not_grant_extra_budget(self):
         for total in (-1, True, 4):
             reply = {"choices": [{"message": {"content": "ok"}}],
@@ -150,6 +185,47 @@ class TestRunEvalBudgetAndAblation(unittest.TestCase):
                     system_prompt="s", user_prompt="u", secrets=[], max_completion_tokens=25)
             self.assertFalse(result["usage_reported"])
             self.assertGreaterEqual(result["total_tokens"], 15)
+
+    def test_submission_failure_stops_calls_and_keeps_unpriced_usage(self):
+        task = next(t for t in run_eval.load_manifest(EVAL_DIR / "tasks.json")[1]
+                    if t["id"].startswith("t03_"))
+        binary = run_eval.find_axiom_bin(None)
+        actual_run = run_eval.run_cmd
+        for rc, output, category in [(-1, "", "cli_timeout"), (1, "", "cli_error"),
+                                     (0, "{}", "cli_error")]:
+            def run(cmd, **kwargs):
+                if cmd[1:3] == ["pool", "submit"]:
+                    return rc, output, "", 2000
+                return actual_run(cmd, **kwargs)
+
+            with self.subTest(category=category, output=output), tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "report.json"
+                args = run_eval.build_parser().parse_args([
+                    "--mode", "ab", "--engine", "ollama", "--max-steps", "3",
+                    "--arms", "axiom-hole", "--out-json", str(out),
+                    "--out-md", str(out.with_suffix(".md")),
+                ])
+                args.price_input_per_1m = args.price_output_per_1m = 1.0
+                reply = {"choices": [{"message": {"content": "balance"}}],
+                         "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 30}}
+                with mock.patch.object(run_eval, "run_cmd", side_effect=run), \
+                        mock.patch.object(run_eval, "http_post_json", return_value=reply) as post, \
+                        mock.patch("builtins.print"):
+                    run_eval.run_ab_mode(binary, Path("unused"), EVAL_DIR / "tasks.json", [task], args)
+                doc = json.loads(out.read_text("utf8"))
+                row = doc["results_by_arm"]["axiom-hole"][0]
+                self.assertEqual(post.call_count, 1)
+                self.assertEqual(row["result_class"], category)
+                self.assertEqual(row["history"][0]["failure_kind"], category)
+                self.assertEqual(row["total_tokens"], 30)
+                self.assertIsNone(doc["arm_summaries"]["axiom-hole"]["estimated_cost_usd"])
+
+    def test_lost_provider_response_is_not_retried_outside_call_budget(self):
+        opener = mock.Mock()
+        opener.open.side_effect = run_eval.urllib.error.URLError("response lost")
+        with mock.patch.object(run_eval.time, "sleep"), self.assertRaises(RuntimeError):
+            run_eval.http_post_json(opener, "https://example.invalid", {}, {}, 10, [])
+        self.assertEqual(opener.open.call_count, 1)
 
     def test_call_llm_api_clamps_provider_max_completion_tokens(self) -> None:
         captured: list[dict] = []

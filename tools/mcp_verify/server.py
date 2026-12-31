@@ -1,6 +1,7 @@
 """Local stdio MCP server. Only the operator selects paths and limits."""
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,34 @@ import anyio
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+
+
+def parse_pin(text):
+    if not re.fullmatch("[a-fA-F0-9]{64}", text):
+        raise argparse.ArgumentTypeError("expected 64 hexadecimal SHA-256 digits")
+    return text.lower()
+
+
+class ToolError(Exception):
+    """A binary is unavailable or has changed since it was measured."""
+
+
+def checked_digest(tool, path, pin):
+    try:
+        if not path.is_file():
+            raise ToolError(f"{tool}_unavailable")
+        # An explicit AXIOM_Z3_PATH bypasses the CLI's Chocolatey shim resolver.
+        if (tool == "solver" and path.name.casefold() in ("z3", "z3.exe")
+                and path.parent.name.casefold() == "bin"
+                and path.parent.parent.name.casefold() == "chocolatey"):
+            raise ToolError("solver_is_chocolatey_shim")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError as exc:
+        raise ToolError(f"{tool}_unavailable") from exc
+    if pin is not None and digest != pin:
+        raise ToolError(f"{tool}_pin_mismatch")
+    return digest
 
 
 def entry(root, name):
@@ -71,12 +100,14 @@ def decision(code, rows, solver):
             name = row.get("function_name")
             # The CLI reports the precondition checks separately from the
             # combined query's obligation count.
+            ids = {ob["id"] for ob in obligations}
+            preliminary = {f"{name}::requires_sat", f"{name}::requires_wf"}
             if (not isinstance(name, str) or not name or not row["has_contracts"]
                     or row.get("solver_version") != solver["version"]
                     or row.get("solver_sha256") != solver["sha256"]
                     or row.get("solver_path") != solver["path"]
                     or type(checked) is not int or checked <= 0
-                    or len(obligations) < checked
+                    or len(ids) != len(obligations) or len(ids - preliminary) != checked
                     or any(o["outcome"] != "Proved" or not o["id"].startswith(name + "::")
                            for o in obligations)):
                 return failure("incomplete", solver)
@@ -98,20 +129,46 @@ async def verify(args, path):
     if source is None:
         return failure("path_denied")
     env = os.environ.copy()
-    if args.solver:
-        if not args.solver.is_file():
-            return failure("solver_unavailable")
-        env["AXIOM_Z3_PATH"] = str(args.solver)
     try:
         with anyio.fail_after(args.timeout):
+            # solver-info may probe Z3. Check an explicitly configured solver
+            # before even this first command, then bind verify to the same file.
+            solver_digest = args.pin_solver_sha256
+            if args.solver:
+                solver_digest = await asyncio.to_thread(
+                    checked_digest, "solver", args.solver, solver_digest)
+                env["AXIOM_Z3_PATH"] = str(args.solver)
+            cli_digest = await asyncio.to_thread(
+                checked_digest, "axiom", args.axiom, args.pin_axiom_sha256)
             code, solver = await command(args.axiom, env, "solver-info", "--json")
             if (code or not isinstance(solver, dict) or solver.get("available") is not True or
-                    not solver.get("version") or not solver.get("path") or
+                    not solver.get("version") or not isinstance(solver.get("path"), str) or
+                    not Path(solver["path"]).is_absolute() or
                     not re.fullmatch("[a-fA-F0-9]{64}", solver.get("sha256") or "")):
                 return failure("solver_unavailable")
+            solver_path = Path(solver["path"]).resolve()
+            if ((args.solver and solver_path != args.solver) or
+                    (solver_digest and solver_digest != solver["sha256"].lower())):
+                return failure("solver_pin_mismatch")
+            solver_digest = solver["sha256"].lower()
+            env["AXIOM_Z3_PATH"] = str(solver_path)
+
+            async def check_toolchain():
+                await asyncio.to_thread(checked_digest, "solver", solver_path, solver_digest)
+                await asyncio.to_thread(checked_digest, "axiom", args.axiom, cli_digest)
+
+            await check_toolchain()
             code, rows = await command(args.axiom, env, "verify", source, "--strict", "--json",
-                                       "--pin-solver-sha256", solver["sha256"])
-            return decision(code, rows, solver)
+                                       "--pin-solver-sha256", solver_digest)
+            # Discard even a successful answer if either binary drifted.
+            await check_toolchain()
+            solver["pinned"] = args.pin_solver_sha256 is not None
+            result = decision(code, rows, solver)
+            result["axiom"] = dict(path=str(args.axiom), sha256=cli_digest,
+                                   pinned=args.pin_axiom_sha256 is not None)
+            return result
+    except ToolError as exc:
+        return failure(str(exc))
     except TimeoutError:
         return failure("timeout")
     except (OSError, ValueError, TypeError):
@@ -144,10 +201,16 @@ if __name__ == "__main__":
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--axiom", type=Path, required=True)
     parser.add_argument("--solver", type=Path)
+    parser.add_argument("--pin-axiom-sha256", type=parse_pin)
+    parser.add_argument("--pin-solver-sha256", type=parse_pin)
     parser.add_argument("--timeout", type=float, default=60)
     options = parser.parse_args()
     options.workspace = options.workspace.resolve(strict=True)
     options.axiom = options.axiom.resolve(strict=True)
+    if not options.solver and os.environ.get("AXIOM_Z3_PATH"):
+        options.solver = Path(os.environ["AXIOM_Z3_PATH"])
+    if options.pin_solver_sha256 and not options.solver:
+        parser.error("pinning Z3 requires --solver or AXIOM_Z3_PATH before solver discovery")
     if options.solver:
         options.solver = options.solver.resolve()
     if not options.workspace.is_dir() or not options.axiom.is_file() or not 0 < options.timeout <= 600:

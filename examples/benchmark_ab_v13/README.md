@@ -11,7 +11,7 @@
 - `hidden_acceptance/<id>.rs` — independent Rust acceptance test harness compiling cleanly against BOTH the Rust arm output AND `axiom emit-rust` output (with `-C debug-assertions=yes`). Never exposed to evaluated agents or repair loops.
 - `reference_solutions/` — reference Rust files and Axiom hole expressions used **only** by `validate_pack.py` and `run_ab.py --dry-run-plumbing`.
 - `validate_pack.py` — stdlib-only validator checking fail-closed templates, strict + contract-strength Axiom verification, Rust transpilation, and hidden acceptance pass rates.
-- `run_ab.py` — stdlib-only fair budget-matched A/B evaluation runner comparing Rust + local tests vs. Axiom + SMT under identical model, temperature, spec, retry steps, and hard cumulative total-token budgets.
+- `run_ab.py` — stdlib-only fair budget-matched A/B evaluation runner comparing Rust + local tests vs. Axiom + SMT under identical model, temperature, spec, retry steps, and between-step token checks.
 - `test_run_ab.py` — unit and integration test suite for `run_ab.py` (provider token parsing, secret redaction, budget cutoff, false-positive detection, multi-file grading, and SMT obligation feedback).
 - `compare_v2_v3_offline.py` — zero-API-cost offline comparator measuring exact full-file (`run_ab.py`) vs. reconstructed `HoleTask` v2 vs. actual `HoleTask` v3 prompt sizes, helper pruning, and `axiom pool submit --json` `repair_hint` output (report: [`OFFLINE_V2_V3_PROMPT_COMPARISON.md`](OFFLINE_V2_V3_PROMPT_COMPARISON.md)).
 
@@ -74,7 +74,7 @@ For custom OpenAI-compatible servers, pass `--provider openai-compat --base-url 
 ### Key Flags & Outputs
 
 - `--max-steps <n>` (default `3`): shared retry cap per task per arm.
-- `--max-total-tokens <n>` (default `12000`): hard cumulative total-token budget per task per arm; stops deterministically before issuing another request once reached or exceeded.
+- `--max-total-tokens <n>` (default `12000`): per-arm token target. The runner checks cumulative usage between requests. A request in flight can exceed the target.
 - `--price-in-per-1m` / `--price-out-per-1m`: optional USD per 1M token prices for clearly labeled estimated cost (`N/A` if unset).
 - `--task <id>`: repeatable filter to evaluate specific task ID(s).
 - `--out-json <path>` / `--out-md <path>`: emit structured JSON records (including per-step token/latency/feedback logs) and a side-by-side Markdown report highlighting local pass rate, hidden business acceptance rate, and **false positives** (`local_pass == true && hidden_pass == false`).

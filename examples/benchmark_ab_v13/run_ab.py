@@ -7,7 +7,7 @@ Compares two arms under strictly matched controls per task:
 
 Controls matched across both arms:
   - Identical model, temperature (default 0.0), natural-language spec (`specs/<id>.md`),
-    max retry steps (default 3), and hard cumulative total-token budget per task
+    max retry steps (default 3), and cumulative total-token target per task
     (default 12000; stops deterministically before issuing another request once
     cumulative provider-reported tokens reach or exceed the budget).
 
@@ -945,7 +945,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Provider / Model**: `{cfg['provider']}` / `{cfg['model']}`",
         f"- **Temperature**: `{cfg['temperature']}`",
         f"- **Max Steps / Task**: `{cfg['max_steps']}`",
-        f"- **Hard Token Budget / Task / Arm**: `{cfg['max_total_tokens']}` total tokens",
+        f"- **Token target checked between requests / Task / Arm**: `{cfg['max_total_tokens']}` total tokens",
         f"- **Pricing (per 1M in/out)**: "
         + (
             f"`${cfg['price_in_per_1m']}` / `${cfg['price_out_per_1m']}` (estimate only)"
@@ -1000,7 +1000,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "`*` indicates hard cumulative token budget exhausted.",
+        "`*` marks a budget stop. A request in flight can exceed the token target.",
     ])
     return "\n".join(lines) + "\n"
 
@@ -1043,6 +1043,8 @@ def evaluate_tasks(
             "temperature": config.temperature,
             "max_steps": config.max_steps,
             "max_total_tokens": config.max_total_tokens,
+            "budget_method": "between_steps",
+            "absolute_token_cap": False,
             "timeout_secs": config.timeout_secs,
             "price_in_per_1m": config.price_in_per_1m,
             "price_out_per_1m": config.price_out_per_1m,
@@ -1080,7 +1082,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-total-tokens",
         type=int,
         default=12000,
-        help="Hard cumulative total-token budget per task per arm (default: 12000).",
+        help="Cumulative token target checked between requests per task and arm (default: 12000).",
     )
     parser.add_argument("--timeout-secs", type=int, default=60, help="Per-request HTTP timeout in seconds.")
     parser.add_argument(
