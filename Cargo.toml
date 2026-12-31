@@ -23,5 +23,5 @@ edition = "2021"
 license = "MIT"
 authors = ["Axiom Contributors"]
 repository = "https://github.com/VincentSai/Axiom"
-rust-version = "1.82"
+rust-version = "1.85"
 

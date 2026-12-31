@@ -83,10 +83,20 @@ pub struct SnapshotBatch {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct VisualEventBatch {
     pub data: *const VisualEvent,
     pub length: usize,
+}
+
+// Raw pointers do not implement Default on Rust 1.85.
+impl Default for VisualEventBatch {
+    fn default() -> Self {
+        Self {
+            data: ptr::null(),
+            length: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -129,10 +139,7 @@ impl SurvivorRuntime {
                 length: 0,
                 revision: 0,
             },
-            event_batch: VisualEventBatch {
-                data: ptr::null(),
-                length: 0,
-            },
+            event_batch: VisualEventBatch::default(),
             facing_x: 1.0,
             facing_y: 0.0,
             fire_cooldown: 0.0,
@@ -661,6 +668,13 @@ pub extern "C" fn axiom_live_instances() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_visual_event_batch_is_empty() {
+        let batch = VisualEventBatch::default();
+        assert!(batch.data.is_null());
+        assert_eq!(batch.length, 0);
+    }
 
     #[test]
     fn runtime_advances_without_reallocating_fixed_buffers() {

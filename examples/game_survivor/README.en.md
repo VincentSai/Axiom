@@ -33,7 +33,7 @@ flowchart LR
 ## Prerequisites
 
 - Windows x86_64 (the build script currently copies a Windows `.dll`)
-- A stable Rust toolchain with Cargo
+- Rust 1.85 or newer with Cargo
 - PowerShell 5.1+
 - .NET 6 SDK for standalone C# validation without launching Unity
 - Unity `2022.3.62f3`, or a compatible Unity 2022.3 LTS editor, only when opening and playing the project

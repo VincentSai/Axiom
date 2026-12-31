@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **Status**: `v1.4.2` (unreleased source tree) · **Rust stable** · **Z3**: `5.x` · **Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **License**: [MIT](LICENSE)
+> **Status**: `v1.4.2` (unreleased source tree) · **Rust 1.85+** · **Z3**: `5.x` · **Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **License**: [MIT](LICENSE)
 
 ---
 
@@ -81,7 +81,7 @@ Axiom verifies its own fail-closed verification, emit, and certificate-audit gat
 
 ## 60-Second Quickstart
 
-Run these commands from the root of a **source checkout**. The binary archives omit `examples/` and `tools/mcp_verify/`. Build with the current stable Rust toolchain and put [Z3 `5.x`](CONTRIBUTING.md#installing-z3) on `PATH`. The workspace declares Rust `1.82`, but resolving `clap 4.6.10` for the CLI requires Rust `1.85` or newer.
+Run these commands from the root of a **source checkout**. The binary archives omit `examples/` and `tools/mcp_verify/`. Use [Rust `1.85` or newer](CONTRIBUTING.md#minimum-supported-rust-version) and make sure [Z3 `5.x`](CONTRIBUTING.md#installing-z3) is on `PATH`.
 
 ```bash
 # 1. Check toolchain health & sealed Z3 SHA-256 provenance (optionally add --pin-solver-sha256 <hex>)

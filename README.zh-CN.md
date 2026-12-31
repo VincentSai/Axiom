@@ -4,7 +4,7 @@
 
 > **Languages / 语言 / 語言**: [English](README.en.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 >
-> **状态**: `v1.4.2`（源码，尚未发布） · **Rust stable** · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **许可**: [MIT](LICENSE)
+> **状态**: `v1.4.2`（源码，尚未发布） · **Rust 1.85+** · **Z3**: `5.x` · **验证 Profile**: `axiom-smt-v17-ordered-match-and-wrapped-invariants` · **许可**: [MIT](LICENSE)
 
 ---
 
@@ -81,7 +81,7 @@ Axiom 使用自身编写并验证了 Fail-Closed 验证门禁、转译门禁与�
 
 ## 60 秒快速上手
 
-请在**源码仓库根目录**运行以下命令。二进制发布包不包含 `examples/` 和 `tools/mcp_verify/`。建议使用当前稳定版 Rust 构建，并将 [Z3 `5.x`](CONTRIBUTING.md#installing-z3) 加入 `PATH`。工作区声明的最低 Rust 版本为 `1.82`，但 CLI 依赖解析到的 `clap 4.6.10` 要求 Rust `1.85` 或更高版本。
+请在**源码仓库根目录**运行以下命令。二进制发布包不包含 `examples/` 和 `tools/mcp_verify/`。请使用 [Rust `1.85` 或更高版本](CONTRIBUTING.md#minimum-supported-rust-version)，并将 [Z3 `5.x`](CONTRIBUTING.md#installing-z3) 加入 `PATH`。
 
 ```bash
 # 1. 诊断工具链健康度与封存 Z3 SHA-256 溯源信息（可附加 --pin-solver-sha256 <hex> 锁定摘要）

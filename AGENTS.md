@@ -4,7 +4,7 @@ Onboarding and operating rules for AI agents working in the **Axiom** repository
 
 ## 1. Repository Commands
 
-This workspace is a Cargo workspace (`resolver = "2"`). CI enforces formatting, clippy with `-D warnings`, and full workspace tests on Ubuntu and Windows with Z3 installed (see `.github/workflows/ci.yml`).
+The Cargo workspace uses `resolver = "2"` and requires Rust 1.85 or newer. CI runs the full workspace tests with Z3 on Ubuntu and Windows using Rust 1.85.0 and stable. Formatting and Clippy with `-D warnings` run on stable. See [.github/workflows/ci.yml](.github/workflows/ci.yml) and [local MSRV checks](CONTRIBUTING.md#minimum-supported-rust-version).
 
 ### PowerShell 5.1 (Windows)
 

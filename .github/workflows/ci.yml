@@ -45,18 +45,37 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Workspace Tests (${{ matrix.os }})
+    name: Workspace Tests (${{ matrix.os }})${{ matrix.rust != 'stable' && ' (MSRV)' || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest ]
+        rust: [ stable, '1.85.0' ]
+    env:
+      # Tests also invoke rustc directly to compile generated code.
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
+
+      - name: Check the minimum toolchain against the workspace
+        if: matrix.rust != 'stable'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, subprocess, tomllib
+
+          manifest = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          minimum = manifest["workspace"]["package"]["rust-version"]
+          expected = minimum + ".0" if minimum.count(".") == 1 else minimum
+          actual = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
+          if actual != expected or actual != os.environ["RUSTUP_TOOLCHAIN"]:
+              raise SystemExit(f"Expected workspace MSRV {expected}, got rustc {actual}")
+          PY
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -81,6 +100,9 @@ jobs:
           $realZ3.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "AXIOM_Z3_PATH=$($realZ3.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           & $realZ3.FullName --version
+
+      - name: Build the workspace
+        run: cargo build --workspace
 
       - name: Run all workspace tests
         run: cargo test --workspace -- --test-threads=2

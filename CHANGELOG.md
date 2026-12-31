@@ -24,9 +24,10 @@ Prepared locally for release. This entry covers changes since `v1.4.0`, includin
 - Aligned workspace packages, the GitHub Action default and the VS Code extension at `1.4.2`. The verification profile remains `axiom-smt-v17-ordered-match-and-wrapped-invariants` and the proof certificate schema remains `1.0.0`.
 
 ### Build compatibility
-- Use stable Rust to build from source. The workspace still declares Rust `1.82`, but a clean build can resolve dependencies that require `1.85`, including `clap 4.6.10`. See [build prerequisites](CONTRIBUTING.md#prerequisites).
+- Raised the workspace minimum supported Rust version from `1.82` to `1.85` to match dependency requirements, including `clap 4.6.10`. CI now tests the workspace with Rust `1.85.0` and Z3 alongside stable Rust. See [local MSRV checks](CONTRIBUTING.md#minimum-supported-rust-version).
 
 ### Fixed
+- The native survivor example builds on Rust 1.85.0 and preserves the empty event batch’s null pointer and zero length.
 - `pool solve --apply` and `pool assemble --solutions` preserve the verified expression's precedence. Filling `2 * ?term` with `x + 1` produces `2 * (x + 1)`.
 - Reject changed inputs, incomplete verification evidence and interrupted provider replies. Retain confirmed usage on failed requests and redact credentials in reports.
 - Generated `axiom.json` files now take the version from the CLI package.

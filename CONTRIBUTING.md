@@ -6,10 +6,10 @@ Before opening a pull request, read [AGENTS.md](AGENTS.md) for the full reposito
 
 ## Prerequisites
 
-- **Rust stable** with `rustfmt` and `clippy` components (`rustup component add rustfmt clippy`)
+- **Rust 1.85 or newer** for workspace builds. Use stable Rust for formatting and linting (`rustup component add rustfmt clippy --toolchain stable`).
 - **Z3 SMT solver (`5.x`)** available on `PATH` (required for full verification tests)
 
-The workspace declares Rust `1.82`. This repository does not track `Cargo.lock`, so clean builds can select newer dependencies. For example, `clap 4.6.10` requires Rust `1.85`. CI uses stable Rust. A passing `axiom doctor` confirms solver availability and any requested pin, and does not check the minimum Rust version.
+The [workspace manifest](Cargo.toml) sets the minimum supported Rust version (MSRV). `axiom doctor` reports the detected Rust and Cargo versions, but only checks solver availability and any requested solver pin.
 
 ### Installing Z3
 
@@ -37,6 +37,18 @@ cargo run -p axiom-cli -- doctor
 ## Running Checks Locally
 
 CI runs formatting (`cargo fmt`), clippy with `-D warnings`, workspace tests on Ubuntu and Windows with Z3, `axiom doctor`, and strict verification of the 3-function self-hosted gate policy (`crates/axiom-diagnostics/ax/gate_policy.ax`: `verify_status_passes`, `emit_gate_allows`, `cert_audit_allows`). As of `v1.1.0`, `axiom fmt <paths>... [--check]` preserves `//` and `/* ... */` comments, declaration order, blank lines, and idiomatic `if / else if / else` syntax (failing closed on parse errors; pass `--canonical-ast` only if comment-free AST projection is desired). Release tags additionally run the `verify-before-release` gate, emit a proof certificate, and audit it with `axiom audit-cert --require-strong`.
+
+### Minimum supported Rust version
+
+Alongside the stable toolchain checks, [CI](.github/workflows/ci.yml) builds and tests the workspace on Ubuntu and Windows with Rust `1.85.0` and Z3. With Z3 on `PATH`, run these commands from the repository root to check the minimum version locally.
+
+```sh
+rustup toolchain install 1.85.0 --profile minimal
+cargo +1.85.0 build --workspace
+cargo +1.85.0 test --workspace -- --test-threads=2
+```
+
+The `+1.85.0` override keeps the default toolchain unchanged. Keep the rustup proxies on `PATH` so tests that launch `rustc` directly use the same toolchain.
 
 ### POSIX Shell (Linux / macOS)
 

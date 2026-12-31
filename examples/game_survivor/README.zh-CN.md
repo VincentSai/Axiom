@@ -33,7 +33,7 @@ flowchart LR
 ## 环境要求
 
 - Windows x86_64（构建脚本当前复制 Windows `.dll`）
-- Rust stable 工具链与 Cargo
+- Rust 1.85 或更高版本的工具链与 Cargo
 - PowerShell 5.1+
 - .NET 6 SDK（用于不启动 Unity 的独立 C# 验证）
 - Unity `2022.3.62f3` 或兼容的 Unity 2022.3 LTS 版本（仅打开和运行场景时需要）
